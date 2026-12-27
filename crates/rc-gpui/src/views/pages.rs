@@ -66,7 +66,7 @@ fn render_virtualized_track_list(
     let first_idx = ((scroll_y / ROW_H).floor() as usize).saturating_sub(OVERSCAN).min(count);
     let last_idx = (((scroll_y + est_view_h) / ROW_H).ceil() as usize + OVERSCAN).min(count);
     let top_pad = first_idx as f32 * ROW_H;
-    let bot_pad = (count.saturating_sub(last_idx)) as f32 * ROW_H;
+    let bot_pad = (count.saturating_sub(last_idx)) as f32 * ROW_H + 96.0;
 
     let cur_id = snap.current_track.as_ref().map(|t| t.id);
     let is_active = snap.state.is_active();
@@ -327,8 +327,8 @@ fn render_home(
         .size_full()
         .overflow_y_scroll()
         .px(px(28.0))
-        .pt(px(26.0))
-        .pb(px(28.0))
+        .pt(px(76.0))
+        .pb(px(108.0))
         .flex()
         .flex_col()
         .gap(px(26.0));
@@ -1251,7 +1251,7 @@ fn render_feed(
     div()
         .size_full()
         .px(px(28.0))
-        .pt(px(18.0))
+        .pt(px(74.0))
         .pb(px(10.0))
         .flex()
         .flex_col()
@@ -1684,6 +1684,7 @@ fn render_library(
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    .pb(px(96.0))
                     .child(cards_wrap);
                 if app.hub.likes_next_href.is_some() {
                     container = container.child(
@@ -2227,10 +2228,11 @@ fn render_artist(
     div()
         .size_full()
         .px(px(28.0))
-        .py(px(20.0))
+        .pt(px(74.0))
+        .pb(px(10.0))
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(
             section_card(pal)
                 .flex_row()
@@ -2320,7 +2322,7 @@ fn render_playlist_detail(
     div()
         .size_full()
         .px(px(28.0))
-        .pt(px(18.0))
+        .pt(px(74.0))
         .pb(px(10.0))
         .flex()
         .flex_col()
@@ -2683,7 +2685,7 @@ fn render_friends(
     div()
         .size_full()
         .px(px(28.0))
-        .pt(px(18.0))
+        .pt(px(74.0))
         .pb(px(10.0))
         .flex()
         .flex_col()
@@ -2905,7 +2907,8 @@ fn render_stats(
         .size_full()
         .overflow_y_scroll()
         .px(px(28.0))
-        .py(px(20.0))
+        .pt(px(74.0))
+        .pb(px(108.0))
         .flex()
         .flex_col()
         .gap(px(16.0))

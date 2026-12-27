@@ -29,10 +29,13 @@ pub fn render_topbar(
         (NavPage::Stats, loc("Stats", "Итоги")),
     ];
 
-    // Left cluster: Nimbus wordmark + history capsule + Search Ctrl+K pill
+    // Left cluster wrapped in flex_1 so center_nav stays dead-center!
     let left = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .items_center()
+        .justify_start()
         .gap(px(8.0))
         .child(
             div()
@@ -165,12 +168,15 @@ pub fn render_topbar(
         );
     }
 
-    // Right cluster: utility capsule (Dynamic Island, Settings, My Profile) + clean window controls
+    // Right cluster wrapped in matching flex_1 so center_nav is strictly centered!
     let settings_active = cur_page == NavPage::Settings;
     let island_on = app.island_enabled;
     let right = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .items_center()
+        .justify_end()
         .gap(px(8.0))
         .child(
             glass_capsule(pal, 999.0)
@@ -273,7 +279,7 @@ pub fn render_topbar(
         );
 
     div()
-        .h(px(58.0))
+        .h(px(62.0))
         .w_full()
         .px(px(16.0))
         .bg(pal.topbar_bg)
@@ -309,8 +315,10 @@ pub fn render_now_playing_panel(
         .h_full()
         .flex_shrink_0()
         .mx(px(10.0))
-        // Right Now Playing card sits gracefully beside the main view above the player dock
-        .mb(px(6.0))
+        // Right Now Playing card sits gracefully beside main content (zero dead margin!)
+        .mt(px(62.0))
+        .mb(px(12.0))
+        .mr(px(12.0))
         .p(px(16.0))
         .rounded(px(22.0))
         .bg(pal.glass)
@@ -1008,7 +1016,6 @@ pub fn render_bottom_player(
     // Floating centered Liquid Glass capsule dock!
     div()
         .w_full()
-        .pb(px(12.0))
         .px(px(20.0))
         .flex()
         .items_center()
@@ -1016,7 +1023,7 @@ pub fn render_bottom_player(
         .child(
             div()
                 .w_full()
-                .max_w(px(1080.0))
+                .max_w(px(960.0))
                 .h(px(68.0))
                 .px(px(16.0))
                 .rounded(px(22.0))
@@ -1025,14 +1032,14 @@ pub fn render_bottom_player(
                 .border_color(pal.glass_rim)
                 .shadow(vec![
                     gpui::BoxShadow {
-                        color: rgba_u8(0, 0, 0, if pal.is_light { 34 } else { 118 }).into(),
-                        offset: gpui::point(px(0.0), px(16.0)),
-                        blur_radius: px(42.0),
+                        color: rgba_u8(0, 0, 0, if pal.is_light { 36 } else { 128 }).into(),
+                        offset: gpui::point(px(0.0), px(14.0)),
+                        blur_radius: px(40.0),
                         spread_radius: px(0.0),
                         inset: false,
                     },
                     gpui::BoxShadow {
-                        color: rgba_u8(255, 255, 255, if pal.is_light { 200 } else { 56 }).into(),
+                        color: rgba_u8(255, 255, 255, if pal.is_light { 220 } else { 64 }).into(),
                         offset: gpui::point(px(0.0), px(1.0)),
                         blur_radius: px(1.5),
                         spread_radius: px(0.0),

@@ -7,7 +7,7 @@ use rc_audio::{AudioDeviceHealth, PlaybackSnapshot};
 use rc_net::{DesyncStrategy, NetMode};
 use rc_ui_core::i18n::{LanguageSetting, init_language, loc, tr};
 use rc_ui_core::prefs::{CloseBehavior, PerformanceProfile};
-use rc_ui_core::theme::{ClassicVariant, CustomStudioConfig, DwmBackdrop, UiMode};
+use rc_ui_core::theme::{ClassicVariant, DwmBackdrop, UiMode};
 
 pub fn render_settings(
     app: &mut RustsoundGpuiApp,
@@ -27,7 +27,8 @@ pub fn render_settings(
         .size_full()
         .overflow_y_scroll()
         .px(px(28.0))
-        .py(px(22.0))
+        .pt(px(74.0))
+        .pb(px(108.0))
         .flex()
         .flex_col()
         .gap(px(16.0));
@@ -277,8 +278,9 @@ pub fn render_settings(
                 ),
         );
 
-    let is_classic = is_legacy;
-    let cur_prof = app.hub.prefs.performance_profile;
+    // Use high-contrast pill_active_bg / pill_active_fg for every active button in Settings!
+    let act_bg = pal.pill_active_bg;
+    let act_fg = pal.pill_active_fg;
 
     // FPS Limit + Profile + Language row
     let mut fps_row = div()
@@ -302,8 +304,8 @@ pub fn render_settings(
             action_pill(
                 ("set_fps", opt.unwrap_or(0) as usize),
                 lbl,
-                if sel { pal.sc_orange } else { pal.surface },
-                if sel { pal.accent_fg } else { pal.text_primary },
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
                 pal,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -314,6 +316,7 @@ pub fn render_settings(
         );
     }
     fps_row = fps_row.child(div().ml(px(10.0)).text_xs().text_color(pal.text_secondary).child("Профиль:"));
+    let cur_prof = app.hub.prefs.performance_profile;
     for p in [
         PerformanceProfile::Classic,
         PerformanceProfile::Lite,
@@ -324,8 +327,8 @@ pub fn render_settings(
             action_pill(
                 ("set_prof", p as usize),
                 p.title(),
-                if sel { pal.sc_orange } else { pal.surface },
-                if sel { pal.accent_fg } else { pal.text_primary },
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
                 pal,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -367,32 +370,8 @@ pub fn render_settings(
         );
     appearance = appearance.child(fps_row);
 
-    // Glass Studio presets & DWM Backdrop selector
-    if !is_classic {
-        let mut preset_row = div().flex().flex_wrap().gap(px(6.0));
-        for (idx, preset) in CustomStudioConfig::all_builtin_presets().into_iter().enumerate() {
-            let active = app.theme.studio.preset_name == preset.preset_name;
-            let p_name = preset.preset_name.clone();
-            preset_row = preset_row.child(
-                action_pill(
-                    ("gs_preset", idx),
-                    p_name,
-                    if active { pal.sc_orange } else { pal.surface },
-                    if active { pal.accent_fg } else { pal.text_primary },
-                    pal,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.theme.studio = preset.clone();
-                    this.save_theme();
-                    window.set_background_appearance(backdrop_appearance(
-                        &this.theme,
-                        this.hub.prefs.transparent_window,
-                        this.safe_mode,
-                    ));
-                    cx.notify();
-                })),
-            );
-        }
+    // DWM Backdrop selector (removed duplicate New Dark / New Light row)
+    if !is_legacy {
         let mut bd_row = div()
             .flex()
             .items_center()
@@ -409,8 +388,8 @@ pub fn render_settings(
                 action_pill(
                     ("gs_bd", bd as usize),
                     bd.title(),
-                    if sel { pal.sc_orange } else { pal.surface },
-                    if sel { pal.accent_fg } else { pal.text_primary },
+                    if sel { act_bg } else { pal.surface },
+                    if sel { act_fg } else { pal.text_primary },
                     pal,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -425,7 +404,7 @@ pub fn render_settings(
                 })),
             );
         }
-        appearance = appearance.child(preset_row).child(bd_row);
+        appearance = appearance.child(bd_row);
     }
     scroll = scroll.child(appearance);
 
@@ -460,8 +439,8 @@ pub fn render_settings(
             action_pill(
                 ("set_net_m", m as usize),
                 lbl,
-                if sel { pal.sc_orange } else { pal.surface },
-                if sel { pal.accent_fg } else { pal.text_primary },
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
                 pal,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -519,8 +498,8 @@ pub fn render_settings(
                 action_pill(
                     ("set_ds", idx),
                     lbl,
-                    if cur_desync == ds { pal.sc_orange } else { pal.surface },
-                    if cur_desync == ds { pal.accent_fg } else { pal.text_primary },
+                    if cur_desync == ds { act_bg } else { pal.surface },
+                    if cur_desync == ds { act_fg } else { pal.text_primary },
                     pal,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -578,8 +557,8 @@ pub fn render_settings(
                     action_pill(
                         "set_net_apply",
                         loc("Apply Proxy / Relay", "Применить прокси / релей"),
-                        if can_apply { pal.sc_orange } else { pal.surface },
-                        if can_apply { pal.accent_fg } else { pal.text_secondary },
+                        if can_apply { act_bg } else { pal.surface },
+                        if can_apply { act_fg } else { pal.text_secondary },
                         pal,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -657,8 +636,8 @@ pub fn render_settings(
         action_pill(
             "aud_dev_def",
             "По умолчанию (Авто)",
-            if cur_desired.is_none() { pal.sc_orange } else { pal.surface },
-            if cur_desired.is_none() { pal.accent_fg } else { pal.text_primary },
+            if cur_desired.is_none() { act_bg } else { pal.surface },
+            if cur_desired.is_none() { act_fg } else { pal.text_primary },
             pal,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -675,8 +654,8 @@ pub fn render_settings(
             action_pill(
                 ("aud_dev", idx),
                 short,
-                if sel { pal.sc_orange } else { pal.surface },
-                if sel { pal.accent_fg } else { pal.text_primary },
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
                 pal,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -824,8 +803,8 @@ pub fn render_settings(
                     action_pill(
                         "set_import_go",
                         if app.hub.import_running { "Импорт…" } else { "Импортировать" },
-                        pal.sc_orange,
-                        pal.accent_fg,
+                        act_bg,
+                        act_fg,
                         pal,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -912,7 +891,7 @@ pub fn render_diagnostics_section(
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    action_pill("gpui_diag_copy", loc("Copy Report", "Скопировать отчёт"), pal.sc_orange, pal.accent_fg, pal)
+                    action_pill("gpui_diag_copy", loc("Copy Report", "Скопировать отчёт"), pal.pill_active_bg, pal.pill_active_fg, pal)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(report_copy.clone()));
                             this.hub.push_toast("Отчёт поддержки скопирован (без секретов)");
@@ -943,8 +922,8 @@ pub fn render_diagnostics_section(
                         } else {
                             "Показать Perf HUD (Ctrl+Shift+P)"
                         },
-                        if app.hub.prefs.perf_hud_open { pal.sc_orange } else { pal.surface },
-                        if app.hub.prefs.perf_hud_open { pal.accent_fg } else { pal.text_primary },
+                        if app.hub.prefs.perf_hud_open { pal.pill_active_bg } else { pal.surface },
+                        if app.hub.prefs.perf_hud_open { pal.pill_active_fg } else { pal.text_primary },
                         pal,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {

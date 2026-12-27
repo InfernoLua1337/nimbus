@@ -24,6 +24,8 @@ pub struct GpuiPalette {
     pub accent_soft: Rgba,
     pub accent_rgb: [u8; 3],
     pub accent_fg: Rgba,
+    pub pill_active_bg: Rgba,
+    pub pill_active_fg: Rgba,
     pub sc_orange: Rgba,
     pub heart_red: Rgba,
     pub ok_green: Rgba,
@@ -124,6 +126,8 @@ pub fn palette_from_theme(
                 accent_soft: rgba_u8(255, 85, 0, 28),
                 accent_rgb: [255, 85, 0],
                 accent_fg: rgba_u8(255, 255, 255, 255),
+                pill_active_bg: rgba_u8(255, 85, 0, 255),
+                pill_active_fg: rgba_u8(255, 255, 255, 255),
                 sc_orange,
                 heart_red,
                 ok_green,
@@ -156,6 +160,8 @@ pub fn palette_from_theme(
                 accent_soft: rgba_u8(255, 85, 0, 36),
                 accent_rgb: [255, 85, 0],
                 accent_fg: rgba_u8(255, 255, 255, 255),
+                pill_active_bg: rgba_u8(255, 85, 0, 255),
+                pill_active_fg: rgba_u8(255, 255, 255, 255),
                 sc_orange,
                 heart_red,
                 ok_green,
@@ -180,31 +186,33 @@ pub fn palette_from_theme(
     let allow_transp = transparent_window && !safe_mode && theme.studio.dwm_backdrop != DwmBackdrop::Solid;
 
     if is_light {
-        let base_bg = mix_rgb([241, 244, 250], acc_rgb, 0.08);
-        let bg_a = if allow_transp { 228 } else { 255 };
+        let base_bg = mix_rgb([238, 242, 249], acc_rgb, 0.22);
+        let bg_a = if allow_transp { 226 } else { 255 };
         GpuiPalette {
             is_light: true,
             is_legacy: false,
             bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], bg_a),
-            sidebar_bg: rgba_u8(248, 250, 255, 214),
+            sidebar_bg: rgba_u8(250, 252, 255, 198),
             topbar_bg: rgba_u8(252, 253, 255, 0), // borderless hero bleed
-            player_bg: rgba_u8(252, 253, 255, 224),
-            glass: rgba_u8(255, 255, 255, 206),
-            glass_elevated: rgba_u8(255, 255, 255, 238),
-            glass_rim: rgba_u8(15, 23, 42, 24),
-            card: rgba_u8(255, 255, 255, 198),
-            card_hover: rgba_u8(255, 255, 255, 236),
-            surface: rgba_u8(15, 23, 42, 14),
-            surface_hover: rgba_u8(15, 23, 42, 26),
-            border: rgba_u8(15, 23, 42, 22),
+            player_bg: rgba_u8(252, 254, 255, 182),
+            glass: rgba_u8(255, 255, 255, 174),
+            glass_elevated: rgba_u8(255, 255, 255, 232),
+            glass_rim: rgba_u8(255, 255, 255, 215),
+            card: rgba_u8(255, 255, 255, 168),
+            card_hover: rgba_u8(255, 255, 255, 224),
+            surface: rgba_u8(15, 23, 42, 16),
+            surface_hover: rgba_u8(15, 23, 42, 28),
+            border: rgba_u8(15, 23, 42, 24),
             text_primary: rgba_u8(16, 20, 30, 255),
-            text_secondary: rgba_u8(78, 88, 110, 255),
-            text_muted: rgba_u8(120, 130, 152, 255),
+            text_secondary: rgba_u8(74, 84, 108, 255),
+            text_muted: rgba_u8(116, 126, 148, 255),
             accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
-            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 38),
+            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 46),
             accent_rgb: acc_rgb,
             accent_fg: contrast_fg(acc_rgb),
-            sc_orange: rgba_u8(16, 20, 30, 255), // primary high-contrast action on Light
+            pill_active_bg: rgba_u8(16, 20, 30, 255),
+            pill_active_fg: rgba_u8(255, 255, 255, 255),
+            sc_orange: rgba_u8(16, 20, 30, 255),
             heart_red,
             ok_green: rgba_u8(22, 163, 108, 255),
             warn_amber: rgba_u8(202, 138, 4, 255),
@@ -213,32 +221,34 @@ pub fn palette_from_theme(
             btn_rounding: 12.0,
         }
     } else {
-        // Sleek neutral charcoal-graphite dark with subtle cover-accent warmth
-        let base_bg = mix_rgb([10, 11, 16], acc_rgb, 0.06);
+        // Sleek neutral charcoal-graphite dark with smooth cover-accent blending
+        let base_bg = mix_rgb([10, 11, 16], acc_rgb, 0.10);
         let bg_a = if allow_transp { 226 } else { 255 };
         GpuiPalette {
             is_light: false,
             is_legacy: false,
             bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], bg_a),
-            sidebar_bg: rgba_u8(18, 20, 28, 210),
-            topbar_bg: rgba_u8(14, 16, 22, 0), // borderless hero bleed
-            player_bg: rgba_u8(22, 24, 34, 220),
-            glass: rgba_u8(28, 30, 42, 186),
-            glass_elevated: rgba_u8(42, 46, 62, 214),
-            glass_rim: rgba_u8(255, 255, 255, 28),
-            card: rgba_u8(255, 255, 255, 13),
-            card_hover: rgba_u8(255, 255, 255, 24),
+            sidebar_bg: rgba_u8(18, 20, 28, 200),
+            topbar_bg: rgba_u8(14, 16, 22, 0),
+            player_bg: rgba_u8(22, 24, 34, 188),
+            glass: rgba_u8(28, 30, 42, 168),
+            glass_elevated: rgba_u8(48, 52, 70, 214),
+            glass_rim: rgba_u8(255, 255, 255, 38),
+            card: rgba_u8(255, 255, 255, 14),
+            card_hover: rgba_u8(255, 255, 255, 26),
             surface: rgba_u8(255, 255, 255, 18),
             surface_hover: rgba_u8(255, 255, 255, 32),
-            border: rgba_u8(255, 255, 255, 24),
+            border: rgba_u8(255, 255, 255, 26),
             text_primary: rgba_u8(245, 247, 252, 255),
             text_secondary: rgba_u8(158, 168, 190, 255),
             text_muted: rgba_u8(112, 122, 144, 255),
             accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
-            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 42),
+            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 46),
             accent_rgb: acc_rgb,
             accent_fg: contrast_fg(acc_rgb),
-            sc_orange: rgba_u8(245, 247, 252, 255), // primary high-contrast action on Dark
+            pill_active_bg: rgba_u8(245, 247, 252, 255),
+            pill_active_fg: rgba_u8(14, 16, 24, 255),
+            sc_orange: rgba_u8(245, 247, 252, 255),
             heart_red,
             ok_green,
             warn_amber,

@@ -626,8 +626,8 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             float bounce = pow(saturate((uv.y - 0.55) / 0.45), 2.4);
             float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
             bool is_light_glass = lum_est > 0.52;
-            float sheen_amp = is_light_glass ? 0.16 : 0.085;
-            float bounce_amp = is_light_glass ? 0.07 : 0.038;
+            float sheen_amp = is_light_glass ? 0.24 : 0.11;
+            float bounce_amp = is_light_glass ? 0.11 : 0.05;
             float3 out_rgb = saturate(background.rgb + (crown * sheen_amp + bounce * bounce_amp) * background.a);
             return float4(out_rgb, background.a);
         }
@@ -685,9 +685,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         float inner_band = exp(-edge_px * 0.42);
         float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
         bool is_light_glass = lum_est > 0.52;
-        float sheen_amp = is_light_glass ? 0.16 : 0.085;
-        float bounce_amp = is_light_glass ? 0.07 : 0.038;
-        float prism_amp = is_light_glass ? 0.045 : 0.065;
+        float sheen_amp = is_light_glass ? 0.24 : 0.11;
+        float bounce_amp = is_light_glass ? 0.11 : 0.05;
+        float prism_amp = is_light_glass ? 0.08 : 0.095;
         // Chromatic edge tint (cool cyan top-left, soft rose-violet bottom-right)
         float diag = saturate(uv.x * 0.5 + uv.y * 0.5);
         float3 prism_col = lerp(float3(0.68, 0.86, 1.0), float3(1.0, 0.78, 0.90), diag);

@@ -49,11 +49,14 @@ pub struct RustsoundGpuiApp {
     pub feed_only_reposts: bool,
     pub lib_cards_view: bool,
     pub mouse_pos: [f32; 2],
+    pub animated_accent: [f32; 3],
     pub smooth_scroll: SmoothScrollBank,
     pub island_enabled: bool,
     pub island_state: SharedIslandState,
     island_spawned: bool,
     last_toast_count: usize,
+    last_auto_track_id: u64,
+    start_instant: Instant,
     pub cached_output_devices: Vec<String>,
     tray_rx: Option<Receiver<TrayCommand>>,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
@@ -128,11 +131,14 @@ impl RustsoundGpuiApp {
             feed_only_reposts: false,
             lib_cards_view,
             mouse_pos: [680.0, 260.0],
+            animated_accent: [110.0, 138.0, 224.0],
             smooth_scroll: SmoothScrollBank::default(),
             island_enabled,
             island_state,
             island_spawned: false,
             last_toast_count: 0,
+            last_auto_track_id: 0,
+            start_instant: Instant::now(),
             cached_output_devices,
             tray_rx,
             tray_snapshot,
@@ -631,9 +637,32 @@ impl RustsoundGpuiApp {
         }
     }
 
-    fn schedule_frame_ticker(&mut self, pacing: FramePacing, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(pacing, FramePacing::Immediate) {
+    fn schedule_frame_ticker(&mut self, pacing: FramePacing, high_hz_active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if high_hz_active || matches!(pacing, FramePacing::Immediate) {
             window.request_animation_frame();
+            if self.ticker_scheduled {
+                return;
+            }
+            let target_hz = match self.hub.prefs.fps_limit {
+                Some(0) => 360,
+                Some(cap) => cap.clamp(30, 360),
+                None => rc_ui_core::win_sys::monitor_refresh_hz(0).clamp(60, 360),
+            };
+            let ms = (1000 / target_hz).clamp(2, 16) as u64;
+            self.ticker_scheduled = true;
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_entity, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.ticker_scheduled = false;
+                            cx.notify();
+                        });
+                    }
+                });
+            })
+            .detach();
             return;
         }
         if self.ticker_scheduled {
@@ -641,7 +670,7 @@ impl RustsoundGpuiApp {
         }
         let delay = match pacing {
             FramePacing::Immediate => unreachable!(),
-            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(2, 500)),
+            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(4, 500)),
         };
         self.ticker_scheduled = true;
         let weak = cx.entity().downgrade();
@@ -727,6 +756,15 @@ impl gpui::Render for RustsoundGpuiApp {
             self.hub.push_dedup_audio_toast(format!("Audio: {err}"));
         }
 
+        // Auto-load Lyrics + Waveform whenever current track changes (fixes Lyrics preview & Zen!)
+        if let Some(ref tr) = snap.current_track
+            && tr.id != self.last_auto_track_id
+        {
+            self.last_auto_track_id = tr.id;
+            self.hub.ensure_lyrics_for_track(tr);
+            self.hub.request_waveform(tr);
+        }
+
         let img_m = self.images.metrics();
         self.perf.update_subsystem_counters(
             self.hub.pending_inbox_depth(),
@@ -741,18 +779,49 @@ impl gpui::Render for RustsoundGpuiApp {
             None,
         );
 
+        // Smoothly interpolate background & glow accent color between tracks (~0.9s transition!)
+        let target_acc = self
+            .images
+            .current_track_accent()
+            .unwrap_or(if self.theme.classic_variant == rc_ui_core::theme::ClassicVariant::Light {
+                [88, 124, 226, 255]
+            } else {
+                [132, 160, 238, 255]
+            });
+        let dt_s = (dt_ms * 0.001).clamp(0.001, 0.05);
+        let lerp_k = 1.0 - (-3.8 * dt_s).exp();
+        let mut accent_animating = false;
+        for c in 0..3 {
+            let diff = target_acc[c] as f32 - self.animated_accent[c];
+            if diff.abs() > 0.6 {
+                self.animated_accent[c] += diff * lerp_k;
+                accent_animating = true;
+            } else {
+                self.animated_accent[c] = target_acc[c] as f32;
+            }
+        }
+        let smoothed_acc = [
+            self.animated_accent[0].round().clamp(0.0, 255.0) as u8,
+            self.animated_accent[1].round().clamp(0.0, 255.0) as u8,
+            self.animated_accent[2].round().clamp(0.0, 255.0) as u8,
+            255,
+        ];
+
         let pal = palette_from_theme(
             &self.theme,
-            self.images.current_track_accent(),
+            Some(smoothed_acc),
             self.hub.prefs.transparent_window,
             self.safe_mode,
         );
         self.sync_island_state(&snap, &pal, window, cx);
 
+        let high_hz = (self.anims.has_active() && self.hub.prefs.animations_enabled)
+            || scrolling_active
+            || accent_animating;
         let pacing = compute_frame_pacing(FrameScheduleInput {
             monitor_hz: rc_ui_core::win_sys::monitor_refresh_hz(0),
             fps_limit: self.hub.prefs.fps_limit,
-            animations_active: (self.anims.has_active() && self.hub.prefs.animations_enabled) || scrolling_active,
+            animations_active: high_hz,
             recent_interaction: self.active_field != ActiveTextField::None,
             playing_audio: snap.state.is_active(),
             visualizer_visible: false,
@@ -767,7 +836,7 @@ impl gpui::Render for RustsoundGpuiApp {
             lite: self.hub.prefs.performance_profile.is_lite(),
             has_pending_work: has_more_hub || has_more_img || img_m.in_flight > 0,
         });
-        self.schedule_frame_ticker(pacing, window, cx);
+        self.schedule_frame_ticker(pacing, high_hz, window, cx);
 
         let content: gpui::AnyElement = if !matches!(self.hub.auth, AuthPhase::Authenticated(_)) {
             div()
@@ -783,20 +852,30 @@ impl gpui::Render for RustsoundGpuiApp {
             overlays::render_mini_view(self, &snap, &pal, cx)
         } else {
             let side = self.hub.prefs.now_playing_side;
-            let main_page = div()
+            // Full-bleed main workspace with floating bottom player overlay (zero dead bar under dock!)
+            let main_stage = div()
+                .relative()
                 .flex_1()
                 .h_full()
                 .overflow_hidden()
-                .child(pages::render_active_page(self, &snap, &pal, cx));
+                .child(pages::render_active_page(self, &snap, &pal, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .right_0()
+                        .child(shell::render_bottom_player(self, &snap, &pal, cx)),
+                );
+
             let mut middle = div()
-                .flex_1()
-                .w_full()
+                .size_full()
                 .overflow_hidden()
                 .flex();
             if side == NowPlayingSide::Left {
                 middle = middle.child(shell::render_now_playing_panel(self, &snap, &pal, cx));
             }
-            middle = middle.child(main_page);
+            middle = middle.child(main_stage);
             if side == NowPlayingSide::Right {
                 middle = middle.child(shell::render_now_playing_panel(self, &snap, &pal, cx));
             }
@@ -804,84 +883,99 @@ impl gpui::Render for RustsoundGpuiApp {
                 middle = middle.child(overlays::render_queue_drawer(&snap, &pal, cx));
             }
             div()
+                .relative()
                 .size_full()
-                .flex()
-                .flex_col()
-                .child(shell::render_topbar(self, &pal, cx))
                 .child(middle)
-                .child(shell::render_bottom_player(self, &snap, &pal, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(shell::render_topbar(self, &pal, cx)),
+                )
                 .into_any_element()
         };
 
         let overlay_els = overlays::render_overlays(self, &snap, &pal, cx);
         let acc = pal.accent_rgb;
-        let main_glow_a = if pal.is_light { 96 } else { 88 };
-        let sec_glow_a = if pal.is_light { 62 } else { 54 };
-        let cursor_glow_a = if pal.is_light { 58 } else { 42 };
+        let t_sec = self.start_instant.elapsed().as_secs_f32();
+        let mood_mult = if self.hub.prefs.glass_mood_lens { 1.0 } else { 0.35 };
+        let time_warmth: [u8; 3] = if self.hub.prefs.time_atmosphere {
+            [acc[0].saturating_add(32), acc[1].saturating_add(16), acc[2].saturating_add(48)]
+        } else {
+            acc
+        };
+        // Richer visible light orbs on BOTH Light & Dark themes + subtle breathing drift
+        let main_glow_a = ((if pal.is_light { 142.0 } else { 112.0 }) * mood_mult) as u8;
+        let sec_glow_a = ((if pal.is_light { 104.0 } else { 78.0 }) * mood_mult) as u8;
+        let cursor_glow_a = if pal.is_light { 86 } else { 58 };
         let mx = self.mouse_pos[0];
         let my = self.mouse_pos[1];
+        let drift_x = (t_sec * 0.45).sin() * 48.0;
+        let drift_y = (t_sec * 0.35).cos() * 22.0;
 
-        // Analytic D3D11 Gaussian aurora light orbs (zero hard edges, zero banding, zero extra RAM!)
+        // Analytic D3D11 Gaussian aurora light orbs (live ambient lighting across Light & Dark themes)
         let aura_layer = if !pal.is_legacy {
             Some(
                 div()
                     .absolute()
                     .inset_0()
                     .overflow_hidden()
-                    // Primary cover-accented upper aurora glow behind borderless hero & pill bar
+                    // Upper cover-accented aurora bloom
                     .child(
                         div()
                             .absolute()
-                            .top(px(-90.0))
-                            .left(px(cur_sz[0] * 0.5 - 240.0))
-                            .w(px(480.0))
-                            .h(px(220.0))
-                            .rounded(px(240.0))
+                            .top(px(-90.0 + drift_y))
+                            .left(px(cur_sz[0] * 0.42 - 220.0 + drift_x))
+                            .w(px(520.0))
+                            .h(px(240.0))
+                            .rounded(px(260.0))
                             .shadow(vec![gpui::BoxShadow {
                                 color: rgba_u8(acc[0], acc[1], acc[2], main_glow_a).into(),
                                 offset: gpui::point(px(0.0), px(40.0)),
-                                blur_radius: px(190.0),
-                                spread_radius: px(60.0),
+                                blur_radius: px(210.0),
+                                spread_radius: px(75.0),
                                 inset: false,
                             }]),
                     )
-                    // Secondary soft ambient counterweight glow
+                    // Lower-right warm harmonic counterweight glow
                     .child(
                         div()
                             .absolute()
-                            .bottom(px(-110.0))
-                            .right(px(60.0))
-                            .w(px(340.0))
-                            .h(px(200.0))
-                            .rounded(px(170.0))
+                            .bottom(px(-100.0 - drift_y * 0.5))
+                            .right(px(80.0 - drift_x * 0.6))
+                            .w(px(380.0))
+                            .h(px(220.0))
+                            .rounded(px(190.0))
                             .shadow(vec![gpui::BoxShadow {
                                 color: rgba_u8(
-                                    acc[0].saturating_add(24),
-                                    acc[1].saturating_add(14),
-                                    acc[2].saturating_add(44),
+                                    time_warmth[0],
+                                    time_warmth[1],
+                                    time_warmth[2],
                                     sec_glow_a,
                                 )
                                 .into(),
                                 offset: gpui::point(px(0.0), px(0.0)),
-                                blur_radius: px(170.0),
-                                spread_radius: px(40.0),
+                                blur_radius: px(190.0),
+                                spread_radius: px(55.0),
                                 inset: false,
                             }]),
                     )
-                    // Subtle cursor-following light halo on BOTH Dark and Light themes
+                    // Cursor light halo
                     .child(
                         div()
                             .absolute()
-                            .left(px(mx - 10.0))
-                            .top(px(my - 10.0))
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(10.0))
+                            .left(px(mx - 12.0))
+                            .top(px(my - 12.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(12.0))
                             .shadow(vec![gpui::BoxShadow {
                                 color: rgba_u8(acc[0], acc[1], acc[2], cursor_glow_a).into(),
                                 offset: gpui::point(px(0.0), px(0.0)),
-                                blur_radius: px(120.0),
-                                spread_radius: px(32.0),
+                                blur_radius: px(135.0),
+                                spread_radius: px(38.0),
                                 inset: false,
                             }]),
                     )
