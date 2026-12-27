@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Rustsound native Windows desktop executable (DirectX 12 / 11 + Tray)"
+description = "Nimbus native Windows desktop executable (DirectX 12 / 11 + Tray)"
 
 [[bin]]
-name = "rustsound"
+name = "nimbus"
 path = "src/main.rs"
 
 [features]

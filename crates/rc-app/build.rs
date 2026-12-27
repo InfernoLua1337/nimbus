@@ -43,10 +43,10 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/logo.ico");
         res.set_manifest(WINDOWS_MANIFEST);
-        res.set("ProductName", "Rustsound");
+        res.set("ProductName", "Nimbus");
         res.set(
             "FileDescription",
-            "Rustsound - Native SoundCloud Desktop Client",
+            "Nimbus - Native SoundCloud Desktop Client",
         );
         let _ = res.compile();
     }

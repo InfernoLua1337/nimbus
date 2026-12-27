@@ -1012,7 +1012,7 @@ impl RustsoundApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
                 self.cmd_palette.toggle();
             }
-            if !ctx.egui_wants_keyboard_input() && i.key_pressed(egui::Key::Slash) {
+            if !typing && i.key_pressed(egui::Key::Slash) {
                 self.cmd_palette.toggle();
             }
             if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P) {
