@@ -216,50 +216,48 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cb = sample_scene(screen_px + refr_px + f.n * disp, is_light).b;
     var glass = vec3<f32>(cr, cg, cb);
 
-    // 2. Cubic tone compression (`toneLift` / `toneRoll`) from `liqui-design/filterRegistry.ts`
+    // 2. Luminous `liqui-design` crystal tone compression (airy frosted Dark, pearl Light — never black slabs!)
     if (is_light) {
-        glass = tone_compress(glass, 0.16, 0.08);
-        glass = mix(glass, vec3<f32>(0.99, 0.995, 1.0), 0.56);
+        glass = tone_compress(glass, 0.18, 0.06);
+        glass = mix(glass, vec3<f32>(0.99, 0.995, 1.0), 0.50);
     } else {
-        glass = tone_compress(glass, 0.03, 0.34);
-        glass = mix(glass, vec3<f32>(0.082, 0.090, 0.125), 0.66);
+        glass = tone_compress(glass, 0.08, 0.18);
+        // Luminous cool smoked-crystal tint matching Apple HIG Dark glass
+        glass = mix(glass, vec3<f32>(0.165, 0.185, 0.245), 0.42);
     }
 
     // 3. Exact `liqui-design` dual-arc directional rim lighting + crisp 1px highlight + 4px inner glow!
-    // Top & bottom arcs catch crisp light along their entire straight run; left/right flanks get crisp dark shade.
-    let angle = acos(clamp(abs(f.n.y), 0.0, 1.0)); // 0 = top/bottom, pi/2 = flanks
+    let angle = acos(clamp(abs(f.n.y), 0.0, 1.0));
     let light_spread = 1.08;
     let diffuse_spread = light_spread * 0.65;
     let arc_hi = clamp(1.0 - angle / light_spread, 0.0, 1.0);
     let arc_glow = clamp(1.0 - angle / diffuse_spread, 0.0, 1.0);
     let flank_shade = clamp((angle - 0.85) / 0.72, 0.0, 1.0);
 
-    // 1pt solid highlight line hugging the boundary + 4px tight inner glow
     let dist_edge = -d;
-    let line_1px = 1.0 - smoothstep(0.45, 1.45, dist_edge);
-    let glow_4px = (1.0 - smoothstep(0.6, 4.6, dist_edge)) * 0.60;
+    let line_1px = 1.0 - smoothstep(0.35, 1.25, dist_edge);
+    let glow_4px = (1.0 - smoothstep(0.5, 4.4, dist_edge)) * 0.62;
 
-    // Slight top bias (key light above) for unmistakable Apple Glass 3D polish
-    let top_bias = select(0.48, 1.0, f.n.y <= 0.0);
+    let top_bias = select(0.52, 1.0, f.n.y <= 0.0);
     let hi_strength = arc_hi * top_bias * u.rim_intensity;
     let glow_strength = arc_glow * top_bias * u.rim_intensity;
 
     if (is_light) {
-        glass += vec3<f32>(1.0) * (line_1px * hi_strength * 0.88 + glow_4px * glow_strength * 0.35);
-        // Dark crisp edge shade along flanks + subtle 0.6px hairline outline
-        glass = mix(glass, vec3<f32>(0.18, 0.22, 0.32), line_1px * (flank_shade * 0.22 + 0.10));
+        glass += vec3<f32>(1.0) * (line_1px * hi_strength * 0.92 + glow_4px * glow_strength * 0.36);
+        glass = mix(glass, vec3<f32>(0.22, 0.26, 0.36), line_1px * (flank_shade * 0.20 + 0.08));
     } else {
-        glass += vec3<f32>(0.96, 0.98, 1.0) * (line_1px * hi_strength * 0.56 + glow_4px * glow_strength * 0.24);
-        // Crisp dark flank shade (DARK_SHADE = 1.25) + whisper hairline
-        glass = mix(glass, vec3<f32>(0.01, 0.012, 0.02), line_1px * flank_shade * 0.42);
+        // Bright crisp crystal edge highlight + subtle glowing inner rim (true liquid glass pop!)
+        glass += vec3<f32>(0.96, 0.98, 1.0) * (line_1px * hi_strength * 0.72 + glow_4px * glow_strength * 0.28);
+        // Subtle 0.6px hairline all around so capsule never sinks into obsidian
+        glass += vec3<f32>(0.88, 0.92, 1.0) * (line_1px * 0.14);
+        glass = mix(glass, vec3<f32>(0.02, 0.025, 0.04), line_1px * flank_shade * 0.26);
     }
 
-    // Subtle interior upper-left glare on hover
+    // Crisp upper sheen across the top curve
     let uv_l = in.local_px / max(u.rect_size, vec2<f32>(1.0));
-    let sheen = pow(max(0.0, 1.0 - uv_l.y * 2.2), 2.4) * (select(0.055, 0.14, is_light) + hov * 0.03);
+    let sheen = pow(max(0.0, 1.0 - uv_l.y * 2.1), 2.3) * (select(0.095, 0.16, is_light) + hov * 0.04);
     glass += vec3<f32>(1.0) * sheen;
 
-    // High frosted opacity (0.90..0.96) prevents ANY white scrolled title bleeding through nav/player!
-    let base_a = clamp(max(u.saturation, 0.90) + hov * 0.02, 0.88, 0.96);
+    let base_a = clamp(u.saturation + hov * 0.02, 0.78, 0.92);
     return vec4<f32>(clamp(glass, vec3<f32>(0.0), vec3<f32>(1.0)), alpha_mask * base_a);
 }

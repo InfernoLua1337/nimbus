@@ -315,8 +315,8 @@ fn draw_my_wave_banner(
                             15.0,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 18),
                             Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                            Color32::WHITE,
-                            Color32::WHITE,
+                            if liked { Color32::from_rgb(255, 55, 95) } else { Color32::WHITE },
+                            if liked { Color32::from_rgb(255, 78, 114) } else { Color32::WHITE },
                             18.0,
                         )
                         .on_hover_text(loc("Like", "Нравится"))

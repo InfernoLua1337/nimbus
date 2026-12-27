@@ -141,7 +141,7 @@ pub(super) fn draw_borderless_track_tile(
                     } else {
                         Icon::Heart
                     },
-                    if liked { vis.accent } else { Color32::WHITE },
+                    if liked { Color32::from_rgb(255, 55, 95) } else { Color32::WHITE },
                 );
             }
             let mut handled = false;
@@ -706,12 +706,12 @@ pub(super) fn draw_sc_stream_track(
                         vis.surface_btn,
                         vis.surface_hover,
                         if is_liked {
-                            SC_ORANGE
+                            Color32::from_rgb(255, 55, 95)
                         } else {
                             vis.text_primary
                         },
                         if is_liked {
-                            SC_ORANGE
+                            Color32::from_rgb(255, 55, 95)
                         } else {
                             vis.text_primary
                         },
@@ -933,7 +933,7 @@ fn draw_clean_track_row_inner(
                             Color32::TRANSPARENT,
                             vis.surface_hover,
                             if is_liked {
-                                SC_ORANGE
+                                Color32::from_rgb(255, 55, 95)
                             } else {
                                 vis.text_secondary
                             },

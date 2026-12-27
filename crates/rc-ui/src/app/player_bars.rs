@@ -216,8 +216,8 @@ impl RustsoundApp {
                         13.5,
                         Color32::TRANSPARENT,
                         hover_bg,
-                        if liked { scrubber_accent } else { text_secondary },
-                        if liked { scrubber_accent } else { text_primary },
+                        if liked { Color32::from_rgb(255, 55, 95) } else { text_secondary },
+                        if liked { Color32::from_rgb(255, 55, 95) } else { text_primary },
                         6.0,
                     )
                     .clicked()
@@ -543,7 +543,7 @@ impl RustsoundApp {
                         15.0,
                         Color32::TRANSPARENT,
                         hover_bg,
-                        if liked { accent } else { text_secondary },
+                        if liked { Color32::from_rgb(255, 55, 95) } else { text_secondary },
                         text_primary,
                         15.0,
                     )
@@ -1207,8 +1207,8 @@ impl RustsoundApp {
                         14.0,
                         Color32::TRANSPARENT,
                         hover_bg,
-                        if liked { scrubber_accent } else { text_secondary },
-                        if liked { scrubber_accent } else { text_primary },
+                        if liked { Color32::from_rgb(255, 55, 95) } else { text_secondary },
+                        if liked { Color32::from_rgb(255, 55, 95) } else { text_primary },
                         6.0,
                     )
                     .clicked()

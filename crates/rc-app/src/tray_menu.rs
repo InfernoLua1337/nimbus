@@ -1193,7 +1193,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
                 ItemKind::Open => ([242, 244, 248], [210, 216, 228], TrayIconShape::Open),
                 ItemKind::Like => (
                     [242, 244, 248],
-                    if snap.is_liked { acc } else { [210, 216, 228] },
+                    if snap.is_liked { [255, 55, 95] } else { [210, 216, 228] },
                     if snap.is_liked {
                         TrayIconShape::HeartFilled
                     } else {

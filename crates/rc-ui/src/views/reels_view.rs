@@ -408,8 +408,8 @@ pub fn render_reels_page(
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                             },
                             Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                            if liked { brand_hi } else { text_primary },
-                            brand_hi,
+                            if liked { Color32::from_rgb(255, 55, 95) } else { text_primary },
+                            if liked { Color32::from_rgb(255, 78, 114) } else { text_primary },
                             19.0,
                         )
                         .on_hover_text(loc("Like", "Лайк"))

@@ -104,12 +104,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.78, 0.88, 0.94), lobe3 * 0.34);
         color += vec3<f32>(1.0, 1.0, 1.0) * (silk * 0.12);
     } else {
-        // Rich midnight-slate obsidian (#080B12 -> #111622) with luminous indigo, slate-teal & pearl silk waves.
-        color = mix(vec3<f32>(0.032, 0.042, 0.068), vec3<f32>(0.062, 0.078, 0.122), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
-        color += vec3<f32>(0.095, 0.145, 0.285) * (lobe1 * (0.78 + bass * 0.18));
-        color += vec3<f32>(0.115, 0.095, 0.245) * (lobe2 * 0.68);
-        color += vec3<f32>(0.065, 0.135, 0.215) * (lobe3 * 0.56);
-        color += vec3<f32>(0.36, 0.44, 0.64) * (silk * (0.14 + bass * 0.08));
+        // Deep velvet obsidian-slate (#07090F -> #0E131E) with refined sculpted silk waves
+        // (contrasts cleanly with luminous frosted Liquid Glass capsules!)
+        color = mix(vec3<f32>(0.028, 0.036, 0.056), vec3<f32>(0.048, 0.062, 0.098), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
+        color += vec3<f32>(0.062, 0.094, 0.195) * (lobe1 * (0.72 + bass * 0.18));
+        color += vec3<f32>(0.076, 0.062, 0.168) * (lobe2 * 0.62);
+        color += vec3<f32>(0.042, 0.088, 0.148) * (lobe3 * 0.48);
+        color += vec3<f32>(0.24, 0.30, 0.46) * (silk * (0.12 + bass * 0.07));
     }
 
     // Whisper-calm cover mood echo (keeps the app cohesive without turning muddy brown/red!).

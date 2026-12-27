@@ -218,8 +218,8 @@ impl RustsoundApp {
                     lp.refraction = 1.05;
                     lp.dispersion = 0.35;
                     lp.bevel_px = 18.0;
-                    lp.rim_intensity = 1.05;
-                    lp.saturation = 0.92;
+                    lp.rim_intensity = 1.08;
+                    lp.saturation = 0.86;
                     lp.hover_t = pill_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, hdr_ui.painter(), pill_rect, lp);
 
@@ -275,8 +275,8 @@ impl RustsoundApp {
                     bf_lp.bevel_px = 14.0;
                     bf_lp.refraction = 0.95;
                     bf_lp.dispersion = 0.28;
-                    bf_lp.rim_intensity = 1.0;
-                    bf_lp.saturation = 0.90;
+                    bf_lp.rim_intensity = 1.04;
+                    bf_lp.saturation = 0.85;
                     bf_lp.hover_t = bf_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), bf_rect, bf_lp);
                     // Subtle center hairline divider inside Back/Forward capsule
@@ -400,8 +400,8 @@ impl RustsoundApp {
                             0.60,
                         );
                         act_lp.bevel_px = 14.0;
-                        act_lp.rim_intensity = 1.0;
-                        act_lp.saturation = 0.90;
+                        act_lp.rim_intensity = 1.04;
+                        act_lp.saturation = 0.85;
                         crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), act_rect, act_lp);
 
                         let mut au = ui.new_child(egui::UiBuilder::new().max_rect(act_rect.shrink2(Vec2::new(5.0, 3.0))));
@@ -574,8 +574,8 @@ impl RustsoundApp {
                             lp.refraction = 1.10;
                             lp.dispersion = 0.34;
                             lp.bevel_px = 22.0;
-                            lp.rim_intensity = 1.05;
-                            lp.saturation = 0.93;
+                            lp.rim_intensity = 1.08;
+                            lp.saturation = 0.89;
                             lp.hover_t = dock_hov;
                             crate::gpu_glass::paint_liquid_glass_rect(
                                 ctx,

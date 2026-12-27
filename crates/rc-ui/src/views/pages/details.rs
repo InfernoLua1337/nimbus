@@ -208,12 +208,12 @@ pub(super) fn render_track_hero_page(
                     vis.surface_btn,
                     vis.surface_hover,
                     if is_liked {
-                        SC_ORANGE
+                        Color32::from_rgb(255, 55, 95)
                     } else {
                         vis.text_primary
                     },
                     if is_liked {
-                        SC_ORANGE
+                        Color32::from_rgb(255, 55, 95)
                     } else {
                         vis.text_primary
                     },
