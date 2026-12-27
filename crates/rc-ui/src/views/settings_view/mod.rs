@@ -603,6 +603,128 @@ pub fn render_settings_view(
                 ui.add_space(12.0);
 
                 // =========================================================================
+                // Единый раздел «Оформление» — все новые визуальные тумблеры в одном месте
+                // =========================================================================
+                Frame::new()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(1.0, card_stroke))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(txt_bold(loc("Appearance & Effects", "Оформление и эффекты"), 15.0, text_primary));
+                        ui.add_space(10.0);
+                        ui.label(txt_reg(loc("Font (live preview)", "Шрифт (тест на лету)"), 13.0, text_secondary));
+                        ui.add_space(6.0);
+                        if segmented_bar(
+                            ui,
+                            &mut theme.studio.font_preset,
+                            &[
+                                (crate::theme::FontPreset::Inter, "Inter"),
+                                (crate::theme::FontPreset::Manrope, "Manrope"),
+                                (crate::theme::FontPreset::Onest, "Onest"),
+                            ],
+                            seg_bg,
+                            seg_act,
+                            text_secondary,
+                            text_primary,
+                            10.0,
+                        ) {
+                            studio_drawer.fonts_dirty = true;
+                            theme_changed = true;
+                        }
+                        ui.add_space(12.0);
+                        let mut gpu_glass_on = theme.studio.widgets.show_ambient_glow;
+                        if toggle_row(
+                            ui,
+                            "app_wgpu_glass",
+                            loc("GPU Liquid Glass shaders (wgpu)", "Шейдеры Liquid Glass (wgpu)"),
+                            &mut gpu_glass_on,
+                            text_primary,
+                            text_primary,
+                        ) {
+                            theme.studio.widgets.show_ambient_glow = gpu_glass_on;
+                            hub.prefs.performance_profile = if gpu_glass_on {
+                                PerformanceProfile::Classic
+                            } else {
+                                PerformanceProfile::Lite
+                            };
+                            images.set_profile(hub.prefs.performance_profile);
+                            hub.save_prefs();
+                            theme_changed = true;
+                        }
+                        ui.add_space(8.0);
+                        if toggle_row(
+                            ui,
+                            "app_time_atmosphere",
+                            loc("Time-of-day Atmosphere", "Атмосфера по времени суток"),
+                            &mut hub.prefs.time_atmosphere,
+                            text_primary,
+                            text_primary,
+                        ) {
+                            hub.save_prefs();
+                        }
+                        ui.add_space(8.0);
+                        if toggle_row(
+                            ui,
+                            "app_mood_lens",
+                            loc("Glass Mood Lens (cover hover tint)", "Mood Lens (оттенок фона от обложки)"),
+                            &mut hub.prefs.glass_mood_lens,
+                            text_primary,
+                            text_primary,
+                        ) {
+                            hub.save_prefs();
+                        }
+                        ui.add_space(8.0);
+                        let mut island_on = extras.glass_layout.panel(PanelKind::Player).dynamic_island;
+                        if toggle_row_with_help(
+                            ui,
+                            "app_live_island",
+                            loc("Live Listening Island (HUD)", "Остров прослушивания (HUD поверх окон)"),
+                            loc(
+                                "Floats at top of screen above apps & borderless games. Note: Windows exclusive-fullscreen games bypass OS overlays.",
+                                "Плавающая капсула сверху экрана поверх программ и игр в оконном/borderless режиме. В эксклюзивном fullscreen Windows скрывает поверх-окна.",
+                            ),
+                            &mut island_on,
+                            text_primary,
+                            text_primary,
+                        ) {
+                            let p = extras.glass_layout.panel_mut(PanelKind::Player);
+                            p.dynamic_island = island_on;
+                            p.detached = island_on;
+                            p.visible = true;
+                            if island_on {
+                                let sw = ui.ctx().content_rect().width().max(800.0);
+                                p.detached_pos = [((sw - 264.0) * 0.5).max(20.0), 18.0];
+                                hub.push_toast(loc(
+                                    "Live Listening Island enabled at top of screen",
+                                    "Остров прослушивания включён вверху экрана",
+                                ));
+                            }
+                            extras.layout_dirty = true;
+                        }
+                        ui.add_space(8.0);
+                        let mut dsp_sf = audio.dsp_config();
+                        if toggle_row_with_help(
+                            ui,
+                            "app_sweet_fades",
+                            loc("Smart Automix (Sweet Fades)", "Умное сведение (Sweet Fades)"),
+                            loc(
+                                "Automatically trims leading/trailing silence and applies a smooth 4.5s equal-power crossfade.",
+                                "Автоматически срезает тишину в начале/конце треков и сводит их плавным equal-power кроссфейдом 4.5 с.",
+                            ),
+                            &mut dsp_sf.sweet_fades,
+                            text_primary,
+                            text_primary,
+                        ) {
+                            let _ = hub.api.storage().set_json("dsp_config", &dsp_sf);
+                            audio.update_dsp(dsp_sf);
+                        }
+                    });
+
+                ui.add_space(12.0);
+
+                // =========================================================================
                 // Language, game mode and hotkeys
                 // =========================================================================
                 ui.vertical(|ui| {
@@ -1275,92 +1397,6 @@ pub fn render_settings_view(
                                 audio.update_dsp(dsp_norm);
                             }
 
-                            ui.add_space(12.0);
-                            ui.label(txt_reg(loc("Font (live preview)", "Шрифт (тест на лету)"), 13.0, text_secondary));
-                            ui.add_space(6.0);
-                            if segmented_bar(
-                                ui,
-                                &mut theme.studio.font_preset,
-                                &[
-                                    (crate::theme::FontPreset::Inter, "Inter"),
-                                    (crate::theme::FontPreset::Manrope, "Manrope"),
-                                    (crate::theme::FontPreset::Onest, "Onest"),
-                                ],
-                                seg_bg,
-                                seg_act,
-                                text_secondary,
-                                text_primary,
-                                10.0,
-                            ) {
-                                studio_drawer.fonts_dirty = true;
-                                theme_changed = true;
-                            }
-                            ui.add_space(10.0);
-                            let mut gpu_glass_on = theme.studio.widgets.show_ambient_glow;
-                            if toggle_row(
-                                ui,
-                                "settings_wgpu_glass",
-                                loc("GPU Liquid Glass shaders (wgpu)", "Шейдеры Liquid Glass (wgpu)"),
-                                &mut gpu_glass_on,
-                                text_primary,
-                                text_primary,
-                            ) {
-                                theme.studio.widgets.show_ambient_glow = gpu_glass_on;
-                                hub.prefs.performance_profile = if gpu_glass_on {
-                                    PerformanceProfile::Classic
-                                } else {
-                                    PerformanceProfile::Lite
-                                };
-                                images.set_profile(hub.prefs.performance_profile);
-                                hub.save_prefs();
-                                theme_changed = true;
-                            }
-                            ui.add_space(8.0);
-                            let mut island_on = extras.glass_layout.panel(PanelKind::Player).dynamic_island;
-                            if toggle_row(
-                                ui,
-                                "settings_live_island",
-                                loc("Live Listening Island (HUD)", "Остров прослушивания (HUD поверх окон)"),
-                                &mut island_on,
-                                text_primary,
-                                text_primary,
-                            ) {
-                                let p = extras.glass_layout.panel_mut(PanelKind::Player);
-                                p.dynamic_island = island_on;
-                                p.detached = island_on;
-                                p.visible = true;
-                                if island_on {
-                                    let sw = ui.ctx().content_rect().width().max(800.0);
-                                    p.detached_pos = [((sw - 264.0) * 0.5).max(20.0), 18.0];
-                                    hub.push_toast(loc(
-                                        "Live Listening Island enabled at top of screen",
-                                        "Остров прослушивания включён вверху экрана",
-                                    ));
-                                }
-                                extras.layout_dirty = true;
-                            }
-                            ui.add_space(8.0);
-                            if toggle_row(
-                                ui,
-                                "settings_time_atmosphere",
-                                loc("Time-of-day Atmosphere", "Атмосфера по времени суток"),
-                                &mut hub.prefs.time_atmosphere,
-                                text_primary,
-                                text_primary,
-                            ) {
-                                hub.save_prefs();
-                            }
-                            ui.add_space(8.0);
-                            if toggle_row(
-                                ui,
-                                "settings_mood_lens",
-                                loc("Glass Mood Lens (cover hover tint)", "Mood Lens (оттенок фона от обложки)"),
-                                &mut hub.prefs.glass_mood_lens,
-                                text_primary,
-                                text_primary,
-                            ) {
-                                hub.save_prefs();
-                            }
                             ui.add_space(8.0);
                             if toggle_row(
                                 ui,

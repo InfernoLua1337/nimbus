@@ -1754,6 +1754,12 @@ impl eframe::App for RustsoundApp {
             self.last_cover_url = cur_cover;
             self.anims
                 .trigger(AnimSlot::CoverCrossfade, 0.0, 1.0, AnimKind::CoverSwap);
+            // Automatically fetch track waveform so the clickable Drop Marker appears on every track!
+            if let Some(ref cur_tr) = snap.current_track
+                && !cur_tr.is_local()
+            {
+                let _ = self.hub.request_waveform(cur_tr);
+            }
         }
         self.anims.animate(
             AnimSlot::DspDrawer,

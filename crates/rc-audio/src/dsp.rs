@@ -105,6 +105,9 @@ pub struct DspConfig {
     /// Skip leading and trailing near-silence (`< -48 dBFS`) automatically.
     #[serde(default)]
     pub skip_silence: bool,
+    /// Smart Automix / Sweet Fades: auto-trim silence + smooth 4.5s equal-power crossfade.
+    #[serde(default)]
+    pub sweet_fades: bool,
     /// Prefer low-latency WASAPI Exclusive stream config when supported (falls back to Shared).
     #[serde(default)]
     pub wasapi_exclusive: bool,
@@ -234,6 +237,7 @@ impl DspConfig {
             target_lufs: default_target_lufs(),
             crossfade_secs: 0.0,
             skip_silence: false,
+            sweet_fades: false,
             wasapi_exclusive: false,
         }
     }

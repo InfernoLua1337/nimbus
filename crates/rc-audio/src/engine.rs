@@ -801,6 +801,7 @@ impl AudioEngine {
         next.target_lufs = cur.target_lufs;
         next.crossfade_secs = cur.crossfade_secs;
         next.skip_silence = cur.skip_silence;
+        next.sweet_fades = cur.sweet_fades;
         next.wasapi_exclusive = cur.wasapi_exclusive;
         let _ = self.api.storage().set_json("dsp_config", &next);
         self.update_dsp(next);
@@ -2748,13 +2749,18 @@ fn spawn_cpal_output_thread(
                         if atomics_cb.dsp_dirty.swap(false, Ordering::AcqRel) {
                             let cfg = st.dsp_cfg.clone();
                             current_speed = cfg.speed.clamp(0.55, 1.55) as f64;
+                            let eff_xfade = if cfg.sweet_fades {
+                                cfg.crossfade_secs.max(4.5)
+                            } else {
+                                cfg.crossfade_secs
+                            };
                             atomics_cb.crossfade_bits.store(
-                                cfg.crossfade_secs.clamp(0.0, 12.0).to_bits(),
+                                eff_xfade.clamp(0.0, 12.0).to_bits(),
                                 Ordering::Relaxed,
                             );
                             atomics_cb
                                 .skip_silence
-                                .store(cfg.skip_silence, Ordering::Relaxed);
+                                .store(cfg.skip_silence || cfg.sweet_fades, Ordering::Relaxed);
                             dsp.apply_config(cfg);
                         }
                     }

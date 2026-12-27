@@ -708,11 +708,29 @@ impl RustsoundApp {
                         let frac = (peak_idx as f32 / (wf.len() - 1).max(1) as f32).clamp(0.06, 0.94);
                         let dx = scrub_cursor_min.x + frac * scrub_w;
                         let dy = bot_row_rect.center().y;
+                        let drop_rect = Rect::from_center_size(Pos2::new(dx, dy), Vec2::splat(14.0));
+                        let drop_resp = ui
+                            .interact(drop_rect, Id::unique("yl_drop_marker"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{} · {}",
+                                loc("Jump to drop", "Перейти к дропу"),
+                                format_time_secs(snap.duration_secs * frac as f64)
+                            ));
+                        let r_dot = if drop_resp.hovered() { 4.2 } else { 3.0 };
                         ui.painter().circle_filled(
                             Pos2::new(dx, dy),
-                            2.8,
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 230),
+                            r_dot + 2.5,
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if drop_resp.hovered() { 110 } else { 52 }),
                         );
+                        ui.painter().circle_filled(
+                            Pos2::new(dx, dy),
+                            r_dot,
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 245),
+                        );
+                        if drop_resp.clicked() {
+                            self.audio.seek_fraction(frac);
+                        }
                     }
                 }
                 ui.allocate_ui_with_layout(
@@ -734,7 +752,7 @@ impl RustsoundApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mut vol = snap.volume;
-                let vol_w = (right_w - 168.0).clamp(42.0, 86.0);
+                let vol_w = (right_w - 224.0).clamp(42.0, 82.0);
                 if sleek_slider(ui, "yl_vol", &mut vol, 0.0..=1.0, vol_w, text_primary) {
                     self.audio.set_volume(vol);
                 }
@@ -788,6 +806,67 @@ impl RustsoundApp {
                 }
 
                 if let Some(ref cur_tr) = snap.current_track {
+                    if icon_btn(
+                        ui,
+                        "yl_snapshot",
+                        Icon::Share,
+                        Vec2::splat(28.0),
+                        13.5,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        text_secondary,
+                        text_primary,
+                        14.0,
+                    )
+                    .on_hover_text(loc("Save Audio Snapshot PNG", "Сохранить Audio Snapshot (PNG-карточка)"))
+                    .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!("nimbus_snapshot_{}.png", cur_tr.id))
+                            .add_filter("PNG Image", &["png"])
+                            .save_file()
+                    {
+                        let title = cur_tr.title.clone();
+                        let artist = cur_tr.user.display_name().to_string();
+                        let ts = if let (Some(a), Some(b)) = self.audio.ab_loop() {
+                            format!("{} – {}", format_time_secs(a), format_time_secs(b))
+                        } else {
+                            format_time_secs(snap.position_secs)
+                        };
+                        let wf = self.hub.waveforms.get(&cur_tr.id).cloned().unwrap_or_default();
+                        let prog_f = if snap.duration_secs > 0.1 {
+                            (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let art_url = cur_tr.best_artwork_url();
+                        let net = self.hub.api.net().clone();
+                        let inbox = self.hub.inbox.clone();
+                        self.hub.rt.spawn(async move {
+                            let cover_bytes = if let Some(u) = art_url {
+                                net.get_bytes(&u, &[]).await.ok().map(|r| r.body)
+                            } else {
+                                None
+                            };
+                            let img = crate::views::stats_view::render_share_track_card(
+                                &title,
+                                &artist,
+                                &ts,
+                                &wf,
+                                prog_f,
+                                cover_bytes.as_deref(),
+                            );
+                            match img.save(&path) {
+                                Ok(()) => inbox.send(crate::state::AsyncMessage::Toast(format!(
+                                    "{}: {}",
+                                    loc("Snapshot saved", "Снапшот сохранён"),
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ))),
+                                Err(e) => inbox.send(crate::state::AsyncMessage::Toast(format!(
+                                    "Snapshot error: {e}"
+                                ))),
+                            }
+                        });
+                    }
                     if icon_btn(
                         ui,
                         "yl_sim_vibe",

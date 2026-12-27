@@ -766,16 +766,16 @@ pub fn render_share_track_card(
     let h = 420u32;
     let mut img = RgbaImage::new(w, h);
 
-    // Sleek dark obsidian gradient backdrop
+    // Sleek charcoal-obsidian Nimbus gradient backdrop
     for y in 0..h {
         let fy = y as f32 / h as f32;
         for x in 0..w {
             let fx = x as f32 / w as f32;
             let d = ((fx - 0.18).powi(2) + (fy - 0.5).powi(2)).sqrt();
             let glow = (1.0 - d * 1.4).clamp(0.0, 1.0).powf(2.0);
-            let r = (12.0 + glow * 46.0) as u8;
-            let g = (12.0 + glow * 20.0) as u8;
-            let b = (15.0 + glow * 10.0) as u8;
+            let r = (10.0 + glow * 26.0) as u8;
+            let g = (12.0 + glow * 32.0) as u8;
+            let b = (18.0 + glow * 48.0) as u8;
             img.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
@@ -865,9 +865,9 @@ pub fn render_share_track_card(
         let by = wf_y + (wf_h - bh) / 2;
         let frac = i as f32 / bars as f32;
         let col = if frac <= progress_frac {
-            Rgba([255, 85, 0, 255])
+            Rgba([242, 246, 255, 255])
         } else {
-            Rgba([255, 255, 255, 85])
+            Rgba([255, 255, 255, 72])
         };
         for yy in by..by + bh {
             for xx in bx..(bx + 4).min(w - 1) {
