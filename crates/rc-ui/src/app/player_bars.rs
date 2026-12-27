@@ -681,6 +681,7 @@ impl RustsoundApp {
                 } else {
                     0.0
                 };
+                let scrub_cursor_min = ui.cursor().min;
                 if let Some(sf) = sc_scrubber(
                     ui,
                     "yl_main_scrub",
@@ -690,6 +691,29 @@ impl RustsoundApp {
                     accent,
                 ) {
                     self.audio.seek_fraction(sf);
+                }
+                // Subtle "Drop / Peak" marker computed from track waveform peaks.
+                if let Some(ref tr) = snap.current_track
+                    && let Some(wf) = self.hub.waveforms.get(&tr.id)
+                    && wf.len() >= 12
+                {
+                    if let Some((peak_idx, &peak_val)) = wf
+                        .iter()
+                        .enumerate()
+                        .skip(wf.len() / 10)
+                        .take((wf.len() * 8) / 10)
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        && peak_val > 0.35
+                    {
+                        let frac = (peak_idx as f32 / (wf.len() - 1).max(1) as f32).clamp(0.06, 0.94);
+                        let dx = scrub_cursor_min.x + frac * scrub_w;
+                        let dy = bot_row_rect.center().y;
+                        ui.painter().circle_filled(
+                            Pos2::new(dx, dy),
+                            2.8,
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 230),
+                        );
+                    }
                 }
                 ui.allocate_ui_with_layout(
                     Vec2::new(time_w, 16.0),
@@ -761,6 +785,26 @@ impl RustsoundApp {
                         .api
                         .storage()
                         .set_json("glass_layout_v1", &self.glass_layout);
+                }
+
+                if let Some(ref cur_tr) = snap.current_track {
+                    if icon_btn(
+                        ui,
+                        "yl_sim_vibe",
+                        Icon::Sparkles,
+                        Vec2::splat(28.0),
+                        14.0,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        text_secondary,
+                        text_primary,
+                        14.0,
+                    )
+                    .on_hover_text(loc("Queue 5 similar tracks next", "Добавить 5 похожих треков далее"))
+                    .clicked()
+                    {
+                        self.hub.queue_similar_vibe(cur_tr.clone(), self.audio.clone());
+                    }
                 }
 
                 let sleep_btn = icon_btn(

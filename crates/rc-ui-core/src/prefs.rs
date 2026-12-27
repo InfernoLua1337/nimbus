@@ -112,6 +112,10 @@ pub struct AppPrefs {
     pub pause_on_device_disconnect: bool,
     #[serde(default)]
     pub perf_hud_open: bool,
+    #[serde(default = "default_true_pref")]
+    pub time_atmosphere: bool,
+    #[serde(default = "default_true_pref")]
+    pub glass_mood_lens: bool,
 }
 
 fn default_true_pref() -> bool {
@@ -144,6 +148,8 @@ impl Default for AppPrefs {
             auto_skip_errors: true,
             pause_on_device_disconnect: true,
             perf_hud_open: false,
+            time_atmosphere: true,
+            glass_mood_lens: true,
         }
     }
 }

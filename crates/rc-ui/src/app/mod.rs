@@ -190,7 +190,7 @@ impl eframe::App for StartingApp {
                 _ => self.failed = true,
             }
         }
-        if let Some(app) = &mut self.ready { app.logic(ctx, frame); } else if !self.failed { ctx.request_repaint_after(std::time::Duration::from_millis(32)); }
+        if let Some(app) = &mut self.ready { app.logic(ctx, frame); } else if !self.failed { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -201,26 +201,79 @@ impl eframe::App for StartingApp {
         }
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
+        // Full-window velvet obsidian backdrop so maximized launch never shows a stark black void.
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(8, 11, 18));
         let center = rect.center();
-        let card = Rect::from_center_size(center,Vec2::splat(238.0));
-        ui.painter().rect_filled(card, 24.0, Color32::from_rgb(17,19,24));
+        let card = Rect::from_center_size(center, Vec2::new(268.0, 260.0));
+        ui.painter().add(egui::epaint::Shadow {
+            offset: [0, 18],
+            blur: 48,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        }.as_shape(card, CornerRadius::same(28)));
+        ui.painter().rect_filled(card, 28.0, Color32::from_rgba_unmultiplied(20, 25, 38, 232));
+        ui.painter().rect_stroke(
+            card,
+            28.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            egui::StrokeKind::Inside,
+        );
         let elapsed = self.shown.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
-        let size = 84.0 + 8.0 * (elapsed*4.0).min(1.0);
-        draw_brand_logo(&ctx,ui.painter(),Rect::from_center_size(center-Vec2::new(0.0,39.0),Vec2::splat(size)),Color32::WHITE);
-        ui.painter().text(center+Vec2::new(0.0,23.0),Align2::CENTER_CENTER,"Rustsound",egui::FontId::proportional(27.0),Color32::WHITE);
+        let size = 78.0 + 6.0 * (elapsed * 4.5).min(1.0);
+        draw_brand_logo(
+            &ctx,
+            ui.painter(),
+            Rect::from_center_size(center - Vec2::new(0.0, 48.0), Vec2::splat(size)),
+            Color32::WHITE,
+        );
+        ui.painter().text(
+            center + Vec2::new(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            "Nimbus",
+            egui::FontId::proportional(26.0),
+            Color32::from_rgb(245, 247, 252),
+        );
         if self.failed {
-            ui.painter().text(center + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, "Не удалось открыть библиотеку. Перезапусти приложение.", egui::FontId::proportional(14.0), SC_ORANGE);
+            ui.painter().text(
+                center + Vec2::new(0.0, 56.0),
+                Align2::CENTER_CENTER,
+                "Не удалось открыть библиотеку.\nПерезапусти приложение.",
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(255, 110, 125),
+            );
         } else {
             let time = ctx.input(|i| i.time) as f32;
             for k in -4..=4 {
                 let x = k as f32;
-                let h = 9.0 + 5.0 * (time * 6.0 - x * 0.75).sin();
-                let bar = Rect::from_center_size(center + Vec2::new(6.0*x, 72.0),Vec2::new(3.0,h*2.0));
-                ui.painter().rect_filled(bar, 2.0, SC_ORANGE);
+                let h = 6.5 + 5.5 * (time * 6.0 - x * 0.72).sin();
+                let bar = Rect::from_center_size(
+                    center + Vec2::new(7.0 * x, 64.0),
+                    Vec2::new(3.2, h * 2.0),
+                );
+                let a = (175.0 + 70.0 * (time * 6.0 - x * 0.72).sin().max(0.0)).round() as u8;
+                ui.painter().rect_filled(bar, 2.0, Color32::from_rgba_unmultiplied(212, 224, 248, a));
             }
+            ui.painter().text(
+                center + Vec2::new(0.0, 96.0),
+                Align2::CENTER_CENTER,
+                "Запуск…",
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(148, 158, 180),
+            );
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        if ui.put(Rect::from_min_size(card.right_top() - Vec2::new(40.0,-8.0),Vec2::splat(32.0)), egui::Button::new("×")).clicked() {
+        let close_r = Rect::from_min_size(card.right_top() - Vec2::new(40.0, -12.0), Vec2::splat(28.0));
+        let close_resp = ui.interact(close_r, Id::unique("nimbus_splash_close"), Sense::click());
+        if close_resp.hovered() {
+            ui.painter().rect_filled(close_r, 14.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24));
+        }
+        draw_icon(
+            ui.painter(),
+            close_r.shrink(7.0),
+            Icon::Close,
+            if close_resp.hovered() { Color32::WHITE } else { Color32::from_rgb(165, 174, 194) },
+        );
+        if close_resp.clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
@@ -407,11 +460,6 @@ impl RustsoundApp {
             }
         }
         let onboarding = OnboardingState::new(hub.prefs.performance_profile);
-        let pixels = (92.0 * ctx.pixels_per_point()).ceil() as u32;
-        let _ = crate::icons::get_brand_logo_texture(&ctx, 32, 23);
-        if pixels > 96 {
-            let _ = crate::icons::get_brand_logo_texture(&ctx, pixels, pixels);
-        }
 
         if net_cfg.keep_local_bridge_running {
             let net_cl = net.clone();
@@ -1018,7 +1066,7 @@ impl RustsoundApp {
         }
     }
 
-    fn draw_dx12_glass_backdrop(&self, ctx: &Context, accent: Color32, is_auth: bool, screen: Rect) {
+    fn draw_dx12_glass_backdrop(&self, ctx: &Context, _accent: Color32, is_auth: bool, screen: Rect) {
         if self.safe_mode || self.hub.prefs.performance_profile.is_lite() {
             return;
         }
@@ -1053,22 +1101,58 @@ impl RustsoundApp {
                 .unwrap_or((-0.5, -0.5));
             let uniforms_frost = mx;
             let uniforms_glow = my;
+            // Glass Mood Lens: smoothly drift backdrop tint toward currently hovered cover art.
+            let mut mood_rgb = [0.0f32; 3];
+            let mut mood_alpha = 0.0f32;
+            if self.hub.prefs.glass_mood_lens {
+                let seen_at = ctx.data(|d| d.get_temp::<std::time::Instant>(Id::unique("rc_mood_lens_seen_at")));
+                let active_hov = seen_at.is_some_and(|at| at.elapsed().as_secs_f32() < 0.09);
+                let target_a = if active_hov { 1.0 } else { 0.0 };
+                mood_alpha = ctx.animate_bool_with_time(Id::unique("rc_mood_lens_alpha"), active_hov, 0.42);
+                if target_a > 0.5 || mood_alpha > 0.01 {
+                    let tgt = ctx.data(|d| d.get_temp::<[f32; 3]>(Id::unique("rc_mood_lens_target"))).unwrap_or([0.0; 3]);
+                    let mut cur = ctx.data(|d| d.get_temp::<[f32; 3]>(Id::unique("rc_mood_lens_cur"))).unwrap_or(tgt);
+                    for i in 0..3 {
+                        cur[i] += (tgt[i] - cur[i]) * 0.14;
+                    }
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("rc_mood_lens_cur"), cur));
+                    mood_rgb = cur;
+                    if mood_alpha > 0.01 {
+                        crate::anim::request_paced_repaint(ctx);
+                    }
+                }
+            }
+            // Time-of-day Atmosphere subtle temperature shift using local OS clock.
+            let tod_shift = if self.hub.prefs.time_atmosphere {
+                let hour = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        #[repr(C)]
+                        struct SysTime { y: u16, mo: u16, dw: u16, d: u16, h: u16, mi: u16, s: u16, ms: u16 }
+                        unsafe extern "system" { fn GetLocalTime(lp: *mut SysTime); }
+                        let mut st = SysTime { y: 0, mo: 0, dw: 0, d: 0, h: 12, mi: 0, s: 0, ms: 0 };
+                        unsafe { GetLocalTime(&mut st); }
+                        st.h
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    { 22u16 }
+                };
+                match hour {
+                    6..=10 => [-0.010, 0.012, 0.028, 1.0f32], // Crisp morning pearl-blue
+                    11..=16 => [0.004, 0.006, 0.012, 0.5],   // Balanced clear day
+                    17..=21 => [0.026, 0.010, -0.008, 1.0],  // Warm dusk amber-slate
+                    _ => [-0.008, -0.004, 0.018, 0.8],       // Deep obsidian night
+                }
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+
             let uniforms = GlassUniforms {
             resolution: [screen.width().max(1.0), screen.height().max(1.0)],
             time,
             blur_strength: if is_auth { 0.85 } else { s.blur_strength },
-            accent_primary: [
-                accent.r() as f32 / 255.0,
-                accent.g() as f32 / 255.0,
-                accent.b() as f32 / 255.0,
-                1.0,
-            ],
-            accent_secondary: [
-                s.secondary_accent[0] as f32 / 255.0,
-                s.secondary_accent[1] as f32 / 255.0,
-                s.secondary_accent[2] as f32 / 255.0,
-                1.0,
-            ],
+            accent_primary: [mood_rgb[0], mood_rgb[1], mood_rgb[2], mood_alpha],
+            accent_secondary: tod_shift,
             bg_tint: [
                 s.bg_tint[0] as f32 / 255.0,
                 s.bg_tint[1] as f32 / 255.0,

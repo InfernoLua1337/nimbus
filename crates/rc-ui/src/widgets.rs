@@ -79,6 +79,24 @@ pub fn draw_artwork_zoomed(
     if let Some(u) = url {
         if let Some(corners) = images.quad_colors(u) {
             crate::gpu_glass::record_glass_backdrop_tile(ui.ctx(), rect, corners);
+            if ui.rect_contains_pointer(rect) {
+                let mut rgb = [0.0f32; 3];
+                for c in corners {
+                    rgb[0] += (c & 255) as f32 / 255.0;
+                    rgb[1] += ((c >> 8) & 255) as f32 / 255.0;
+                    rgb[2] += ((c >> 16) & 255) as f32 / 255.0;
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("rc_mood_lens_target"),
+                        [rgb[0] * 0.25, rgb[1] * 0.25, rgb[2] * 0.25],
+                    );
+                    d.insert_temp(
+                        egui::Id::unique("rc_mood_lens_seen_at"),
+                        std::time::Instant::now(),
+                    );
+                });
+            }
         }
         if let Some(tex) = images.get_or_load(ui.ctx(), u) {
             egui::Image::from_texture(tex)

@@ -146,6 +146,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color += ring_col * (ring * 0.24);
     }
 
+    // Time-of-day Atmosphere subtle ambient temperature shift (`u.accent_secondary`).
+    if (u.accent_secondary.a > 0.001) {
+        color = clamp(color + u.accent_secondary.rgb * u.accent_secondary.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Glass Mood Lens: smooth radial bloom adopting hovered cover's palette (`u.accent_primary`).
+    if (u.accent_primary.a > 0.002) {
+        let ml_strength = clamp(u.accent_primary.a, 0.0, 1.0);
+        let ml_bloom = exp(-dot(p, p) * 1.35) * 0.72 + 0.28;
+        let ml_col = select(
+            u.accent_primary.rgb * 0.30,
+            mix(vec3<f32>(0.92), u.accent_primary.rgb, 0.45),
+            is_light
+        );
+        color = mix(color, clamp(color + ml_col, vec3<f32>(0.0), vec3<f32>(1.0)), ml_strength * ml_bloom * select(0.58, 0.30, is_light));
+    }
+
     let grain = (hash12(in.pos.xy + fract(t * 0.08) * 16.0) - 0.5) * select(0.011, 0.008, is_light);
     color = clamp(color + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(color, 1.0);

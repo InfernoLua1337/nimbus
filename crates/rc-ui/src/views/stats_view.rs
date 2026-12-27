@@ -133,7 +133,7 @@ pub fn render_stats_page(
                     )
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("rustsound_wrapped.png")
+                        .set_file_name("nimbus_wrapped.png")
                         .add_filter("PNG Image", &["png"])
                         .save_file()
                 {
@@ -296,25 +296,127 @@ pub fn render_stats_page(
             });
 
             ui.add_space(14.0);
+            ui.horizontal_top(|ui| {
+                Frame::new()
+                    .fill(surface)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(txt_med(tr("stats.peak_time"), 13.5, text_secondary));
+                            ui.add_space(12.0);
+                            ui.label(txt_bold(
+                                format!(
+                                    "{} · {:02}:00 — {:02}:00",
+                                    weekday_name(s.most_active_weekday),
+                                    s.most_active_hour,
+                                    (s.most_active_hour + 1) % 24
+                                ),
+                                14.5,
+                                text_primary,
+                            ));
+                        });
+                    });
+            });
+
+            // Taste Radar — 5-axis listening habit spider chart (pure GPU vector paths).
+            ui.add_space(14.0);
             Frame::new()
                 .fill(surface)
                 .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::symmetric(18, 12))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(txt_med(tr("stats.peak_time"), 13.5, text_secondary));
-                        ui.add_space(12.0);
-                        ui.label(txt_bold(
-                            format!(
-                                "{} · {:02}:00 — {:02}:00",
-                                weekday_name(s.most_active_weekday),
-                                s.most_active_hour,
-                                (s.most_active_hour + 1) % 24
-                            ),
-                            14.5,
-                            text_primary,
-                        ));
+                        ui.vertical(|ui| {
+                            ui.label(txt_bold(loc("Taste Radar", "Радар вкуса"), 16.0, text_primary));
+                            ui.add_space(4.0);
+                            ui.label(txt_reg(
+                                loc(
+                                    "Live balance computed from your listening history.",
+                                    "Профиль привычек на основе реальных прослушиваний.",
+                                ),
+                                12.0,
+                                text_secondary,
+                            ));
+                        });
+                        ui.add_space(24.0);
+                        let radar_sz = 196.0;
+                        let (rr, _) = ui.allocate_exact_size(Vec2::splat(radar_sz), egui::Sense::hover());
+                        let center = rr.center();
+                        let max_r = radar_sz * 0.34;
+                        let total_p = (s.total_plays as f32).max(1.0);
+                        let night_score = match s.most_active_hour {
+                            22..=23 | 0..=4 => 0.92,
+                            19..=21 | 5 => 0.68,
+                            16..=18 => 0.42,
+                            _ => 0.28,
+                        };
+                        let discovery_score = ((s.unique_artists as f32 / total_p) * 1.45).clamp(0.18, 1.0);
+                        let streak_score = (s.longest_streak_days as f32 / 14.0).clamp(0.15, 1.0);
+                        let volume_score = (s.total_minutes as f32 / 600.0).clamp(0.15, 1.0);
+                        let top_focus = s
+                            .top_artists
+                            .first()
+                            .map(|a| (a.plays as f32 / total_p * 2.2).clamp(0.20, 1.0))
+                            .unwrap_or(0.25);
+
+                        let axes: [(&str, f32); 5] = [
+                            (loc("Night", "Ночь"), night_score),
+                            (loc("Discovery", "Открытия"), discovery_score),
+                            (loc("Streak", "Стрик"), streak_score),
+                            (loc("Volume", "Объём"), volume_score),
+                            (loc("Focus", "Фокус"), top_focus),
+                        ];
+                        let p = ui.painter();
+                        // Draw concentric pentagon rings
+                        for ring in 1..=3 {
+                            let rf = max_r * (ring as f32 / 3.0);
+                            let pts: Vec<egui::Pos2> = (0..5)
+                                .map(|i| {
+                                    let ang = -std::f32::consts::FRAC_PI_2
+                                        + i as f32 * std::f32::consts::TAU / 5.0;
+                                    center + Vec2::new(ang.cos() * rf, ang.sin() * rf)
+                                })
+                                .collect();
+                            let mut closed = pts;
+                            closed.push(closed[0]);
+                            p.add(egui::Shape::line(closed, Stroke::new(1.0, border)));
+                        }
+                        // Draw spokes + labels
+                        let mut poly = Vec::with_capacity(5);
+                        for (i, (lbl, val)) in axes.iter().enumerate() {
+                            let ang = -std::f32::consts::FRAC_PI_2
+                                + i as f32 * std::f32::consts::TAU / 5.0;
+                            let outer = center + Vec2::new(ang.cos() * max_r, ang.sin() * max_r);
+                            p.line_segment([center, outer], Stroke::new(1.0, border));
+                            poly.push(center + Vec2::new(ang.cos() * max_r * *val, ang.sin() * max_r * *val));
+                            let lbl_pos =
+                                center + Vec2::new(ang.cos() * (max_r + 18.0), ang.sin() * (max_r + 16.0));
+                            p.text(
+                                lbl_pos,
+                                egui::Align2::CENTER_CENTER,
+                                *lbl,
+                                font_medium(10.5),
+                                text_secondary,
+                            );
+                        }
+                        let fill_col = Color32::from_rgba_unmultiplied(brand_hi.r(), brand_hi.g(), brand_hi.b(), 54);
+                        for i in 0..5 {
+                            p.add(egui::Shape::convex_polygon(
+                                vec![center, poly[i], poly[(i + 1) % 5]],
+                                fill_col,
+                                Stroke::NONE,
+                            ));
+                        }
+                        let mut outline = poly.clone();
+                        outline.push(poly[0]);
+                        p.add(egui::Shape::line(outline, Stroke::new(1.8, brand_hi)));
+                        for pt in poly {
+                            p.circle_filled(pt, 3.2, brand_hi);
+                        }
                     });
                 });
 

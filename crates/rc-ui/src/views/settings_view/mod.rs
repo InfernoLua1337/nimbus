@@ -1316,6 +1316,44 @@ pub fn render_settings_view(
                                 theme_changed = true;
                             }
                             ui.add_space(8.0);
+                            let mut island_on = extras.glass_layout.panel(PanelKind::Player).dynamic_island;
+                            if toggle_row(
+                                ui,
+                                "settings_live_island",
+                                loc("Live Listening Island (HUD)", "Остров прослушивания (HUD поверх окон)"),
+                                &mut island_on,
+                                text_primary,
+                                text_primary,
+                            ) {
+                                let p = extras.glass_layout.panel_mut(PanelKind::Player);
+                                p.dynamic_island = island_on;
+                                p.detached = island_on;
+                                p.visible = true;
+                                extras.layout_dirty = true;
+                            }
+                            ui.add_space(8.0);
+                            if toggle_row(
+                                ui,
+                                "settings_time_atmosphere",
+                                loc("Time-of-day Atmosphere", "Атмосфера по времени суток"),
+                                &mut hub.prefs.time_atmosphere,
+                                text_primary,
+                                text_primary,
+                            ) {
+                                hub.save_prefs();
+                            }
+                            ui.add_space(8.0);
+                            if toggle_row(
+                                ui,
+                                "settings_mood_lens",
+                                loc("Glass Mood Lens (cover hover tint)", "Mood Lens (оттенок фона от обложки)"),
+                                &mut hub.prefs.glass_mood_lens,
+                                text_primary,
+                                text_primary,
+                            ) {
+                                hub.save_prefs();
+                            }
+                            ui.add_space(8.0);
                             if toggle_row(
                                 ui,
                                 "linked_player_setting",

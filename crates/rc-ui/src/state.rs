@@ -3279,6 +3279,49 @@ impl DataHub {
         });
     }
 
+    /// Inserts up to 5 similar tracks right after the current track without wiping the queue.
+    pub fn queue_similar_vibe(&mut self, track: Track, audio: Arc<rc_audio::AudioEngine>) {
+        self.push_toast(loc("Finding similar vibe…", "Ищем похожий вайб…"));
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let tid = track.id;
+        let session = api.session_generation();
+        self.rt.spawn(async move {
+            match api.get_related_tracks(tid, 10).await {
+                Ok(rel) if !rel.is_empty() => {
+                    if api.session_generation() == session {
+                        let picked: Vec<Track> = rel
+                            .into_iter()
+                            .filter(|t| t.id != tid)
+                            .take(5)
+                            .collect();
+                        let count = picked.len();
+                        for t in picked.into_iter().rev() {
+                            audio.enqueue_next(t);
+                        }
+                        if count > 0 {
+                            inbox.send(AsyncMessage::Toast(format!(
+                                "{count} {}",
+                                loc("similar tracks queued next", "похожих трека добавлены далее")
+                            )));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    inbox.send(AsyncMessage::Toast(
+                        loc("No similar tracks found", "Похожие треки не найдены").to_string(),
+                    ));
+                }
+                Err(e) => {
+                    inbox.send(AsyncMessage::Toast(format!(
+                        "{}: {e}",
+                        loc("Error", "Ошибка")
+                    )));
+                }
+            }
+        });
+    }
+
     pub fn open_track_hero(&mut self, track: Track) {
         let tid = track.id;
         let _ = self.request_waveform(&track);

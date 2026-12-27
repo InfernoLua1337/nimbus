@@ -472,6 +472,85 @@ fn draw_my_wave_banner(
         if filter_changed {
             audio.set_wave_filter(filter);
         }
+
+        // Plexamp-inspired one-tap "Wave Recipe" chips for instant vibe steering.
+        ui.add_space(10.0);
+        let recipes: [(&str, rc_core::WaveCharacter, rc_core::WaveMood, rc_core::WaveLanguage); 4] = [
+            (
+                loc("Night Drive", "Ночная трасса"),
+                rc_core::WaveCharacter::Balanced,
+                rc_core::WaveMood::Calm,
+                rc_core::WaveLanguage::All,
+            ),
+            (
+                loc("Deep Focus", "Фокус"),
+                rc_core::WaveCharacter::Discovery,
+                rc_core::WaveMood::Calm,
+                rc_core::WaveLanguage::English,
+            ),
+            (
+                loc("High Energy", "Бодрый драйв"),
+                rc_core::WaveCharacter::Balanced,
+                rc_core::WaveMood::Energetic,
+                rc_core::WaveLanguage::All,
+            ),
+            (
+                loc("Comfort Mix", "Любимый вайб"),
+                rc_core::WaveCharacter::Favorite,
+                rc_core::WaveMood::Happy,
+                rc_core::WaveLanguage::Russian,
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (idx, (label, ch, md, lg)) in recipes.iter().enumerate() {
+                let active = filter.character == *ch && filter.mood == *md && filter.language == *lg;
+                let bg = if active {
+                    Color32::from_rgba_unmultiplied(
+                        vis.text_primary.r(),
+                        vis.text_primary.g(),
+                        vis.text_primary.b(),
+                        if is_light { 26 } else { 38 },
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        vis.text_primary.r(),
+                        vis.text_primary.g(),
+                        vis.text_primary.b(),
+                        if is_light { 10 } else { 14 },
+                    )
+                };
+                if crate::kit::pill_btn(
+                    ui,
+                    ("wave_recipe_chip", idx),
+                    label,
+                    None,
+                    Vec2::new(0.0, 26.0),
+                    bg,
+                    Color32::from_rgba_unmultiplied(
+                        vis.text_primary.r(),
+                        vis.text_primary.g(),
+                        vis.text_primary.b(),
+                        if is_light { 34 } else { 48 },
+                    ),
+                    if active { vis.text_primary } else { vis.text_secondary },
+                    Some(Color32::from_rgba_unmultiplied(
+                        vis.text_primary.r(),
+                        vis.text_primary.g(),
+                        vis.text_primary.b(),
+                        if active { 46 } else { 18 },
+                    )),
+                    13.0,
+                )
+                .clicked()
+                {
+                    filter.character = *ch;
+                    filter.mood = *md;
+                    filter.language = *lg;
+                    audio.set_wave_filter(filter);
+                }
+            }
+        });
     });
 }
 
