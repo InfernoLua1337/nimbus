@@ -161,6 +161,8 @@ fn trace_boot(label: &'static str) {
     }
 }
 
+static SPLASH_IS_LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 type FinishStartup = Box<dyn FnOnce(isize, u32, String) -> RustsoundApp + Send>;
 
 struct StartingApp {
@@ -201,77 +203,150 @@ impl eframe::App for StartingApp {
         }
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
-        // Full-window velvet obsidian backdrop so maximized launch never shows a stark black void.
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(8, 11, 18));
+        // Match active user palette from the very first frame (New Light pearl vs New Dark graphite)!
+        let is_light = *SPLASH_IS_LIGHT.get_or_init(|| {
+            rc_core::Storage::open()
+                .ok()
+                .and_then(|st| st.get_json::<UiThemeState>("ui_theme_state_v2"))
+                .is_some_and(|t| t.classic_variant == ClassicVariant::Light)
+        });
+
+        let elapsed = self.shown.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
+        let enter_t = (elapsed / 0.34).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - enter_t).powi(3);
+        let time = ctx.input(|i| i.time) as f32;
+
+        // 1. Full-window palette-matched backdrop + living breathing radial aura
+        let bg_col = if is_light {
+            Color32::from_rgb(241, 244, 250)
+        } else {
+            Color32::from_rgb(9, 10, 14)
+        };
+        ui.painter().rect_filled(rect, 0.0, bg_col);
         let center = rect.center();
-        let card = Rect::from_center_size(center, Vec2::new(268.0, 260.0));
+        let pulse = (time * 1.4).sin() * 0.5 + 0.5;
+        let aura_col = if is_light {
+            Color32::from_rgb(156, 178, 224)
+        } else {
+            Color32::from_rgb(78, 96, 148)
+        };
+        crate::icons::draw_smooth_radial_glow(
+            &ctx,
+            ui.painter(),
+            center + Vec2::new((time * 0.6).sin() * 24.0, (time * 0.45).cos() * 16.0 - 20.0),
+            280.0 + pulse * 44.0,
+            aura_col,
+            (if is_light { 0.24 } else { 0.20 }) * ease,
+        );
+
+        // 2. Smoothly animated centered frosted glass card matching active theme
+        let scale = 0.93 + 0.07 * ease;
+        let slide_y = (1.0 - ease) * 16.0;
+        let card_sz = Vec2::new(280.0, 268.0) * scale;
+        let card = Rect::from_center_size(center + Vec2::new(0.0, slide_y), card_sz);
+        let card_bg = if is_light {
+            Color32::from_rgba_unmultiplied(252, 253, 255, (238.0 * ease) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(18, 20, 28, (234.0 * ease) as u8)
+        };
+        let card_rim = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, (28.0 * ease) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * ease) as u8)
+        };
+        let fg_pri = if is_light {
+            Color32::from_rgba_unmultiplied(18, 22, 32, (255.0 * ease) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(245, 247, 252, (255.0 * ease) as u8)
+        };
+        let fg_sub = if is_light {
+            Color32::from_rgba_unmultiplied(88, 98, 120, (255.0 * ease) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(148, 158, 180, (255.0 * ease) as u8)
+        };
+
         ui.painter().add(egui::epaint::Shadow {
             offset: [0, 18],
             blur: 48,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, ((if is_light { 36.0 } else { 140.0 }) * ease) as u8),
         }.as_shape(card, CornerRadius::same(28)));
-        ui.painter().rect_filled(card, 28.0, Color32::from_rgba_unmultiplied(20, 25, 38, 232));
+        ui.painter().rect_filled(card, 28.0, card_bg);
         ui.painter().rect_stroke(
             card,
             28.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            Stroke::new(1.0, card_rim),
             egui::StrokeKind::Inside,
         );
-        let elapsed = self.shown.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
-        let size = 78.0 + 6.0 * (elapsed * 4.5).min(1.0);
+
+        let logo_breath = 1.0 + (time * 2.2).sin() * 0.03;
+        let logo_sz = 78.0 * scale * logo_breath;
         draw_brand_logo(
             &ctx,
             ui.painter(),
-            Rect::from_center_size(center - Vec2::new(0.0, 48.0), Vec2::splat(size)),
-            Color32::WHITE,
+            Rect::from_center_size(card.center() - Vec2::new(0.0, 48.0 * scale), Vec2::splat(logo_sz)),
+            fg_pri,
         );
         ui.painter().text(
-            center + Vec2::new(0.0, 16.0),
+            card.center() + Vec2::new(0.0, 16.0 * scale),
             Align2::CENTER_CENTER,
             "Nimbus",
-            egui::FontId::proportional(26.0),
-            Color32::from_rgb(245, 247, 252),
+            egui::FontId::proportional((26.0 * scale).round()),
+            fg_pri,
         );
         if self.failed {
             ui.painter().text(
-                center + Vec2::new(0.0, 56.0),
+                card.center() + Vec2::new(0.0, 56.0 * scale),
                 Align2::CENTER_CENTER,
                 "Не удалось открыть библиотеку.\nПерезапусти приложение.",
                 egui::FontId::proportional(13.0),
-                Color32::from_rgb(255, 110, 125),
+                Color32::from_rgb(255, 65, 95),
             );
         } else {
-            let time = ctx.input(|i| i.time) as f32;
-            for k in -4..=4 {
-                let x = k as f32;
-                let h = 6.5 + 5.5 * (time * 6.0 - x * 0.72).sin();
-                let bar = Rect::from_center_size(
-                    center + Vec2::new(7.0 * x, 64.0),
-                    Vec2::new(3.2, h * 2.0),
-                );
-                let a = (175.0 + 70.0 * (time * 6.0 - x * 0.72).sin().max(0.0)).round() as u8;
-                ui.painter().rect_filled(bar, 2.0, Color32::from_rgba_unmultiplied(212, 224, 248, a));
-            }
+            // Smooth gliding pill progress bar + crisp wave dots
+            let track_r = Rect::from_center_size(
+                card.center() + Vec2::new(0.0, 58.0 * scale),
+                Vec2::new(132.0 * scale, 4.0),
+            );
+            let track_bg = if is_light {
+                Color32::from_rgba_unmultiplied(15, 23, 42, (24.0 * ease) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * ease) as u8)
+            };
+            ui.painter().rect_filled(track_r, 2.0, track_bg);
+            let phase = (time * 0.85) % 1.0;
+            let bar_w = track_r.width() * 0.36;
+            let sweep_x = track_r.left() + (track_r.width() - bar_w) * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+            let fill_r = Rect::from_min_size(Pos2::new(sweep_x, track_r.top()), Vec2::new(bar_w, track_r.height()));
+            ui.painter().rect_filled(fill_r, 2.0, fg_pri);
+
             ui.painter().text(
-                center + Vec2::new(0.0, 96.0),
+                card.center() + Vec2::new(0.0, 84.0 * scale),
                 Align2::CENTER_CENTER,
-                "Запуск…",
+                "Загрузка библиотеки…",
                 egui::FontId::proportional(12.0),
-                Color32::from_rgb(148, 158, 180),
+                fg_sub,
             );
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         let close_r = Rect::from_min_size(card.right_top() - Vec2::new(40.0, -12.0), Vec2::splat(28.0));
         let close_resp = ui.interact(close_r, Id::unique("nimbus_splash_close"), Sense::click());
         if close_resp.hovered() {
-            ui.painter().rect_filled(close_r, 14.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24));
+            ui.painter().rect_filled(
+                close_r,
+                14.0,
+                if is_light {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                },
+            );
         }
         draw_icon(
             ui.painter(),
             close_r.shrink(7.0),
             Icon::Close,
-            if close_resp.hovered() { Color32::WHITE } else { Color32::from_rgb(165, 174, 194) },
+            if close_resp.hovered() { fg_pri } else { fg_sub },
         );
         if close_resp.clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
