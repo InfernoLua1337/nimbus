@@ -280,6 +280,7 @@ pub(super) fn draw_borderless_playlist_tile(
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        let mut play_btn_clicked = false;
         if ht > 0.02 {
             ui.painter().rect_filled(
                 art_rect,
@@ -288,22 +289,28 @@ pub(super) fn draw_borderless_playlist_tile(
             );
             let r_btn = 23.0 * (0.68 + 0.32 * ht);
             let bc = Pos2::new(art_rect.center().x, art_rect.center().y + (1.0 - ht) * 8.0);
+            let play_rect = Rect::from_center_size(bc, Vec2::splat(r_btn * 2.1));
+            let play_hov = ui.rect_contains_pointer(play_rect);
+            let scale_btn = if play_hov { 1.09 } else { 1.0 };
             ui.painter().circle_filled(
                 bc + Vec2::new(0.0, 3.0),
-                r_btn + 2.0,
+                r_btn * scale_btn + 2.0,
                 Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 * ht) as u8),
             );
             ui.painter().circle_filled(
                 bc,
-                r_btn,
+                r_btn * scale_btn,
                 Color32::from_rgba_unmultiplied(248, 248, 252, (245.0 * ht) as u8),
             );
             draw_icon(
                 ui.painter(),
-                Rect::from_center_size(bc, Vec2::splat(18.0 * (0.72 + 0.28 * ht))),
+                Rect::from_center_size(bc, Vec2::splat(18.0 * (0.72 + 0.28 * ht) * scale_btn)),
                 Icon::Play,
                 SC_BG_DARK,
             );
+            if play_hov && ui.input(|i| i.pointer.primary_clicked()) {
+                play_btn_clicked = true;
+            }
         }
         ui.add_space(7.0);
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -331,7 +338,7 @@ pub(super) fn draw_borderless_playlist_tile(
             owner.to_owned()
         };
         ui.add(egui::Label::new(txt_reg(description, 12.5, vis.text_secondary)).truncate());
-        resp.clicked() || lbl_click
+        (play_btn_clicked, resp.clicked() || lbl_click)
     });
     let card_rect = tile_resp.response.rect;
     if matches!(hub.page, NavPage::Home) && ui.is_rect_visible(card_rect) {
@@ -341,7 +348,12 @@ pub(super) fn draw_borderless_playlist_tile(
     if pointer_in_card {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if tile_resp.inner || (pointer_in_card && ui.input(|i| i.pointer.primary_clicked())) {
+    let (play_now, open_now) = tile_resp.inner;
+    if play_now {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("rc_pending_play_playlist"), pl.clone());
+        });
+    } else if open_now || (pointer_in_card && ui.input(|i| i.pointer.primary_clicked())) {
         hub.open_playlist_ref(pl);
     }
 }

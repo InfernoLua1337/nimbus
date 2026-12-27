@@ -55,14 +55,23 @@ pub enum PaletteCommand {
 
 struct PaletteEntry {
     title: String,
+    subtitle: Option<String>,
+    duration_str: Option<String>,
+    artwork_url: Option<String>,
     category: &'static str,
     cmd: PaletteCommand,
+}
+
+fn fmt_dur_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 pub fn render_command_palette(
     ctx: &Context,
     st: &mut CommandPaletteState,
-    hub: &DataHub,
+    hub: &mut DataHub,
+    images: &mut crate::images::ImageStore,
     theme: &UiThemeState,
     accent: Color32,
 ) -> Option<PaletteCommand> {
@@ -78,41 +87,60 @@ pub fn render_command_palette(
         st.open = false;
     }
 
-    let q = st.query.trim().to_lowercase();
+    let raw_q = st.query.trim().to_string();
+    let q = raw_q.to_lowercase();
     let mut entries: Vec<PaletteEntry> = Vec::new();
 
-    // Instant SoundCloud search jump at the very top when typing!
-    if q.chars().count() >= 2 {
-        let raw_q = st.query.trim().to_string();
-        entries.push(PaletteEntry {
-            title: format!(
-                "{} «{}»",
-                loc("Search SoundCloud for", "Искать в SoundCloud:"),
-                raw_q
-            ),
-            category: loc("Search", "Поиск"),
-            cmd: PaletteCommand::SearchSoundCloud(raw_q),
-        });
+    // Trigger debounced live SoundCloud search while typing inside Ctrl+K!
+    if st.open && raw_q.chars().count() >= 2 && hub.search_query != raw_q {
+        hub.search_query = raw_q.clone();
+        hub.notify_search_edited();
     }
 
-    // Instant local matches across Likes / History / Reels
-    if q.len() >= 2 {
+    // Show real tracks FIRST (live SoundCloud results + local Likes/History/Reels) with cover + duration!
+    if q.chars().count() >= 2 {
         let mut seen = std::collections::HashSet::new();
-        for tr in hub.likes.iter().take(400).chain(hub.history.iter()).chain(hub.reels_tracks.iter()) {
-            if !seen.insert(tr.id) { continue; }
-            if tr.title.to_lowercase().contains(&q)
-                || tr.user.display_name().to_lowercase().contains(&q)
-            {
+        for tr in hub
+            .live_search_results
+            .tracks
+            .iter()
+            .take(12)
+            .chain(hub.likes.iter().take(400))
+            .chain(hub.history.iter())
+            .chain(hub.reels_tracks.iter())
+        {
+            if !seen.insert(tr.id) {
+                continue;
+            }
+            let matches_local = tr.title.to_lowercase().contains(&q)
+                || tr.user.display_name().to_lowercase().contains(&q);
+            let is_live = hub.live_search_results.tracks.iter().any(|lt| lt.id == tr.id);
+            if matches_local || is_live {
                 entries.push(PaletteEntry {
-                    title: format!("{} — {}", tr.user.display_name(), tr.title),
+                    title: tr.title.clone(),
+                    subtitle: Some(tr.user.display_name().to_string()),
+                    duration_str: (tr.duration > 0).then(|| fmt_dur_ms(tr.duration)),
+                    artwork_url: tr.best_artwork_url(),
                     category: loc("Track", "Трек"),
                     cmd: PaletteCommand::PlayTrack(tr.clone()),
                 });
-                if entries.len() > 36 {
+                if entries.len() >= 18 {
                     break;
                 }
             }
         }
+        entries.push(PaletteEntry {
+            title: format!(
+                "{} «{}»",
+                loc("All SoundCloud results for", "Все результаты в SoundCloud:"),
+                raw_q
+            ),
+            subtitle: None,
+            duration_str: None,
+            artwork_url: None,
+            category: loc("Search", "Поиск"),
+            cmd: PaletteCommand::SearchSoundCloud(raw_q.clone()),
+        });
     }
 
     entries.extend(build_static_entries(theme));
@@ -123,7 +151,8 @@ pub fn render_command_palette(
         entries
             .into_iter()
             .filter(|e| {
-                matches!(e.cmd, PaletteCommand::SearchSoundCloud(_))
+                e.subtitle.is_some()
+                    || matches!(e.cmd, PaletteCommand::SearchSoundCloud(_))
                     || e.title.to_lowercase().contains(&q)
                     || e.category.to_lowercase().contains(&q)
             })
@@ -271,19 +300,57 @@ pub fn render_command_palette(
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.label(txt_semi(&item.title, 13.0, Color32::WHITE));
+                                        if item.subtitle.is_some() {
+                                            crate::widgets::draw_artwork(
+                                                ui,
+                                                images,
+                                                item.artwork_url.as_deref(),
+                                                36.0,
+                                                7.0,
+                                                accent,
+                                                false,
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(
+                                                    egui::Label::new(txt_semi(&item.title, 13.0, Color32::WHITE))
+                                                        .truncate(),
+                                                );
+                                                if let Some(ref sub) = item.subtitle {
+                                                    ui.add(
+                                                        egui::Label::new(txt_reg(
+                                                            sub,
+                                                            11.5,
+                                                            Color32::from_rgb(154, 160, 176),
+                                                        ))
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            });
+                                        } else {
+                                            ui.label(txt_semi(&item.title, 13.0, Color32::WHITE));
+                                        }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                ui.label(txt_med(
-                                                    item.category,
-                                                    11.0,
-                                                    if active {
-                                                        accent
-                                                    } else {
-                                                        Color32::from_rgb(138, 144, 158)
-                                                    },
-                                                ));
+                                                if let Some(ref dur) = item.duration_str {
+                                                    ui.label(txt_med(
+                                                        dur,
+                                                        11.5,
+                                                        Color32::from_rgb(168, 174, 190),
+                                                    ));
+                                                } else {
+                                                    ui.label(txt_med(
+                                                        item.category,
+                                                        11.0,
+                                                        if active {
+                                                            accent
+                                                        } else {
+                                                            Color32::from_rgb(138, 144, 158)
+                                                        },
+                                                    ));
+                                                }
                                             },
                                         );
                                     });
@@ -309,161 +376,55 @@ pub fn render_command_palette(
     chosen
 }
 
+impl PaletteEntry {
+    fn action(title: impl Into<String>, category: &'static str, cmd: PaletteCommand) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            duration_str: None,
+            artwork_url: None,
+            category,
+            cmd,
+        }
+    }
+}
+
 fn build_static_entries(theme: &UiThemeState) -> Vec<PaletteEntry> {
     let mut v = vec![
-        PaletteEntry {
-            title: loc("Play / Pause", "Пауза / Воспроизвести").to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::PlayPause,
-        },
-        PaletteEntry {
-            title: loc("Next Track", "Следующий трек").to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::NextTrack,
-        },
-        PaletteEntry {
-            title: loc("Previous Track", "Предыдущий трек").to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::PrevTrack,
-        },
-        PaletteEntry {
-            title: "DSP: Slowed + Reverb (1-click)".to_string(),
-            category: "EQ / DSP",
-            cmd: PaletteCommand::ApplyDspPreset(DspPreset::SlowedReverb),
-        },
-        PaletteEntry {
-            title: "DSP: Nightcore (1-click)".to_string(),
-            category: "EQ / DSP",
-            cmd: PaletteCommand::ApplyDspPreset(DspPreset::Nightcore),
-        },
-        PaletteEntry {
-            title: "DSP: Bass Boost".to_string(),
-            category: "EQ / DSP",
-            cmd: PaletteCommand::ApplyDspPreset(DspPreset::BassBoost),
-        },
-        PaletteEntry {
-            title: "DSP: Flat (Чистый звук)".to_string(),
-            category: "EQ / DSP",
-            cmd: PaletteCommand::ApplyDspPreset(DspPreset::Flat),
-        },
-        PaletteEntry {
-            title: loc("Open Audio DSP / EQ Drawer", "Открыть панель DSP / EQ").to_string(),
-            category: "EQ / DSP",
-            cmd: PaletteCommand::ToggleDspDrawer,
-        },
-        PaletteEntry {
-            title: "A-B Loop: Поставить точку A".to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::SetLoopA,
-        },
-        PaletteEntry {
-            title: "A-B Loop: Поставить точку B".to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::SetLoopB,
-        },
-        PaletteEntry {
-            title: "A-B Loop: Сбросить повтор".to_string(),
-            category: "Плеер",
-            cmd: PaletteCommand::ClearAbLoop,
-        },
-        PaletteEntry {
-            title: loc(
-                "Detach / Dock Player Capsule",
-                "Открепить / Вернуть капсулу плеера",
-            )
-            .to_string(),
-            category: "Окна",
-            cmd: PaletteCommand::ToggleDetachCapsule,
-        },
-        PaletteEntry {
-            title: "Dynamic Island (вкл/выкл)".to_string(),
-            category: "Окна",
-            cmd: PaletteCommand::ToggleDynamicIsland,
-        },
-        PaletteEntry {
-            title: "Режим «Призрак» виджетов (Ctrl+Shift+T)".to_string(),
-            category: "Окна",
-            cmd: PaletteCommand::ToggleWidgetsGhost,
-        },
-        PaletteEntry {
-            title: loc("Toggle Mini-Player (Ctrl+M)", "Мини-плеер (Ctrl+M)").to_string(),
-            category: "Окна",
-            cmd: PaletteCommand::ToggleMiniPlayer,
-        },
-        PaletteEntry {
-            title: "Профиль: Classic (60 FPS, DX12)".to_string(),
-            category: "Произв.",
-            cmd: PaletteCommand::SetProfile(PerformanceProfile::Classic),
-        },
-        PaletteEntry {
-            title: "Профиль: Lite (слабый ПК, 30 FPS)".to_string(),
-            category: "Произв.",
-            cmd: PaletteCommand::SetProfile(PerformanceProfile::Lite),
-        },
-        PaletteEntry {
-            title: "Профиль: Ultra-Lite (< 150 МБ RAM)".to_string(),
-            category: "Произв.",
-            cmd: PaletteCommand::SetProfile(PerformanceProfile::UltraLite),
-        },
-        PaletteEntry {
-            title: "Очистить RAM-кэш текстур".to_string(),
-            category: "Произв.",
-            cmd: PaletteCommand::ClearRamCache,
-        },
-        PaletteEntry {
-            title: "Игровой режим (Ctrl+G)".to_string(),
-            category: "Произв.",
-            cmd: PaletteCommand::ToggleGameMode,
-        },
-        PaletteEntry {
-            title: "Тема: SoundCloud Classic Dark".to_string(),
-            category: "Темы",
-            cmd: PaletteCommand::SwitchThemeClassic(ClassicVariant::Dark),
-        },
-        PaletteEntry {
-            title: "Тема: SoundCloud Classic Light".to_string(),
-            category: "Темы",
-            cmd: PaletteCommand::SwitchThemeClassic(ClassicVariant::Light),
-        },
-        PaletteEntry {
-            title: "Перейти: Главная".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Home),
-        },
-        PaletteEntry {
-            title: "Перейти: Медиатека".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Library),
-        },
-        PaletteEntry {
-            title: "Перейти: Поиск".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Search),
-        },
-        PaletteEntry {
-            title: "Рилсы · Discovery".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Reels),
-        },
-        PaletteEntry {
-            title: "Статистика · Wrapped".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Stats),
-        },
-        PaletteEntry {
-            title: "Перейти: Настройки".to_string(),
-            category: "Навигация",
-            cmd: PaletteCommand::Navigate(NavPage::Settings),
-        },
+        PaletteEntry::action(loc("Play / Pause", "Пауза / Воспроизвести"), "Плеер", PaletteCommand::PlayPause),
+        PaletteEntry::action(loc("Next Track", "Следующий трек"), "Плеер", PaletteCommand::NextTrack),
+        PaletteEntry::action(loc("Previous Track", "Предыдущий трек"), "Плеер", PaletteCommand::PrevTrack),
+        PaletteEntry::action("DSP: Slowed + Reverb (1-click)", "EQ / DSP", PaletteCommand::ApplyDspPreset(DspPreset::SlowedReverb)),
+        PaletteEntry::action("DSP: Nightcore (1-click)", "EQ / DSP", PaletteCommand::ApplyDspPreset(DspPreset::Nightcore)),
+        PaletteEntry::action("DSP: Bass Boost", "EQ / DSP", PaletteCommand::ApplyDspPreset(DspPreset::BassBoost)),
+        PaletteEntry::action("DSP: Flat (Чистый звук)", "EQ / DSP", PaletteCommand::ApplyDspPreset(DspPreset::Flat)),
+        PaletteEntry::action(loc("Open Audio DSP / EQ Drawer", "Открыть панель DSP / EQ"), "EQ / DSP", PaletteCommand::ToggleDspDrawer),
+        PaletteEntry::action("A-B Loop: Поставить точку A", "Плеер", PaletteCommand::SetLoopA),
+        PaletteEntry::action("A-B Loop: Поставить точку B", "Плеер", PaletteCommand::SetLoopB),
+        PaletteEntry::action("A-B Loop: Сбросить повтор", "Плеер", PaletteCommand::ClearAbLoop),
+        PaletteEntry::action(loc("Detach / Dock Player Capsule", "Открепить / Вернуть капсулу плеера"), "Окна", PaletteCommand::ToggleDetachCapsule),
+        PaletteEntry::action("Dynamic Island (вкл/выкл)", "Окна", PaletteCommand::ToggleDynamicIsland),
+        PaletteEntry::action("Режим «Призрак» виджетов (Ctrl+Shift+T)", "Окна", PaletteCommand::ToggleWidgetsGhost),
+        PaletteEntry::action(loc("Toggle Mini-Player (Ctrl+M)", "Мини-плеер (Ctrl+M)"), "Окна", PaletteCommand::ToggleMiniPlayer),
+        PaletteEntry::action("Очистить RAM-кэш текстур", "Произв.", PaletteCommand::ClearRamCache),
+        PaletteEntry::action("Игровой режим (Ctrl+G)", "Произв.", PaletteCommand::ToggleGameMode),
+        PaletteEntry::action("Тема: Legacy (SoundCloud Dark)", "Темы", PaletteCommand::SwitchThemeClassic(ClassicVariant::Dark)),
+        PaletteEntry::action("Тема: Legacy (SoundCloud Light)", "Темы", PaletteCommand::SwitchThemeClassic(ClassicVariant::Light)),
+        PaletteEntry::action("Перейти: Главная", "Навигация", PaletteCommand::Navigate(NavPage::Home)),
+        PaletteEntry::action("Перейти: Медиатека", "Навигация", PaletteCommand::Navigate(NavPage::Library)),
+        PaletteEntry::action("Перейти: Поиск", "Навигация", PaletteCommand::Navigate(NavPage::Search)),
+        PaletteEntry::action("Рилсы · Discovery", "Навигация", PaletteCommand::Navigate(NavPage::Reels)),
+        PaletteEntry::action("Итоги · Wrapped", "Навигация", PaletteCommand::Navigate(NavPage::Stats)),
+        PaletteEntry::action("Перейти: Настройки", "Навигация", PaletteCommand::Navigate(NavPage::Settings)),
     ];
 
     for (idx, pr) in theme.saved_presets.iter().enumerate() {
-        v.push(PaletteEntry {
-            title: format!("Пресет Studio: {}", pr.preset_name),
-            category: "Темы",
-            cmd: PaletteCommand::SwitchStudioPreset(idx),
-        });
+        v.push(PaletteEntry::action(
+            format!("Тема: {}", pr.preset_name),
+            "Темы",
+            PaletteCommand::SwitchStudioPreset(idx),
+        ));
     }
-    let _ = UiMode::CustomGlassStudio;
+    let _ = (UiMode::CustomGlassStudio, PerformanceProfile::Classic);
     v
 }

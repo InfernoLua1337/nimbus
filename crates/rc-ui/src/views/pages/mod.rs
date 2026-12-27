@@ -104,7 +104,7 @@ fn draw_my_wave_banner(
     vis: &PageVisuals,
 ) {
     let compact = ui.available_width() < 640.0;
-    let stage_h = if compact { 336.0 } else { 316.0 };
+    let stage_h = if compact { 408.0 } else { 382.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), stage_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -473,8 +473,8 @@ fn draw_my_wave_banner(
             audio.set_wave_filter(filter);
         }
 
-        // Plexamp-inspired one-tap "Wave Recipe" chips for instant vibe steering.
-        ui.add_space(10.0);
+        // Centered Plexamp-inspired one-tap "Wave Recipe" chips for instant vibe steering.
+        ui.add_space(12.0);
         let recipes: [(&str, rc_core::WaveCharacter, rc_core::WaveMood, rc_core::WaveLanguage); 4] = [
             (
                 loc("Night Drive", "Ночная трасса"),
@@ -501,8 +501,21 @@ fn draw_my_wave_banner(
                 rc_core::WaveLanguage::Russian,
             ),
         ];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        let recipe_gap = 8.0_f32;
+        let recipe_w: f32 = recipes
+            .iter()
+            .map(|(lbl, _, _, _)| {
+                let g = ui.painter().layout_no_wrap(
+                    (*lbl).to_string(),
+                    crate::fonts::font_medium(12.0),
+                    vis.text_primary,
+                );
+                (g.size().x + 26.0).max(78.0)
+            })
+            .sum::<f32>()
+            + recipe_gap * (recipes.len() as f32 - 1.0);
+        let draw_recipes = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(recipe_gap, 6.0);
             for (idx, (label, ch, md, lg)) in recipes.iter().enumerate() {
                 let active = filter.character == *ch && filter.mood == *md && filter.language == *lg;
                 let bg = if active {
@@ -510,14 +523,14 @@ fn draw_my_wave_banner(
                         vis.text_primary.r(),
                         vis.text_primary.g(),
                         vis.text_primary.b(),
-                        if is_light { 26 } else { 38 },
+                        if is_light { 28 } else { 42 },
                     )
                 } else {
                     Color32::from_rgba_unmultiplied(
                         vis.text_primary.r(),
                         vis.text_primary.g(),
                         vis.text_primary.b(),
-                        if is_light { 10 } else { 14 },
+                        if is_light { 10 } else { 15 },
                     )
                 };
                 if crate::kit::pill_btn(
@@ -525,22 +538,22 @@ fn draw_my_wave_banner(
                     ("wave_recipe_chip", idx),
                     label,
                     None,
-                    Vec2::new(0.0, 26.0),
+                    Vec2::new(0.0, 28.0),
                     bg,
                     Color32::from_rgba_unmultiplied(
                         vis.text_primary.r(),
                         vis.text_primary.g(),
                         vis.text_primary.b(),
-                        if is_light { 34 } else { 48 },
+                        if is_light { 36 } else { 52 },
                     ),
                     if active { vis.text_primary } else { vis.text_secondary },
                     Some(Color32::from_rgba_unmultiplied(
                         vis.text_primary.r(),
                         vis.text_primary.g(),
                         vis.text_primary.b(),
-                        if active { 46 } else { 18 },
+                        if active { 48 } else { 20 },
                     )),
-                    13.0,
+                    14.0,
                 )
                 .clicked()
                 {
@@ -550,7 +563,16 @@ fn draw_my_wave_banner(
                     audio.set_wave_filter(filter);
                 }
             }
-        });
+        };
+        if inner.width() >= recipe_w + 16.0 {
+            ui.allocate_ui_with_layout(
+                Vec2::new(recipe_w, 28.0),
+                Layout::left_to_right(Align::Center),
+                draw_recipes,
+            );
+        } else {
+            ui.horizontal_wrapped(draw_recipes);
+        }
     });
 }
 

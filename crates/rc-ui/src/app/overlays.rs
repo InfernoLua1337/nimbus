@@ -62,30 +62,53 @@ impl RustsoundApp {
             let h = (screen.height() - 150.0).clamp(320.0, 580.0);
             let slide_y = (1.0 - lyrics_t) * 36.0;
             let mut lyr_action = LyricsUiAction::None;
+            // Crisp dim scrim behind Lyrics so covers underneath never distract or blur text!
+            Area::new(Id::unique("rc_lyrics_scrim"))
+                .order(Order::Foreground)
+                .interactable(self.lyrics_open)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (sr, sresp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    ui.painter().rect_filled(
+                        sr,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(5, 7, 12, (168.0 * lyrics_t.clamp(0.0, 1.0)) as u8),
+                    );
+                    if self.lyrics_open && sresp.clicked() {
+                        self.lyrics_open = false;
+                    }
+                });
             Area::new(Id::unique("rc_lyrics_overlay"))
                 .order(Order::Foreground)
                 .interactable(self.lyrics_open)
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0 + slide_y))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -82.0 + slide_y))
                 .show(ctx, |ui| {
                     ui.set_opacity(lyrics_t.clamp(0.0, 1.0));
                     ui.set_width(w);
                     ui.set_max_height(h);
                     let lyr_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(w, h));
-                    crate::gpu_glass::paint_liquid_glass_rect(
-                        ctx,
-                        ui.painter(),
+                    ui.painter().add(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * lyrics_t) as u8),
+                    }.as_shape(lyr_rect, CornerRadius::same(20)));
+                    // Rich opaque frosted obsidian slab — razor-sharp typography, zero cover bleed!
+                    ui.painter().rect_filled(
                         lyr_rect,
-                        crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                            0x00A1_7A0E_0030,
-                            18.0,
-                            accent,
-                            0.62,
-                        ),
+                        CornerRadius::same(20),
+                        Color32::from_rgba_unmultiplied(12, 14, 20, (236.0 * lyrics_t) as u8),
+                    );
+                    ui.painter().rect_stroke(
+                        lyr_rect,
+                        CornerRadius::same(20),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        egui::StrokeKind::Inside,
                     );
                     Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .corner_radius(CornerRadius::same(18))
-                        .inner_margin(Margin::symmetric(20, 14))
+                        .corner_radius(CornerRadius::same(20))
+                        .inner_margin(Margin::symmetric(22, 16))
                         .show(ui, |ui| {
                             ui.set_min_height((h - 28.0).max(240.0));
                             ui.horizontal(|ui| {

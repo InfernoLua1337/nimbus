@@ -221,11 +221,18 @@ pub fn sc_scrubber(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(width.max(60.0), 20.0), Sense::click_and_drag());
     let mut sought = None;
-    if (resp.clicked() || resp.drag_stopped())
-        && rect.width() > 4.0
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        sought = Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 0.999));
+    let pointer_frac = resp
+        .interact_pointer_pos()
+        .filter(|_| rect.width() > 4.0)
+        .map(|pos| ((pos.x - rect.left()) / rect.width()).clamp(0.0, 0.999));
+    // Track live dragged position smoothly while dragging AND seek on click or release!
+    let display_prog = if resp.dragged() {
+        pointer_frac.unwrap_or(progress)
+    } else {
+        progress
+    };
+    if (resp.clicked() || resp.drag_stopped()) && let Some(f) = pointer_frac {
+        sought = Some(f);
     }
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -237,7 +244,7 @@ pub fn sc_scrubber(
     );
     let p = ui.painter();
     let cy = rect.center().y;
-    let h = 2.0 + hover_t * 1.2;
+    let h = 2.0 + hover_t * 1.4;
 
     // Дорожка фона
     p.rect_filled(
@@ -263,22 +270,22 @@ pub fn sc_scrubber(
         );
     }
     // Проигранный участок с мягким свечением на кончике
-    let px = rect.left() + rect.width() * progress.clamp(0.0, 1.0);
+    let px = rect.left() + rect.width() * display_prog.clamp(0.0, 1.0);
     let played_rect = Rect::from_min_max(
         Pos2::new(rect.left(), cy - h * 0.5),
         Pos2::new(px, cy + h * 0.5),
     );
     p.rect_filled(played_rect, CornerRadius::same(1), played_color);
-    if progress > 0.01 {
+    if display_prog > 0.01 || resp.dragged() {
         p.circle_filled(
             Pos2::new(px, cy),
             4.5 + hover_t * 3.0,
             c32_with_alpha(played_color, (38.0 + hover_t * 48.0) as u8),
         );
     }
-    // Точка появляется плавно при ховере (1-в-1 как на soundcloud.com)
-    if hover_t > 0.02 {
-        p.circle_filled(Pos2::new(px, cy), 4.8 * hover_t, played_color);
+    // Точка появляется плавно при ховере или перетаскивании
+    if hover_t > 0.02 || resp.dragged() {
+        p.circle_filled(Pos2::new(px, cy), 4.8 * hover_t.max(if resp.dragged() { 1.0 } else { 0.0 }), played_color);
     }
     sought
 }

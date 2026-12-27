@@ -278,6 +278,20 @@ impl eframe::App for StartingApp {
         }
     }
 
+    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
+        // Boost mouse-wheel vertical scroll speed globally so long shelves/libraries glide smoothly.
+        for ev in &mut raw_input.events {
+            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                let mul = match unit {
+                    egui::MouseWheelUnit::Line => 2.1,
+                    egui::MouseWheelUnit::Point => 1.85,
+                    egui::MouseWheelUnit::Page => 1.0,
+                };
+                delta.y *= mul;
+            }
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32;4] {
         self.ready.as_ref().map_or([0.0;4], |a| a.clear_color(visuals))
     }
@@ -1147,6 +1161,32 @@ impl RustsoundApp {
                 [0.0, 0.0, 0.0, 0.0]
             };
 
+            // Blend currently playing track's dominant cover accent smoothly into BOTH Dark & Light themes!
+            let cover_rgb_opt = self
+                .audio
+                .snapshot()
+                .current_track
+                .as_ref()
+                .and_then(|t| t.best_artwork_url())
+                .and_then(|u| self.images.accent_for_url(&u));
+            let cover_tint_a = if is_auth {
+                0.0
+            } else if cover_rgb_opt.is_some() {
+                if self.theme.classic_variant == ClassicVariant::Light { 0.85 } else { 0.90 }
+            } else {
+                0.0
+            };
+            let cover_tgt = cover_rgb_opt
+                .map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0])
+                .unwrap_or([self.smooth_accent[0], self.smooth_accent[1], self.smooth_accent[2]]);
+            let mut cover_cur = ctx
+                .data(|d| d.get_temp::<[f32; 3]>(Id::unique("rc_bg_cover_cur")))
+                .unwrap_or(cover_tgt);
+            for i in 0..3 {
+                cover_cur[i] += (cover_tgt[i] - cover_cur[i]) * 0.08;
+            }
+            ctx.data_mut(|d| d.insert_temp(Id::unique("rc_bg_cover_cur"), cover_cur));
+            let _ = bg_a;
             let uniforms = GlassUniforms {
             resolution: [screen.width().max(1.0), screen.height().max(1.0)],
             time,
@@ -1154,10 +1194,10 @@ impl RustsoundApp {
             accent_primary: [mood_rgb[0], mood_rgb[1], mood_rgb[2], mood_alpha],
             accent_secondary: tod_shift,
             bg_tint: [
-                s.bg_tint[0] as f32 / 255.0,
-                s.bg_tint[1] as f32 / 255.0,
-                s.bg_tint[2] as f32 / 255.0,
-                if is_auth { 0.96 } else { bg_a },
+                cover_cur[0],
+                cover_cur[1],
+                cover_cur[2],
+                cover_tint_a,
             ],
             frost_grain: uniforms_frost,
             glow_intensity: uniforms_glow,
@@ -2157,11 +2197,25 @@ impl eframe::App for RustsoundApp {
             );
         }
 
+        // Handle one-click Play triggered directly from the white Play button on playlist/mix cards!
+        if let Some(pl) = ctx.data_mut(|d| {
+            d.remove_temp::<rc_core::Playlist>(egui::Id::unique("rc_pending_play_playlist"))
+        }) {
+            if !pl.tracks.is_empty() {
+                self.audio.play_queue(pl.tracks, 0);
+                self.hub.push_toast(format!("{}: {}", loc("Playing", "Играет"), pl.title));
+            } else {
+                self.hub.open_playlist_ref(&pl);
+                self.hub.push_toast(loc("Loading playlist tracks…", "Загружаем треки плейлиста…"));
+            }
+        }
+
         // Command Palette (Ctrl+K)
         if let Some(cmd) = render_command_palette(
             ctx,
             &mut self.cmd_palette,
-            &self.hub,
+            &mut self.hub,
+            &mut self.images,
             &self.theme,
             live_accent,
         ) {

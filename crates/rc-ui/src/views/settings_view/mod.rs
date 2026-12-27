@@ -1329,6 +1329,14 @@ pub fn render_settings_view(
                                 p.dynamic_island = island_on;
                                 p.detached = island_on;
                                 p.visible = true;
+                                if island_on {
+                                    let sw = ui.ctx().content_rect().width().max(800.0);
+                                    p.detached_pos = [((sw - 264.0) * 0.5).max(20.0), 18.0];
+                                    hub.push_toast(loc(
+                                        "Live Listening Island enabled at top of screen",
+                                        "Остров прослушивания включён вверху экрана",
+                                    ));
+                                }
                                 extras.layout_dirty = true;
                             }
                             ui.add_space(8.0);
