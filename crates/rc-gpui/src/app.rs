@@ -472,12 +472,16 @@ impl RustsoundGpuiApp {
     }
 
     fn schedule_frame_ticker(&mut self, pacing: FramePacing, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(pacing, FramePacing::Immediate) {
+            window.request_animation_frame();
+            return;
+        }
         if self.ticker_scheduled {
             return;
         }
         let delay = match pacing {
-            FramePacing::Immediate => Duration::from_millis(16),
-            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(16, 500)),
+            FramePacing::Immediate => unreachable!(),
+            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(2, 500)),
         };
         self.ticker_scheduled = true;
         let weak = cx.entity().downgrade();
@@ -493,9 +497,6 @@ impl RustsoundGpuiApp {
             });
         })
         .detach();
-        if matches!(pacing, FramePacing::Immediate) {
-            window.request_animation_frame();
-        }
     }
 }
 

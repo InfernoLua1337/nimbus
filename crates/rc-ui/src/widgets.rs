@@ -151,7 +151,7 @@ pub fn draw_interactive_waveform(ui: &mut Ui, size: Vec2, p: WaveformParams<'_>)
     let peaks = p.peaks.filter(|data| !data.is_empty()).unwrap_or(&fallback_peaks);
     // Keep the beat map stationary, animate only the advancing playhead.
     let pulse = if p.is_playing_this && ui.is_rect_visible(rect) && ui.style().animation_time > 0.0 {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        crate::anim::request_paced_repaint(ui.ctx());
         0.13 + 0.09 * (ui.input(|i| i.time) as f32 * 6.0).sin()
     } else { 0.0 };
 

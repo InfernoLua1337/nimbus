@@ -163,10 +163,13 @@ pub fn render_settings(
         .child(div().text_xs().text_color(pal.text_secondary).child("FPS:"));
     for (opt, lbl) in [
         (None, "Авто"),
-        (Some(30), "30"),
         (Some(60), "60"),
         (Some(120), "120"),
         (Some(144), "144"),
+        (Some(165), "165"),
+        (Some(240), "240"),
+        (Some(360), "360"),
+        (Some(0), "∞"),
     ] {
         let sel = cur_fps == opt;
         fps_row = fps_row.child(

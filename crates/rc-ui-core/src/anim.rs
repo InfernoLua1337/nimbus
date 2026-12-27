@@ -30,16 +30,16 @@ impl AnimKind {
     #[inline]
     pub const fn duration_ms(self) -> u32 {
         match self {
-            Self::AppReveal => 280,
-            Self::PageSwitch => 180,
-            Self::SettingsOpen => 200,
-            Self::SidePanel => 220,
-            Self::ContextMenu => 120,
-            Self::Hover => 100,
-            Self::CoverSwap => 220,
-            Self::ZenEnter => 280,
-            Self::ZenExit => 240,
-            Self::MiniPlayer => 200,
+            Self::AppReveal => 300,
+            Self::PageSwitch => 220,
+            Self::SettingsOpen => 240,
+            Self::SidePanel => 260,
+            Self::ContextMenu => 140,
+            Self::Hover => 110,
+            Self::CoverSwap => 280,
+            Self::ZenEnter => 300,
+            Self::ZenExit => 220,
+            Self::MiniPlayer => 220,
         }
     }
 
@@ -388,33 +388,46 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         return FramePacing::Immediate;
     }
 
-    // Active animations or direct user interaction: respect FPS limit if set, otherwise honor Lite/UltraLite targets.
+    // Active animations or direct user interaction: respect FPS limit if set (0 = Unlimited),
+    // otherwise match the real monitor refresh rate (up to 360 Hz) or Lite/UltraLite targets.
+    let unlimited = matches!(input.fps_limit, Some(0));
     let target_hz = match input.fps_limit {
-        Some(cap) if cap > 0 => cap.clamp(15, 240),
-        _ => {
+        Some(0) => input.monitor_hz.clamp(60, 360),
+        Some(cap) => cap.clamp(15, 360),
+        None => {
             if input.battery_or_game_mode || input.ultra_lite {
                 20
             } else if input.lite {
                 30
             } else {
-                input.monitor_hz.clamp(60, 240)
+                input.monitor_hz.clamp(60, 360)
             }
         }
     };
 
-    if input.animations_active || (input.focused && (input.recent_interaction || input.visualizer_visible)) {
-        if input.fps_limit.is_none() && !input.battery_or_game_mode && !input.ultra_lite && !input.lite {
+    if input.animations_active
+        || (input.focused && (input.recent_interaction || input.visualizer_visible))
+    {
+        if unlimited
+            || (input.fps_limit.is_none()
+                && !input.battery_or_game_mode
+                && !input.ultra_lite
+                && !input.lite)
+        {
             return FramePacing::Immediate;
         }
-        let frame_ms = (1000.0 / target_hz as f32).floor().max(4.0) as u64;
+        let frame_ms = (1000.0 / target_hz as f32).floor().max(2.0) as u64;
         return FramePacing::AfterMs(frame_ms);
     }
 
     if input.playing_audio {
         if input.focused {
-            // Smooth scrubber/time updates while respecting Lite/UltraLite/Battery FPS caps.
-            let hz = target_hz.min(60);
-            let ms = (1000.0 / hz as f32).round().max(16.0) as u64;
+            // Smooth scrubber/spectrum updates up to 120 Hz on high-refresh displays.
+            if unlimited {
+                return FramePacing::Immediate;
+            }
+            let hz = target_hz.min(120);
+            let ms = (1000.0 / hz as f32).floor().max(8.0) as u64;
             return FramePacing::AfterMs(ms);
         }
         return FramePacing::AfterMs(120);
@@ -504,6 +517,36 @@ mod tests {
             has_pending_work: false,
         });
         assert_eq!(p, FramePacing::AfterMs(16));
+    }
+
+    #[test]
+    fn frame_pacing_supports_high_refresh_and_unlimited() {
+        let base = FrameScheduleInput {
+            monitor_hz: 240,
+            fps_limit: Some(0),
+            animations_active: true,
+            recent_interaction: false,
+            playing_audio: true,
+            visualizer_visible: false,
+            focused: true,
+            hidden_or_minimized: false,
+            widgets_active: false,
+            battery_or_game_mode: false,
+            ultra_lite: false,
+            lite: false,
+            has_pending_work: false,
+        };
+        assert_eq!(compute_frame_pacing(base), FramePacing::Immediate);
+        let p240 = compute_frame_pacing(FrameScheduleInput {
+            fps_limit: Some(240),
+            ..base
+        });
+        assert_eq!(p240, FramePacing::AfterMs(4));
+        let p360 = compute_frame_pacing(FrameScheduleInput {
+            fps_limit: Some(360),
+            ..base
+        });
+        assert_eq!(p360, FramePacing::AfterMs(2));
     }
 
     #[test]

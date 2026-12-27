@@ -122,7 +122,7 @@ pub fn render_onboarding_screen(
     }
     let step_t = (st.step_changed_at.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0);
     if step_t < 1.0 {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        crate::anim::request_paced_repaint(ctx);
     }
     let ease = 1.0 - (1.0 - step_t).powi(3);
 

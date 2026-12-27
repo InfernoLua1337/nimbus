@@ -136,7 +136,7 @@ fn draw_my_wave_banner(
         }
         let is_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         if live && is_focused && snap.state.is_active() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            crate::anim::request_paced_repaint(ui.ctx());
         }
     }
     painter.rect_stroke(rect, rounding, Stroke::new(1.0, vis.card_stroke), egui::StrokeKind::Inside);

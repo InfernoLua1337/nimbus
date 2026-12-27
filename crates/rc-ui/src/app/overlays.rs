@@ -9,12 +9,16 @@ impl RustsoundApp {
             self.draw_live_search_preview(ctx, accent);
         }
 
-        if self.dsp_open && !self.mini_mode && !self.zen_mode {
+        let dsp_t = self.anims.value(AnimSlot::DspDrawer, if self.dsp_open { 1.0 } else { 0.0 });
+        if (self.dsp_open || dsp_t > 0.01) && !self.mini_mode && !self.zen_mode {
             let w = (screen.width() - 48.0).min(880.0);
+            let slide_y = (1.0 - dsp_t) * 32.0;
             Area::new(Id::unique("rc_dsp_overlay"))
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0))
+                .interactable(self.dsp_open)
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0 + slide_y))
                 .show(ctx, |ui| {
+                    ui.set_opacity(dsp_t.clamp(0.0, 1.0));
                     ui.set_width(w);
                     render_dsp_drawer(
                         ui,
@@ -26,18 +30,24 @@ impl RustsoundApp {
                 });
         }
 
-        if self.lyrics_open && !self.mini_mode && !self.zen_mode {
+        let lyrics_t = self.anims.value(AnimSlot::LyricsDrawer, if self.lyrics_open { 1.0 } else { 0.0 });
+        if (self.lyrics_open || lyrics_t > 0.01) && !self.mini_mode && !self.zen_mode {
             let snap_lyr = self.audio.snapshot();
-            if let Some(ref trk) = snap_lyr.current_track {
+            if self.lyrics_open
+                && let Some(ref trk) = snap_lyr.current_track
+            {
                 self.hub.ensure_lyrics_for_track(trk, false);
             }
             let w = (screen.width() - 48.0).min(680.0);
             let h = (screen.height() - 150.0).clamp(320.0, 580.0);
+            let slide_y = (1.0 - lyrics_t) * 36.0;
             let mut lyr_action = LyricsUiAction::None;
             Area::new(Id::unique("rc_lyrics_overlay"))
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0))
+                .interactable(self.lyrics_open)
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0 + slide_y))
                 .show(ctx, |ui| {
+                    ui.set_opacity(lyrics_t.clamp(0.0, 1.0));
                     ui.set_width(w);
                     ui.set_max_height(h);
                     Frame::new()
@@ -136,7 +146,7 @@ impl RustsoundApp {
                             let exit = ((4.0 - age) / 0.28).clamp(0.0, 1.0);
                             let opacity = (entry * entry * (3.0 - 2.0 * entry)) * exit;
                             if entry < 1.0 || exit < 1.0 {
-                                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                                crate::anim::request_paced_repaint(ctx);
                             } else {
                                 ctx.request_repaint_after(std::time::Duration::from_secs_f32((3.72 - age).max(0.0)));
                             }

@@ -68,15 +68,15 @@ pub fn render_lyrics_panel(
     let has_synced =
         lyrics.is_some_and(|l| l.track_id == track.id && !l.synced.is_empty());
     if snap.state.is_active() && has_synced {
-        let delay = if !is_focused {
-            180
+        if !is_focused {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(180));
         } else if ultra_lite {
-            50
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         } else {
-            16
-        };
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(delay));
+            crate::anim::request_paced_repaint(ui.ctx());
+        }
     }
 
     if !compact {
@@ -734,8 +734,11 @@ fn draw_whisper_controls(
                 let profile = ui.ctx().data(|data| {
                     data.get_temp::<crate::state::PerformanceProfile>(Id::unique("performance_profile"))
                 });
-                let delay = if profile == Some(crate::state::PerformanceProfile::UltraLite) { 100 } else { 24 };
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(delay));
+                if profile == Some(crate::state::PerformanceProfile::UltraLite) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                } else {
+                    crate::anim::request_paced_repaint(ui.ctx());
+                }
             }
         });
         return act;

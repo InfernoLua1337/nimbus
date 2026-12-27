@@ -329,8 +329,7 @@ impl RustsoundApp {
             let final_h = if settled { target_rect.height() } else { cur_h };
             ui.ctx().data_mut(|d| d.insert_temp(anim_id, (final_y, final_h)));
             if !settled {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
+                crate::anim::request_paced_repaint(ui.ctx());
             }
             let pill_rect = Rect::from_min_size(
                 Pos2::new(target_rect.left(), final_y),

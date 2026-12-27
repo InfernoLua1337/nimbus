@@ -846,7 +846,7 @@ impl RustsoundApp {
                                             let (fx, fw) = if settled { (tr.left(), tr.width()) } else { (nx, nw) };
                                             ui.ctx().data_mut(|d| d.insert_temp(h_pill_id, (fx, fw)));
                                             if !settled {
-                                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                                                crate::anim::request_paced_repaint(ui.ctx());
                                             }
                                         }
                                     });
@@ -1095,6 +1095,11 @@ impl RustsoundApp {
                         show_stats: s.widgets.show_track_stats,
                         show_genres: s.widgets.show_genre_badges,
                     };
+                    let page_t = self.anims.value(AnimSlot::PageSwitch, 1.0);
+                    if page_t < 0.999 {
+                        ui.set_opacity(0.32 + 0.68 * page_t);
+                        ui.add_space((1.0 - page_t) * 12.0);
+                    }
                     render_music_page(
                         ui,
                         &mut self.hub,
@@ -1425,13 +1430,17 @@ impl RustsoundApp {
         }
 
         // 9. Живая студия кастомизации (Figma / Apple Settings поверх интерфейса)
-        if self.studio_drawer.open {
+        let studio_t = self.anims.value(AnimSlot::StudioDrawer, if self.studio_drawer.open { 1.0 } else { 0.0 });
+        if self.studio_drawer.open || studio_t > 0.01 {
             let screen = ctx.content_rect();
             let dw = 356.0;
+            let slide_x = (1.0 - studio_t) * (dw + 28.0);
             Area::new(Id::unique("rc_studio_panel"))
                 .order(Order::Foreground)
-                .fixed_pos(Pos2::new((screen.right() - dw - 14.0).max(12.0), 48.0))
+                .interactable(self.studio_drawer.open)
+                .fixed_pos(Pos2::new((screen.right() - dw - 14.0 + slide_x).max(12.0), 48.0))
                 .show(ctx, |ui| {
+                    ui.set_opacity(studio_t.clamp(0.0, 1.0));
                     ui.set_width(dw);
                     ui.set_max_height((screen.height() - 134.0).max(260.0));
                     let mut st_layout_dirty = false;

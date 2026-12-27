@@ -1204,6 +1204,18 @@ impl eframe::App for RustsoundApp {
         } else {
             1.0
         };
+        let anim_delay_ms = if matches!(self.hub.prefs.fps_limit, Some(0)) {
+            0
+        } else if let Some(cap) = self.hub.prefs.fps_limit {
+            (1000.0 / cap.clamp(15, 360) as f32).floor().max(2.0) as u64
+        } else if profile == PerformanceProfile::UltraLite {
+            50
+        } else if profile == PerformanceProfile::Lite {
+            33
+        } else {
+            0
+        };
+        crate::anim::set_anim_frame_delay_ms(ctx, anim_delay_ms);
         let dt = self.anims.begin_frame();
 
         if let Some(rx) = &self.recap_rx
@@ -1522,7 +1534,7 @@ impl eframe::App for RustsoundApp {
                 ctx.request_repaint();
             }
             SplashPhase::Revealing => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                crate::anim::request_paced_repaint(ctx);
                 let v = self.anims.value(AnimSlot::AppReveal, 1.0);
                 self.splash_reveal_veil = (1.0 - v).clamp(0.0, 1.0);
                 if !self.anims.is_slot_active(AnimSlot::AppReveal) {
@@ -1867,6 +1879,10 @@ impl eframe::App for RustsoundApp {
                 error: self.hub.lyrics_whisper_error.clone(),
             };
             let mut zen_stay_open = true;
+            let zen_t = self.anims.value(AnimSlot::ZenOverlay, 1.0);
+            if zen_t < 0.999 {
+                root_ui.set_opacity(zen_t.clamp(0.08, 1.0));
+            }
             let lyr_act = render_zen_fullscreen(
                 root_ui,
                 ctx,

@@ -169,7 +169,7 @@ impl RustsoundApp {
                         let (fl, fw) = if settled { (target_l, target_w) } else { (cl, cw) };
                         ui.ctx().data_mut(|d| d.insert_temp(anim_id, (fl, fw)));
                         if !settled {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                            crate::anim::request_paced_repaint(ui.ctx());
                         }
                         ui.painter().rect_filled(
                             Rect::from_min_size(
@@ -581,6 +581,11 @@ impl RustsoundApp {
                                         show_stats: true,
                                         show_genres: true,
                                     };
+                                    let page_t = self.anims.value(AnimSlot::PageSwitch, 1.0);
+                                    if page_t < 0.999 {
+                                        ui.set_opacity(0.32 + 0.68 * page_t);
+                                        ui.add_space((1.0 - page_t) * 12.0);
+                                    }
                                     render_music_page(
                                         ui,
                                         &mut self.hub,
