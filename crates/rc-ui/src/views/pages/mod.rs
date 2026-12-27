@@ -95,6 +95,7 @@ pub fn render_music_page(
 }
 
 /// Yandex Music × Liquid Glass interactive "Моя волна" hero stage.
+/// Uses the smooth fluid WGSL `my_wave_orb.wgsl` shader (zero flat concentric circles!).
 fn draw_my_wave_banner(
     ui: &mut Ui,
     hub: &mut DataHub,
@@ -103,48 +104,24 @@ fn draw_my_wave_banner(
     vis: &PageVisuals,
 ) {
     let compact = ui.available_width() < 640.0;
-    let stage_h = if compact { 216.0 } else { 196.0 };
+    let stage_h = if compact { 236.0 } else { 220.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), stage_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
 
-    let rounding_f = if vis.is_classic { 16.0 } else { 22.0 };
-    let rounding = CornerRadius::same(rounding_f as u8);
+    let rounding_f = if vis.is_classic { 16.0 } else { 24.0 };
     let painter = ui.painter_at(rect);
 
-    // 1. Optical Liquid Glass backing (with clean tinted fallback in Classic / Lite modes).
-    if !vis.is_classic {
-        let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-            0x00A1_7A0E_0001,
-            rounding_f,
-            vis.accent,
-            0.34,
-        );
-        lp.blur_amount = 0.82;
-        lp.refraction = 0.95;
-        lp.dispersion = 0.72;
-        lp.rim_intensity = 0.92;
-        lp.bevel_px = 22.0;
-        crate::gpu_glass::paint_liquid_glass_rect(ui.ctx(), &painter, rect, lp);
-    } else {
-        painter.rect_filled(rect, rounding, vis.card_bg);
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(1.0, vis.card_stroke),
-            egui::StrokeKind::Inside,
-        );
-    }
-
     let live = !hub.prefs.performance_profile.is_lite();
-    let time = if live {
-        ui.input(|input| input.time) as f32
+    let bass = if snap.state.is_active() && live {
+        ((snap.spectrum[0] + snap.spectrum[1] + snap.spectrum[2] + snap.spectrum[3]) * 0.25)
+            .clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let bass = if snap.state.is_active() && live {
-        ((snap.spectrum[0] + snap.spectrum[1] + snap.spectrum[2] + snap.spectrum[3]) * 0.25)
+    let mid = if snap.state.is_active() && live {
+        ((snap.spectrum[6] + snap.spectrum[7] + snap.spectrum[8] + snap.spectrum[9]) * 0.25)
             .clamp(0.0, 1.0)
     } else {
         0.0
@@ -155,79 +132,43 @@ fn draw_my_wave_banner(
         .map(|at| (1.0 - at.elapsed().as_secs_f32() / 0.85).clamp(0.0, 1.0))
         .unwrap_or(0.0);
 
-    // 2. Fluid Yandex-Music-style generative aura orb + layered organic wave ribbons (native Hz!).
-    let orb_center = Pos2::new(
-        rect.right() - (rect.width() * 0.23).clamp(110.0, 260.0),
-        rect.center().y + (time * 0.55).sin() * 6.0,
+    // Rich warm amber/coral secondary tone when theme accent is neutral/white.
+    let orb_primary = if vis.accent.r() == vis.accent.g() && vis.accent.g() == vis.accent.b() {
+        Color32::from_rgb(255, 166, 61)
+    } else {
+        vis.accent
+    };
+    let orb_secondary = Color32::from_rgb(255, 92, 62);
+    let orb_bg = Color32::from_rgb(16, 17, 24);
+
+    // 1. Silky continuous domain-warped GPU fluid orb shader (zero flat bullseye circles!).
+    crate::gpu_glass::paint_my_wave_orb(
+        ui.ctx(),
+        &painter,
+        rect,
+        rounding_f,
+        orb_primary,
+        orb_secondary,
+        orb_bg,
+        bass,
+        mid,
+        like_pulse,
+        snap.state.is_active(),
     );
-    let base_r = (rect.height() * 0.62).clamp(72.0, 140.0);
-    let breathe = 1.0 + bass * 0.18 + like_pulse * 0.26;
-    for (scale, alpha) in [(1.48, 0.06), (1.14, 0.12), (0.82, 0.20), (0.50, 0.26)] {
-        painter.circle_filled(
-            orb_center,
-            base_r * scale * breathe,
-            vis.accent.gamma_multiply(alpha),
-        );
-    }
-
-    // Smooth concentric Like-pulse ring expanding from the wave core.
-    if like_pulse > 0.01 {
-        let ring_r = base_r * (0.45 + (1.0 - like_pulse) * 1.9);
-        painter.circle_stroke(
-            orb_center,
-            ring_r,
-            Stroke::new(2.5 * like_pulse, vis.accent.gamma_multiply(like_pulse * 0.85)),
-        );
-    }
-
-    // Three organic silk wave ribbons spanning the right side of the stage.
-    let ribbon_left = rect.left() + rect.width() * 0.30;
-    let ribbon_right = rect.right() - 16.0;
-    if ribbon_right > ribbon_left + 120.0 {
-        let segs = 56usize;
-        for layer in 0..3usize {
-            let fl = layer as f32;
-            let phase = time * (1.25 - fl * 0.28) + fl * 1.6;
-            let amp = (14.0 + fl * 10.0) * (1.0 + bass * 0.85);
-            let mut pts = Vec::with_capacity(segs + 1);
-            for i in 0..=segs {
-                let u = i as f32 / segs as f32;
-                let x = ribbon_left + (ribbon_right - ribbon_left) * u;
-                let env = (std::f32::consts::PI * u).sin().max(0.0).powf(0.85);
-                let spec_i = (i * snap.spectrum.len() / (segs + 1)).min(snap.spectrum.len() - 1);
-                let spec_boost = if snap.state.is_active() && live {
-                    snap.spectrum[spec_i].clamp(0.0, 1.0) * 20.0
-                } else {
-                    0.0
-                };
-                let y = rect.center().y
-                    + (u * 7.5 + phase).sin() * amp * env
-                    + (u * 13.0 - phase * 0.7).cos() * (amp * 0.35 + spec_boost) * env;
-                pts.push(Pos2::new(x, y));
-            }
-            let stroke_col = if layer == 0 {
-                vis.accent.gamma_multiply(0.72)
-            } else if layer == 1 {
-                vis.accent.gamma_multiply(0.38)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 44)
-            };
-            painter.add(egui::Shape::line(pts, Stroke::new(2.2 - fl * 0.5, stroke_col)));
-        }
-    }
 
     let is_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
     if live && is_focused && (snap.state.is_active() || snap.personal_wave || like_pulse > 0.01) {
         crate::anim::request_paced_repaint(ui.ctx());
     }
 
-    // 3. Clean typographic hierarchy + Play/feedback + inline Yandex Music mood/character tuning.
-    let inner = rect.shrink2(Vec2::new(24.0, 20.0));
+    // 2. Clean Yandex Music typography + tactile play orb + inline borderless selectors.
+    let inner = rect.shrink2(Vec2::new(28.0, 24.0));
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     let wave_playing = snap.personal_wave && snap.state.is_active();
     let is_ru = crate::i18n::is_russian();
 
     body.vertical(|ui| {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let play_r = ui
                 .add_enabled_ui(!snap.wave_loading, |ui| {
@@ -235,9 +176,9 @@ fn draw_my_wave_banner(
                         ui,
                         "my_wave_play",
                         wave_playing,
-                        50.0,
-                        vis.accent,
-                        contrast_fg(vis.accent),
+                        56.0,
+                        orb_primary,
+                        contrast_fg(orb_primary),
                     )
                 })
                 .inner
@@ -253,9 +194,9 @@ fn draw_my_wave_banner(
                     audio.start_personal_wave(None);
                 }
             }
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.vertical(|ui| {
-                ui.label(txt_bold(loc("My Wave", "Моя волна"), 30.0, vis.text_primary));
+                ui.label(txt_bold(loc("My Wave", "Моя волна"), 36.0, Color32::WHITE));
                 let subtitle = if snap.personal_wave {
                     format!(
                         "{} · {}",
@@ -272,31 +213,31 @@ fn draw_my_wave_banner(
                     )
                 } else {
                     loc(
-                        "Adaptive mix tuned to your likes and mood",
-                        "Бесконечный поток под твой вкус и настроение",
+                        "Tuned to all your likes, playlists & mood",
+                        "Свежий поток из всех лайков, плейлистов и настроения",
                     )
                     .to_string()
                 };
-                ui.label(txt_reg(subtitle, 13.0, vis.text_secondary));
+                ui.label(txt_reg(subtitle, 13.5, Color32::from_rgba_unmultiplied(230, 232, 240, 196)));
             });
             if snap.wave_loading {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.spinner();
             }
             if let Some(track) = snap.current_track.as_ref().filter(|track| !track.is_local()) {
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 if snap.personal_wave {
                     let disliked = icon_btn(
                         ui,
                         "wave_less",
                         Icon::Close,
-                        Vec2::splat(34.0),
+                        Vec2::splat(36.0),
                         15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        vis.surface_hover,
-                        vis.text_secondary,
-                        vis.text_primary,
-                        17.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                        Color32::WHITE,
+                        Color32::WHITE,
+                        18.0,
                     )
                     .on_hover_text(loc("Less like this", "Меньше такого"));
                     if disliked.clicked() {
@@ -307,13 +248,13 @@ fn draw_my_wave_banner(
                         ui,
                         "wave_like",
                         if liked { Icon::HeartFilled } else { Icon::Heart },
-                        Vec2::splat(34.0),
+                        Vec2::splat(36.0),
                         15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        vis.surface_hover,
-                        if liked { vis.accent } else { vis.text_secondary },
-                        vis.text_primary,
-                        17.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                        if liked { orb_primary } else { Color32::WHITE },
+                        Color32::WHITE,
+                        18.0,
                     )
                     .on_hover_text(loc("Like", "Нравится"))
                     .clicked()
@@ -327,13 +268,13 @@ fn draw_my_wave_banner(
                                 ui,
                                 "wave_from_track",
                                 Icon::Sparkles,
-                                Vec2::splat(34.0),
+                                Vec2::splat(36.0),
                                 16.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                                vis.surface_hover,
-                                vis.text_primary,
-                                vis.text_primary,
-                                17.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                Color32::WHITE,
+                                Color32::WHITE,
+                                18.0,
                             )
                         })
                         .inner
@@ -345,13 +286,14 @@ fn draw_my_wave_banner(
             }
         });
 
-        ui.add_space(18.0);
+        ui.add_space(28.0);
 
-        // Borderless inline segmented selectors (Yandex Music «Характер» + «Под настроение»).
+        // Borderless inline frosted glass pills (Yandex Music «Характер» + «Настроение»).
         let mut filter = snap.wave_filter;
         let mut filter_changed = false;
-        let seg_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
-        let seg_active = vis.accent.gamma_multiply(0.28);
+        let seg_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+        let seg_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
+        let seg_active = orb_primary.gamma_multiply(0.32);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -363,19 +305,19 @@ fn draw_my_wave_banner(
                     ("wave_char", ch as u8),
                     lbl,
                     None,
-                    Vec2::new(0.0, 28.0),
+                    Vec2::new(0.0, 30.0),
                     if active { seg_active } else { seg_bg },
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                    if active { vis.text_primary } else { vis.text_secondary },
+                    seg_hover,
+                    if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(235, 236, 242, 200) },
                     None,
-                    14.0,
+                    15.0,
                 );
                 if r.clicked() && !active {
                     filter.character = ch;
                     filter_changed = true;
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             for mood in rc_core::WaveMood::ALL {
                 let active = filter.mood == mood;
                 let lbl = if is_ru { mood.label_ru() } else { mood.label_en() };
@@ -384,12 +326,12 @@ fn draw_my_wave_banner(
                     ("wave_mood", mood as u8),
                     lbl,
                     None,
-                    Vec2::new(0.0, 28.0),
+                    Vec2::new(0.0, 30.0),
                     if active { seg_active } else { seg_bg },
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                    if active { vis.text_primary } else { vis.text_secondary },
+                    seg_hover,
+                    if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(235, 236, 242, 200) },
                     None,
-                    14.0,
+                    15.0,
                 );
                 if r.clicked() && !active {
                     filter.mood = mood;

@@ -132,9 +132,9 @@ impl Default for GlassLayoutState {
                 visible: true,
                 dock: DockEdge::Bottom,
                 pos_norm: [0.5, 0.94],
-                size: [860.0, 62.0],
-                opacity: 0.84,
-                rounding: 22.0,
+                size: [920.0, 72.0],
+                opacity: 0.72,
+                rounding: 18.0,
                 custom_extent: None,
                 detached: false,
                 dynamic_island: false,
@@ -159,12 +159,12 @@ impl Default for GlassLayoutState {
         panels.insert(
             PanelKind::Queue,
             PanelLayoutConfig {
-                visible: true,
+                visible: false,
                 dock: DockEdge::Right,
                 pos_norm: [0.98, 0.5],
-                size: [274.0, 420.0],
-                opacity: 0.74,
-                rounding: 16.0,
+                size: [280.0, 420.0],
+                opacity: 0.68,
+                rounding: 18.0,
                 custom_extent: None,
                 detached: false,
                 dynamic_island: false,
@@ -187,7 +187,7 @@ impl Default for GlassLayoutState {
             },
         );
         Self {
-            background_mode: GlassBackgroundMode::TransparentDesktop,
+            background_mode: GlassBackgroundMode::AcrylicGlass,
             edit_mode: false,
             panels,
             active_profile: "Default Islands".to_string(),

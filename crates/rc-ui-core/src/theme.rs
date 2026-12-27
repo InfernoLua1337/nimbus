@@ -46,10 +46,10 @@ impl FontPreset {
 /// Главный переключатель режима дизайна (2 крупные карточки в Настройках).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UiMode {
-    /// Карточка 1 (по умолчанию): 1-в-1 монохромный сайт soundcloud.com (#121212 / #303030 / #FFF).
-    #[default]
+    /// Legacy monochrome SoundCloud layout.
     SoundCloudClassic,
-    /// Карточка 2: премиальный Apple Music / Arc Obsidian Glass с живой студией редактирования.
+    /// Single unified flagship style: Yandex Music warmth × Liquid Glass.
+    #[default]
     CustomGlassStudio,
 }
 
@@ -272,30 +272,30 @@ impl Default for CustomStudioConfig {
 }
 
 impl CustomStudioConfig {
-    /// Флагманский спокойный пресет в духе Apple Music / Arc Glass (без кислотности).
+    /// Unified signature preset: Yandex Music warmth × Liquid Glass depth.
     pub fn preset_obsidian_arc() -> Self {
         Self {
-            preset_name: "Obsidian Glass".to_string(),
-            dynamic_album_accent: false,
-            accent_color: [255, 255, 255, 255],
-            secondary_accent: [120, 145, 210, 255],
-            bg_tint: [22, 23, 25, 245],
-            card_tint: [36, 37, 39, 225],
-            text_primary: [248, 248, 250, 255],
-            text_secondary: [152, 156, 168, 255],
-            blur_strength: 0.35,
-            panel_opacity: 0.94,
+            preset_name: "Yandex Glass".to_string(),
+            dynamic_album_accent: true,
+            accent_color: [255, 166, 61, 255],
+            secondary_accent: [255, 98, 56, 255],
+            bg_tint: [12, 13, 18, 255],
+            card_tint: [24, 26, 36, 152],
+            text_primary: [248, 248, 252, 255],
+            text_secondary: [158, 162, 178, 255],
+            blur_strength: 0.80,
+            panel_opacity: 0.58,
             border_opacity: 0.08,
-            frost_grain: 0.0,
-            glow_intensity: 0.0,
+            frost_grain: 0.22,
+            glow_intensity: 0.68,
             animation_speed: 1.0,
-            dwm_backdrop: DwmBackdrop::Solid,
+            dwm_backdrop: DwmBackdrop::Acrylic,
             custom_wallpaper: None,
-            card_rounding: 8.0,
-            button_rounding: 8.0,
+            card_rounding: 16.0,
+            button_rounding: 14.0,
             panel_gap: 16.0,
             card_density: CardDensity::Grid,
-            font_preset: FontPreset::Inter,
+            font_preset: FontPreset::Onest,
             font_scale: 1.0,
             custom_font_path: None,
             wave_style: WaveStyle::ClassicBars,
@@ -308,10 +308,10 @@ impl CustomStudioConfig {
                 HomeSection::LikesQuickRow,
                 HomeSection::OfflineReady,
             ],
-            card_hover_lift: false,
+            card_hover_lift: true,
             rounded_artwork: true,
             compact_player: false,
-            sidebar_width: 216.0,
+            sidebar_width: 212.0,
             sidebar_inset: 0.0,
             sidebar_row_height: default_sidebar_row_height(),
         }

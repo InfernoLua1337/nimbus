@@ -317,6 +317,14 @@ impl RustsoundApp {
         let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
         let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
         let mut theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
+        let migrated_v3: bool = storage.get_json("ui_yandex_glass_v1").unwrap_or(false);
+        if !migrated_v3 {
+            // One-time upgrade to the single unified Yandex Glass preset (warm accent, fluid aura, Liquid Glass).
+            theme.mode = UiMode::CustomGlassStudio;
+            theme.studio = crate::theme::CustomStudioConfig::preset_obsidian_arc();
+            let _ = storage.set_json("ui_theme_state_v2", &theme);
+            let _ = storage.set_json("ui_yandex_glass_v1", &true);
+        }
         theme.studio.sanitize();
         theme.studio.update_amoled_palette();
         for preset in &mut theme.saved_presets {
@@ -341,6 +349,15 @@ impl RustsoundApp {
             storage.get_json("game_mode_cfg_v1").unwrap_or_default();
         let mut glass_layout: GlassLayoutState =
             storage.get_json("glass_layout_v1").unwrap_or_default();
+        if !migrated_v3 {
+            glass_layout.background_mode = GlassBackgroundMode::AcrylicGlass;
+            glass_layout.panel_mut(PanelKind::Queue).visible = false;
+            glass_layout.panel_mut(PanelKind::Player).dock = DockEdge::Bottom;
+            glass_layout.panel_mut(PanelKind::Player).size = [920.0, 72.0];
+            glass_layout.panel_mut(PanelKind::Player).rounding = 18.0;
+            glass_layout.panel_mut(PanelKind::Player).custom_extent = None;
+            let _ = storage.set_json("glass_layout_v1", &glass_layout);
+        }
         glass_layout.ensure_all_panels();
         let desktop_widgets: DesktopWidgetsState =
             storage.get_json("desktop_widgets_v1").unwrap_or_default();

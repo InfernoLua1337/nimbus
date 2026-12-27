@@ -53,6 +53,21 @@ pub struct GlassSurfaceUniforms {
     pub _pad: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct WaveOrbUniforms {
+    pub resolution: [f32; 2],
+    pub time: f32,
+    pub bass_energy: f32,
+    pub mid_energy: f32,
+    pub like_pulse: f32,
+    pub is_playing: f32,
+    pub corner_radius: f32,
+    pub accent_primary: [f32; 4],
+    pub accent_secondary: [f32; 4],
+    pub bg_color: [f32; 4],
+}
+
 pub struct PendingBackdropUpload {
     pub id_tag: u64,
     pub width: u32,
@@ -85,6 +100,10 @@ pub struct GlassGpuResources {
     surface_slots: HashMap<u64, u32>,
     next_surface_slot: u32,
     current_frame_tag: u64,
+
+    orb_pipeline: wgpu::RenderPipeline,
+    orb_uniform_buf: wgpu::Buffer,
+    orb_bind_group: wgpu::BindGroup,
 
     sampler: wgpu::Sampler,
     current_tex_tag: u64,
@@ -243,6 +262,44 @@ impl GlassGpuResources {
             &sampler,
         );
 
+        // 4. Yandex-Music-style smooth fluid orb shader for "Моя волна".
+        let orb_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rc_my_wave_orb_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/my_wave_orb.wgsl").into()),
+        });
+        let orb_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rc_my_wave_orb_bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, false)],
+        });
+        let orb_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rc_my_wave_orb_pl"),
+            bind_group_layouts: &[Some(&orb_bgl)],
+            immediate_size: 0,
+        });
+        let orb_pipeline = make_fs_pipeline(
+            device,
+            "rc_my_wave_orb_pipeline",
+            &orb_pl,
+            &orb_shader,
+            "fs_main",
+            target_format,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
+        let orb_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rc_my_wave_orb_uniforms"),
+            size: std::mem::size_of::<WaveOrbUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let orb_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rc_my_wave_orb_bg"),
+            layout: &orb_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: orb_uniform_buf.as_entire_binding(),
+            }],
+        });
+
         render_state
             .renderer
             .write()
@@ -262,6 +319,9 @@ impl GlassGpuResources {
                 surface_slots: HashMap::new(),
                 next_surface_slot: 0,
                 current_frame_tag: 0,
+                orb_pipeline,
+                orb_uniform_buf,
+                orb_bind_group,
                 sampler,
                 current_tex_tag: 0,
                 pending_upload,
@@ -815,5 +875,101 @@ pub fn paint_liquid_glass_rect(
             frame_tag,
             uniforms,
         },
+    ));
+}
+
+pub struct MyWaveOrbCallback {
+    pub uniforms: WaveOrbUniforms,
+}
+
+impl egui_wgpu::CallbackTrait for MyWaveOrbCallback {
+    fn prepare(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(res) = resources.get::<GlassGpuResources>() else {
+            return Vec::new();
+        };
+        queue.write_buffer(&res.orb_uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(res) = resources.get::<GlassGpuResources>() else {
+            return;
+        };
+        render_pass.set_pipeline(&res.orb_pipeline);
+        render_pass.set_bind_group(0, &res.orb_bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+/// Paints the smooth continuous Yandex-Music-style liquid aura shader inside `rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_my_wave_orb(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    corner_radius: f32,
+    accent_primary: egui::Color32,
+    accent_secondary: egui::Color32,
+    bg_color: egui::Color32,
+    bass_energy: f32,
+    mid_energy: f32,
+    like_pulse: f32,
+    is_playing: bool,
+) {
+    if rect.width() < 16.0 || rect.height() < 16.0 {
+        return;
+    }
+    let gpu_on = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_glass_gpu_active")))
+        .unwrap_or(false);
+    if !gpu_on {
+        let cr = egui::CornerRadius::same(corner_radius.clamp(0.0, 48.0) as u8);
+        painter.rect_filled(rect, cr, bg_color);
+        painter.rect_filled(rect, cr, accent_primary.gamma_multiply(0.14));
+        return;
+    }
+    let time = ctx.input(|i| i.time as f32);
+    let uniforms = WaveOrbUniforms {
+        resolution: [rect.width(), rect.height()],
+        time,
+        bass_energy: bass_energy.clamp(0.0, 1.0),
+        mid_energy: mid_energy.clamp(0.0, 1.0),
+        like_pulse: like_pulse.clamp(0.0, 1.0),
+        is_playing: if is_playing { 1.0 } else { 0.0 },
+        corner_radius,
+        accent_primary: [
+            accent_primary.r() as f32 / 255.0,
+            accent_primary.g() as f32 / 255.0,
+            accent_primary.b() as f32 / 255.0,
+            1.0,
+        ],
+        accent_secondary: [
+            accent_secondary.r() as f32 / 255.0,
+            accent_secondary.g() as f32 / 255.0,
+            accent_secondary.b() as f32 / 255.0,
+            1.0,
+        ],
+        bg_color: [
+            bg_color.r() as f32 / 255.0,
+            bg_color.g() as f32 / 255.0,
+            bg_color.b() as f32 / 255.0,
+            1.0,
+        ],
+    };
+    painter.add(egui_wgpu::Callback::new_paint_callback(
+        rect,
+        MyWaveOrbCallback { uniforms },
     ));
 }

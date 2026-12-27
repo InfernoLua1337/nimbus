@@ -265,10 +265,15 @@ pub(super) fn draw_borderless_playlist_tile(
             );
         }
         ui.add_space(8.0);
-        let short: String = pl.title.chars().take(21).collect();
+        let clean_title = pl
+            .title
+            .strip_prefix("Related tracks: ")
+            .or_else(|| pl.title.strip_prefix("Stations based on "))
+            .unwrap_or(&pl.title);
+        let short: String = clean_title.chars().take(21).collect();
         let lbl_click = ui
             .add(egui::Button::new(txt_semi(short, 12.5, vis.text_primary)).frame(false))
-            .on_hover_text(&pl.title)
+            .on_hover_text(clean_title)
             .clicked();
         let owner = pl.user.display_name();
         let count = pl.track_count.max(pl.tracks.len() as u64);

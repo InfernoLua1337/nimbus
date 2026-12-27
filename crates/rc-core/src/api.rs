@@ -2401,34 +2401,61 @@ impl SoundCloudApi {
         }
 
         let mut seeds = Vec::new();
+        let mut seed_artist_seen: HashSet<String> = HashSet::new();
+        let push_unique_seed = |id: u64, artist_key: &str, seeds: &mut Vec<u64>, seen_art: &mut HashSet<String>| {
+            if id == 0 || (id & 0x8000_0000_0000_0000) != 0 || seeds.contains(&id) {
+                return false;
+            }
+            if !artist_key.is_empty() && !seen_art.insert(artist_key.to_string()) {
+                return false;
+            }
+            seeds.push(id);
+            true
+        };
+
         if let Some(id) = seed.filter(|&id| id != 0 && (id & 0x8000_0000_0000_0000) == 0) {
             seeds.push(id);
         }
-        for row in history
-            .iter()
-            .take(60)
-            .filter(|row| likes.contains(&row.track_id) && row.listened_ms >= 20_000)
-        {
-            if !seeds.contains(&row.track_id) {
-                seeds.push(row.track_id);
-            }
-            if seeds.len() >= 4 {
-                break;
-            }
-        }
+
+        // 1. At most 2 recent listened tracks (different artists!) so recent loops NEVER hijack the wave.
         for row in history.iter().take(40) {
-            if seeds.len() >= 6 {
+            if seeds.len() >= 2 + usize::from(seed.is_some()) {
                 break;
             }
-            if row.listened_ms >= 45_000
-                && !seeds.contains(&row.track_id)
-                && (row.track_id & 0x8000_0000_0000_0000) == 0
-            {
-                seeds.push(row.track_id);
+            if row.listened_ms >= 35_000 {
+                let key = normalize_artist_token(&row.artist);
+                push_unique_seed(row.track_id, &key, &mut seeds, &mut seed_artist_seen);
             }
         }
-        // Spread extra seeds deterministically across saved likes instead of grabbing arbitrary HashSet order.
-        if seeds.len() < 6 {
+
+        // 2. Pull seeds spread across the user's PLAYLISTS (so deeper favorite artists like Fendiglock/Avgust appear!).
+        if let Ok(playlists) = self.get_my_playlists(16).await {
+            let salt = chrono::Utc::now().timestamp().unsigned_abs() as usize;
+            let mut pl_tracks: Vec<(u64, String)> = Vec::new();
+            for pl in &playlists {
+                for t in &pl.tracks {
+                    if t.id != 0 && !t.is_geo_blocked() && !t.is_snip() {
+                        pl_tracks.push((t.id, canonical_primary_artist(t)));
+                    }
+                }
+            }
+            if !pl_tracks.is_empty() {
+                let step = (pl_tracks.len() / 5).max(1);
+                let mut added_pl = 0usize;
+                for i in 0..pl_tracks.len() {
+                    if added_pl >= 3 || seeds.len() >= 6 {
+                        break;
+                    }
+                    let (id, ref key) = pl_tracks[(salt + i * step) % pl_tracks.len()];
+                    if push_unique_seed(id, key, &mut seeds, &mut seed_artist_seen) {
+                        added_pl += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Spread remaining seeds uniformly across ALL saved likes (never only the newest 4!).
+        if seeds.len() < 8 {
             let mut sorted_likes: Vec<u64> = likes
                 .iter()
                 .copied()
@@ -2436,11 +2463,11 @@ impl SoundCloudApi {
                 .collect();
             sorted_likes.sort_unstable();
             if !sorted_likes.is_empty() {
-                let step = (sorted_likes.len() / 6).max(1);
                 let salt = (chrono::Utc::now().timestamp().unsigned_abs() as usize)
-                    % sorted_likes.len();
+                    .wrapping_mul(37);
+                let step = (sorted_likes.len() / 8).max(1);
                 for i in 0..sorted_likes.len() {
-                    if seeds.len() >= 6 {
+                    if seeds.len() >= 8 {
                         break;
                     }
                     let id = sorted_likes[(salt + i * step) % sorted_likes.len()];
@@ -3083,6 +3110,50 @@ mod tests {
         assert!(!out.iter().any(|t| t.id == 1));
         assert_eq!(out[0].id, 3);
     }
+
+    #[test]
+    fn wave_clusters_fan_uploads_by_title_artist_and_dedups_titles() {
+        let mk = |id: u64, uploader_id: u64, uploader: &str, title: &str| Track {
+            id,
+            title: title.into(),
+            user: crate::UserProfile {
+                id: uploader_id,
+                username: uploader.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bucket = vec![
+            mk(1, 100, "2wcasa", "Платина - Salam"),
+            mk(2, 101, "leaks1", "platina - diana"),
+            mk(3, 102, "leaks2", "Платина - Групи"),
+            mk(4, 103, "leaks3", "Платина - Salam (slowed)"),
+            mk(5, 200, "fendiglock", "Fendiglock - 100"),
+            mk(6, 201, "avgust", "Август - Ветер"),
+            mk(7, 202, "sheluvleaks!", "OKHA - Lil Krystalll"),
+            mk(8, 203, "bleedxs", "Lil Krystall - rambo"),
+            mk(9, 204, "coldxrlxr", "Лил Кристалл - Скам"),
+            mk(10, 205, "other", "Other Artist - Song"),
+        ];
+        let out = rank_and_interleave_wave(
+            vec![bucket],
+            &HashSet::new(),
+            &HashSet::new(),
+            crate::WaveFilter::default(),
+            &HashMap::new(),
+            10,
+        );
+        let platina_count = out
+            .iter()
+            .filter(|t| {
+                let l = t.title.to_lowercase();
+                l.contains("платина") || l.contains("platina")
+            })
+            .count();
+        assert!(platina_count <= 2, "expected <= 2 Platina tracks, got {platina_count}");
+        assert!(out.iter().any(|t| t.title.contains("Fendiglock")));
+        assert!(out.iter().any(|t| t.title.contains("Август")));
+    }
 }
 
 /// Scores how well a SoundCloud track matches the requested "My Wave" mood using genre/tags/title.
@@ -3109,8 +3180,129 @@ fn track_mood_score(track: &Track, mood: crate::WaveMood) -> i32 {
     score
 }
 
-/// Round-robin interleaves tracks across seed buckets with artist diversity cap, mood ranking,
-/// character shaping (`Favorite`, `Balanced`, `Discovery`), and early-skip penalties.
+/// Normalizes an artist name/alias (Cyrillic/Latin unification for common SoundCloud leaks/reposts).
+fn normalize_artist_token(raw: &str) -> String {
+    let low = raw.trim().to_lowercase();
+    let cleaned: String = low
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.contains("platina") || compact.contains("платина") {
+        return "platina".to_string();
+    }
+    if compact.contains("krystall")
+        || compact.contains("kristall")
+        || compact.contains("кристалл")
+    {
+        return "lil krystalll".to_string();
+    }
+    if compact.contains("fendiglock") || compact.contains("фендиглок") {
+        return "fendiglock".to_string();
+    }
+    if compact.contains("og buda") || compact.contains("ог буда") {
+        return "og buda".to_string();
+    }
+    if compact.contains("mayot") || compact.contains("майот") {
+        return "mayot".to_string();
+    }
+    if compact.contains("soda luv") || compact.contains("сода лав") {
+        return "soda luv".to_string();
+    }
+    if compact.contains("scally") || compact.contains("скалли") {
+        return "scally milano".to_string();
+    }
+    if compact.contains("avgust") || compact.contains("август") {
+        return "avgust".to_string();
+    }
+    if compact.contains("bushido zho") || compact.contains("бушидо жо") {
+        return "bushido zho".to_string();
+    }
+    if compact.contains("163onmyneck") {
+        return "163onmyneck".to_string();
+    }
+    compact
+}
+
+/// Extracts canonical artist cluster keys from BOTH `track.user.username` AND `track.title`
+/// so fan leak/repost accounts uploading the same artist get grouped together!
+fn track_artist_clusters(track: &Track) -> Vec<String> {
+    let mut keys = Vec::new();
+    let user_key = normalize_artist_token(track.user.display_name());
+    if !user_key.is_empty() && !matches!(user_key.as_str(), "trap" | "music" | "soundcloud" | "leaks") {
+        keys.push(user_key);
+    }
+    let title_low = track.title.to_lowercase();
+    for (needle, canon) in [
+        ("platina", "platina"),
+        ("платина", "platina"),
+        ("krystall", "lil krystalll"),
+        ("kristall", "lil krystalll"),
+        ("кристалл", "lil krystalll"),
+        ("fendiglock", "fendiglock"),
+        ("фендиглок", "fendiglock"),
+        ("og buda", "og buda"),
+        ("буда", "og buda"),
+        ("mayot", "mayot"),
+        ("майот", "mayot"),
+        ("soda luv", "soda luv"),
+        ("сода лав", "soda luv"),
+        ("scally", "scally milano"),
+        ("скалли", "scally milano"),
+        ("avgust", "avgust"),
+        ("август", "avgust"),
+        ("bushido zho", "bushido zho"),
+        ("163onmyneck", "163onmyneck"),
+        ("offmi", "offmi"),
+    ] {
+        if title_low.contains(needle) && !keys.iter().any(|k| k == canon) {
+            keys.push(canon.to_string());
+        }
+    }
+    if let Some((left, _)) = track.title.split_once(" - ") {
+        let left_key = normalize_artist_token(left);
+        if left_key.len() >= 3 && left_key.len() <= 24 && !keys.iter().any(|k| k == &left_key) {
+            keys.push(left_key);
+        }
+    }
+    keys
+}
+
+fn canonical_primary_artist(track: &Track) -> String {
+    track_artist_clusters(track)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Normalizes track title to catch near-duplicate uploads/slowed/reverb leaks.
+fn normalized_track_title(title: &str) -> String {
+    let mut s = title.to_lowercase();
+    for noise in [
+        "slowed", "reverb", "sped up", "speed up", "prod.", "prod by", "leak", "unreleased",
+        "snippet", "remaster", "official", "audio",
+    ] {
+        s = s.replace(noise, " ");
+    }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect();
+    cleaned
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Round-robin interleaves tracks across seed buckets with canonical artist cluster caps,
+/// near-duplicate title removal, mood ranking, character shaping, and early-skip penalties.
 fn rank_and_interleave_wave(
     buckets: Vec<Vec<Track>>,
     excluded: &HashSet<u64>,
@@ -3120,12 +3312,16 @@ fn rank_and_interleave_wave(
     target_len: usize,
 ) -> Vec<Track> {
     let mut seen = excluded.clone();
-    // Deduplicate and score within each seed bucket while preserving cross-seed diversity.
+    let mut seen_titles: HashSet<String> = HashSet::new();
     let mut scored_buckets: Vec<Vec<(i32, Track)>> = Vec::with_capacity(buckets.len());
     for bucket in buckets {
         let mut items = Vec::new();
         for t in bucket {
             if t.id == 0 || !seen.insert(t.id) {
+                continue;
+            }
+            let norm_t = normalized_track_title(&t.title);
+            if norm_t.len() >= 5 && !seen_titles.insert(norm_t) {
                 continue;
             }
             let liked = likes.contains(&t.id);
@@ -3168,29 +3364,50 @@ fn rank_and_interleave_wave(
         }
     }
 
-    // Enforce artist diversity: at most 1 track by the same artist in any rolling window of 4.
+    // Strict canonical artist cluster diversity:
+    // max 2 tracks per artist cluster across the whole wave AND no repeat within 6 tracks!
     let mut picked: Vec<Track> = Vec::with_capacity(target_len);
-    let mut deferred: Vec<Track> = Vec::new();
+    let mut picked_clusters: Vec<Vec<String>> = Vec::with_capacity(target_len);
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut deferred: Vec<(Track, Vec<String>)> = Vec::new();
+
     for (_score, track) in interleaved {
         if picked.len() >= target_len {
             break;
         }
-        let artist_id = track.user.id;
-        let recent_clash = artist_id != 0
-            && picked
-                .iter()
-                .rev()
-                .take(4)
-                .any(|p| p.user.id == artist_id);
-        if recent_clash {
-            deferred.push(track);
+        let clusters = track_artist_clusters(&track);
+        let over_cap = clusters
+            .iter()
+            .any(|c| artist_counts.get(c).copied().unwrap_or(0) >= 2);
+        let recent_clash = picked_clusters
+            .iter()
+            .rev()
+            .take(6)
+            .any(|prev| prev.iter().any(|pc| clusters.contains(pc)));
+        if over_cap || recent_clash {
+            deferred.push((track, clusters));
         } else {
+            for c in &clusters {
+                *artist_counts.entry(c.clone()).or_insert(0) += 1;
+            }
+            picked_clusters.push(clusters);
             picked.push(track);
         }
     }
-    for track in deferred {
+
+    // Only pull from deferred if we couldn't hit target_len (still respecting spacing).
+    for (track, clusters) in deferred {
         if picked.len() >= target_len {
             break;
+        }
+        let over_hard = clusters
+            .iter()
+            .any(|c| artist_counts.get(c).copied().unwrap_or(0) >= 2);
+        if over_hard {
+            continue;
+        }
+        for c in &clusters {
+            *artist_counts.entry(c.clone()).or_insert(0) += 1;
         }
         picked.push(track);
     }

@@ -947,12 +947,14 @@ impl RustsoundApp {
                         );
                         ui.add_space(6.0);
                     }
+                    let cover_t = self.anims.value(AnimSlot::CoverCrossfade, 1.0);
+                    let base_sz = if narrow { 30.0 } else { 38.0 };
                     let cov = draw_artwork(
                         ui,
                         &mut self.images,
                         tr.small_artwork_url().as_deref(),
-                        if narrow { 26.0 } else { 30.0 },
-                        4.0,
+                        base_sz * (0.90 + 0.10 * cover_t),
+                        7.0,
                         scrubber_accent,
                         false,
                     );

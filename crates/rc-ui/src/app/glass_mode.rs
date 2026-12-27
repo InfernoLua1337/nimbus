@@ -104,9 +104,8 @@ impl RustsoundApp {
             }
         }
         // Always paint the Dual Kawase + Yandex Music ambient aura behind Glass Studio panels
-        // when no static/video wallpaper overrides it.
+        // when no static/video wallpaper overrides it (even on legacy TransparentDesktop configs).
         if !drew_custom_wallpaper
-            && self.glass_layout.background_mode != GlassBackgroundMode::TransparentDesktop
             && !gm_active
             && !self.hub.prefs.performance_profile.is_lite()
             && s.widgets.show_ambient_glow
@@ -257,25 +256,21 @@ impl RustsoundApp {
                             self.toggle_mini_player(ctx);
                         }
 
-                        let ed_r = pill_btn(
+                        let ed_r = icon_btn(
                             ui,
                             "gl_layout_edit",
-                            loc("Panels", "Панели"),
-                            Some(Icon::Layout),
-                            Vec2::new(88.0, 26.0),
+                            Icon::Layout,
+                            Vec2::splat(28.0),
+                            14.0,
                             if show_edit {
-                                Color32::WHITE
-                            } else {
-                                surface_btn
-                            },
-                            if show_edit {
-                                Color32::from_rgb(230, 230, 235)
-                            } else {
                                 surface_hover
+                            } else {
+                                Color32::TRANSPARENT
                             },
-                            if show_edit { SC_BG_DARK } else { text_primary },
-                            Some(if show_edit { accent } else { card_stroke }),
-                            8.0,
+                            surface_hover,
+                            if show_edit { accent } else { text_secondary },
+                            text_primary,
+                            7.0,
                         )
                         .on_hover_text(tr("layout.edit_mode"));
                         hdr_ctrl_busy |= ed_r.hovered() || ed_r.is_pointer_button_down_on();
@@ -286,29 +281,25 @@ impl RustsoundApp {
                             layout_changed = true;
                         }
 
-                        let st_r = pill_btn(
+                        let st_r = icon_btn(
                             ui,
                             "gl_studio_btn",
-                            &tr("nav.studio"),
-                            Some(Icon::Palette),
-                            Vec2::new(92.0, 26.0),
+                            Icon::Palette,
+                            Vec2::splat(28.0),
+                            14.0,
                             if self.studio_drawer.open {
-                                Color32::WHITE
-                            } else {
-                                surface_btn
-                            },
-                            if self.studio_drawer.open {
-                                Color32::from_rgb(230, 230, 235)
-                            } else {
                                 surface_hover
-                            },
-                            if self.studio_drawer.open {
-                                SC_BG_DARK
                             } else {
-                                text_primary
+                                Color32::TRANSPARENT
                             },
-                            Some(card_stroke),
-                            8.0,
+                            surface_hover,
+                            if self.studio_drawer.open {
+                                accent
+                            } else {
+                                text_secondary
+                            },
+                            text_primary,
+                            7.0,
                         )
                         .on_hover_text(loc(
                             "Custom Design (Ctrl+E)",
@@ -408,57 +399,64 @@ impl RustsoundApp {
                             );
                             let centered = !(s.player_style == PlayerStyle::CornerCapsule
                                 && p_cfg.custom_extent.is_none());
-                            let card_shadow = if is_full_bar {
-                                egui::Shadow::NONE
-                            } else {
-                                egui::Shadow {
-                                    offset: [0, 6],
-                                    blur: 20,
-                                    spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                                }
-                            };
+                            // Disable egui's opaque shadow quad behind Liquid Glass (fixes black bar artifact!).
+                            let card_shadow = egui::Shadow::NONE;
+                            let bar_radius = if is_full_bar { 0.0 } else { capsule_r as f32 };
 
                             ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
                                 if self.glass_gpu_enabled {
+                                    let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                                        0x00A1_7A0E_0010,
+                                        bar_radius,
+                                        accent,
+                                        0.62,
+                                    );
+                                    lp.blur_amount = 0.86;
+                                    lp.bevel_px = if is_full_bar { 10.0 } else { 18.0 };
+                                    lp.rim_intensity = 0.72;
                                     crate::gpu_glass::paint_liquid_glass_rect(
                                         ctx,
                                         ui.painter(),
                                         cap_rect,
-                                        crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                                            0x00A1_7A0E_0010,
-                                            capsule_r as f32,
-                                            accent,
-                                            (cap_fill.a() as f32 / 255.0).clamp(0.28, 0.72),
-                                        ),
+                                        lp,
+                                    );
+                                }
+                                let top_hairline = Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                );
+                                if is_full_bar {
+                                    ui.painter().line_segment(
+                                        [cap_rect.left_top(), cap_rect.right_top()],
+                                        top_hairline,
                                     );
                                 }
                                 let frame_resp = Frame::new()
                                     .fill(if self.glass_gpu_enabled { Color32::TRANSPARENT } else { cap_fill })
-                                    .stroke(if show_edit { cap_stroke } else if self.glass_gpu_enabled { Stroke::NONE } else { cap_stroke })
-                                    .corner_radius(CornerRadius::same(capsule_r))
+                                    .stroke(if show_edit { cap_stroke } else { Stroke::NONE })
+                                    .corner_radius(CornerRadius::same(bar_radius as u8))
                                     .shadow(card_shadow)
-                                    .inner_margin(Margin::symmetric(14, 6))
+                                    .inner_margin(Margin::symmetric(20, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.set_height(ui.available_height());
                                         ui.horizontal_centered(|ui| {
-                                            let grip = self.draw_drag_grip(
-                                                ui,
-                                                "pl_dock_grip",
-                                                false,
-                                                cap_rect,
-                                                PanelKind::Player,
-                                                text_secondary,
-                                                accent,
-                                                show_edit,
-                                            );
-                                            self.attach_panel_context_menu(
-                                                &grip,
-                                                PanelKind::Player,
-                                                &mut layout_changed,
-                                            );
                                             if show_edit {
+                                                let grip = self.draw_drag_grip(
+                                                    ui,
+                                                    "pl_dock_grip",
+                                                    false,
+                                                    cap_rect,
+                                                    PanelKind::Player,
+                                                    text_secondary,
+                                                    accent,
+                                                    show_edit,
+                                                );
+                                                self.attach_panel_context_menu(
+                                                    &grip,
+                                                    PanelKind::Player,
+                                                    &mut layout_changed,
+                                                );
                                                 self.draw_edit_toolbar_strip(
                                                     ui,
                                                     PanelKind::Player,
@@ -947,17 +945,7 @@ impl RustsoundApp {
         }
 
         // 7. Central Content Area
-        let center_fill = match self.glass_layout.background_mode {
-            GlassBackgroundMode::TransparentDesktop => Color32::from_rgba_unmultiplied(
-                s.bg_tint[0],
-                s.bg_tint[1],
-                s.bg_tint[2],
-                s.bg_tint[3].clamp(192, 214),
-            ),
-            GlassBackgroundMode::AcrylicGlass | GlassBackgroundMode::Wallpaper => {
-                Color32::TRANSPARENT
-            }
-        };
+        let center_fill = Color32::TRANSPARENT;
         CentralPanel::default()
             .frame(
                 Frame::new()
