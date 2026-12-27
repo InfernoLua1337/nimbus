@@ -1016,6 +1016,19 @@ impl RustsoundApp {
             DwmBackdrop::Solid => 1.0,
         };
 
+        let like_pulse = ctx
+            .data(|d| d.get_temp::<std::time::Instant>(Id::unique("rc_like_pulse_at")))
+            .map(|at| (1.0 - at.elapsed().as_secs_f32() / 0.85).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        if like_pulse > 0.001 {
+            crate::anim::request_paced_repaint(ctx);
+        }
+        let wave_intensity = if self.audio.snapshot().personal_wave {
+            1.0
+        } else {
+            0.35
+        };
+
         let uniforms = GlassUniforms {
             resolution: [screen.width().max(1.0), screen.height().max(1.0)],
             time,
@@ -1042,6 +1055,9 @@ impl RustsoundApp {
             glow_intensity: if is_auth { 0.30 } else { s.glow_intensity },
             bass_energy: self.smooth_bass,
             has_texture: 0.0,
+            like_pulse,
+            wave_intensity,
+            _pad0: [0.0, 0.0],
         };
 
         ctx.layer_painter(egui::LayerId::background()).add(
@@ -1243,6 +1259,9 @@ impl eframe::App for RustsoundApp {
             }
             self.glass_gpu_enabled = use_glass_gpu;
         }
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("rc_glass_gpu_active"), self.glass_gpu_enabled);
+        });
         ctx.all_styles_mut(|s| {
             s.interaction.selectable_labels = false;
             s.animation_time = if !self.anims.enabled { 0.0 } else { 0.14 };
