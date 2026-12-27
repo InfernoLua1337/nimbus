@@ -359,6 +359,110 @@ pub struct TrackComment {
     pub created_at: String,
 }
 
+/// Character setting for "My Wave" (similar to Yandex Music «Характер»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveCharacter {
+    Favorite,
+    #[default]
+    Balanced,
+    Discovery,
+}
+
+impl WaveCharacter {
+    pub const ALL: [Self; 3] = [Self::Favorite, Self::Balanced, Self::Discovery];
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Favorite => "Любимое",
+            Self::Balanced => "Смешанное",
+            Self::Discovery => "Незнакомое",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Favorite => "Favorite",
+            Self::Balanced => "Mixed",
+            Self::Discovery => "Discovery",
+        }
+    }
+}
+
+/// Mood setting for "My Wave" (similar to Yandex Music «Под настроение»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveMood {
+    #[default]
+    Any,
+    Energetic,
+    Happy,
+    Calm,
+    Sad,
+}
+
+impl WaveMood {
+    pub const ALL: [Self; 5] = [
+        Self::Any,
+        Self::Energetic,
+        Self::Happy,
+        Self::Calm,
+        Self::Sad,
+    ];
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Any => "Любое",
+            Self::Energetic => "Бодрое",
+            Self::Happy => "Весёлое",
+            Self::Calm => "Спокойное",
+            Self::Sad => "Грустное",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Energetic => "Energetic",
+            Self::Happy => "Happy",
+            Self::Calm => "Calm",
+            Self::Sad => "Sad",
+        }
+    }
+
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Any => &[],
+            Self::Energetic => &[
+                "phonk", "drum", "dnb", "dubstep", "techno", "house", "edm", "trap", "hardstyle",
+                "hyperpop", "rock", "metal", "punk", "gym", "workout", "rave", "bass", "energy",
+                "electronic", "dance", "club", "fast", "bpm",
+            ],
+            Self::Happy => &[
+                "happy", "pop", "disco", "funk", "groove", "summer", "vibe", "party", "upbeat",
+                "dance", "indie pop", "synthpop", "tropical", "good", "feel", "sunny", "bright",
+            ],
+            Self::Calm => &[
+                "ambient", "lofi", "lo-fi", "chill", "chillwave", "study", "sleep", "jazz",
+                "acoustic", "piano", "instrumental", "downtempo", "soft", "dream", "calm",
+                "focus", "meditation", "soul",
+            ],
+            Self::Sad => &[
+                "sad", "melanchol", "emo", "slow", "doomer", "dark", "depress", "lonely", "rain",
+                "night", "blues", "ballad", "post-punk", "postpunk", "cry", "heartbreak", "slowed",
+                "reverb", "miss",
+            ],
+        }
+    }
+}
+
+/// Combined tuning filter for personal "My Wave" station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WaveFilter {
+    #[serde(default)]
+    pub character: WaveCharacter,
+    #[serde(default)]
+    pub mood: WaveMood,
+}
+
 /// Поисковая выдача.
 #[derive(Debug, Clone, Default)]
 pub struct SearchResults {

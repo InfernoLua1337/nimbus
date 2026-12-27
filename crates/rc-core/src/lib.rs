@@ -26,8 +26,8 @@ pub use lyrics::{
 };
 pub use models::{
     ArtistPage, FeedItem, HomeShelf, OfflineTrackEntry, Paged, Playlist, ResolvedEntity,
-    SearchResults, SocialOverview, Track, TrackChapter, TrackComment, UserProfile,
-    is_ad_or_promoted, parse_track_chapters, resample_waveform,
+    SearchResults, SocialOverview, Track, TrackChapter, TrackComment, UserProfile, WaveCharacter,
+    WaveFilter, WaveMood, is_ad_or_promoted, parse_track_chapters, resample_waveform,
 };
 pub use portable_lists::{
     ImportedTrackStub, LocalPlaylist, export_tracks_json, export_tracks_m3u8, import_tracks_json,

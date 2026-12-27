@@ -172,6 +172,7 @@ pub struct PlaybackSnapshot {
     pub auto_radio: bool,
     pub personal_wave: bool,
     pub wave_loading: bool,
+    pub wave_filter: rc_core::WaveFilter,
     pub sleep_mode: SleepTimerMode,
     pub sleep_remaining_secs: Option<u64>,
     pub output_device: Option<String>,
@@ -404,6 +405,7 @@ struct EngineMeta {
     radio_generation: u64,
     personal_wave: bool,
     wave_request: u64,
+    wave_filter: rc_core::WaveFilter,
     error: Option<String>,
     auto_skip_errors: bool,
     pause_on_device_disconnect: bool,
@@ -435,6 +437,10 @@ impl AudioEngine {
         discord_enabled: bool,
     ) -> Arc<Self> {
         let auto_radio: bool = api.storage().get_json("audio_auto_radio").unwrap_or(true);
+        let wave_filter: rc_core::WaveFilter = api
+            .storage()
+            .get_json("wave_filter_v1")
+            .unwrap_or_default();
         let lb_token: Option<String> = api
             .storage()
             .get_protected_json("listenbrainz_token")
@@ -558,6 +564,7 @@ impl AudioEngine {
                 radio_generation: 1,
                 personal_wave: false,
                 wave_request: 0,
+                wave_filter,
                 error: None,
                 auto_skip_errors: true,
                 pause_on_device_disconnect: true,
@@ -1608,7 +1615,61 @@ impl AudioEngine {
         self.refill_wave(seed, true);
     }
 
+    pub fn wave_filter(&self) -> rc_core::WaveFilter {
+        self.meta.read().wave_filter
+    }
+
+    pub fn set_wave_filter(self: &Arc<Self>, filter: rc_core::WaveFilter) {
+        let should_refresh = {
+            let mut m = self.meta.write();
+            if m.wave_filter == filter {
+                return;
+            }
+            m.wave_filter = filter;
+            m.personal_wave
+        };
+        let _ = self.api.storage().set_json("wave_filter_v1", &filter);
+        if should_refresh {
+            let seed = self.meta.read().queue_state.current_track().map(|t| t.id);
+            self.refill_wave(seed, true);
+        }
+    }
+
+    fn record_wave_artist_skip(&self, artist_id: u64) {
+        if artist_id == 0 {
+            return;
+        }
+        let mut penalties: std::collections::HashMap<u64, u32> = self
+            .api
+            .storage()
+            .get_json("wave_skipped_artists")
+            .unwrap_or_default();
+        let entry = penalties.entry(artist_id).or_insert(0);
+        *entry = entry.saturating_add(1).min(8);
+        if penalties.len() > 200 {
+            let min_key = penalties
+                .iter()
+                .min_by_key(|(_, v)| *v)
+                .map(|(k, _)| *k);
+            if let Some(k) = min_key {
+                penalties.remove(&k);
+            }
+        }
+        let _ = self
+            .api
+            .storage()
+            .set_json("wave_skipped_artists", &penalties);
+    }
+
     pub fn hide_wave_track(self: &Arc<Self>, track_id: u64) {
+        let artist_id = self
+            .meta
+            .read()
+            .queue_state
+            .current_track()
+            .filter(|t| t.id == track_id)
+            .map(|t| t.user.id)
+            .unwrap_or(0);
         let mut hidden: std::collections::HashSet<u64> = self
             .api
             .storage()
@@ -1616,11 +1677,12 @@ impl AudioEngine {
             .unwrap_or_default();
         hidden.insert(track_id);
         let _ = self.api.storage().set_json("wave_hidden_tracks", &hidden);
+        self.record_wave_artist_skip(artist_id);
         self.next_track();
     }
 
     fn refill_wave(self: &Arc<Self>, seed: Option<u64>, initial: bool) {
-        let (request, seen) = {
+        let (request, mut seen, filter) = {
             let mut m = self.meta.write();
             if m.radio_loading {
                 return;
@@ -1631,17 +1693,28 @@ impl AudioEngine {
             if initial {
                 m.radio_generation = m.radio_generation.wrapping_add(1);
             }
-            let seen = if initial {
-                Default::default()
-            } else {
-                m.queue_state.tracks_slice().iter().map(|t| t.id).collect()
-            };
-            (m.wave_request, seen)
+            let seen: std::collections::HashSet<u64> =
+                m.queue_state.tracks_slice().iter().map(|t| t.id).collect();
+            (m.wave_request, seen, m.wave_filter)
         };
+        let recent_seen: Vec<u64> = self
+            .api
+            .storage()
+            .get_json("wave_recent_seen")
+            .unwrap_or_default();
+        seen.extend(recent_seen.iter().copied());
+        let skip_penalties: std::collections::HashMap<u64, u32> = self
+            .api
+            .storage()
+            .get_json("wave_skipped_artists")
+            .unwrap_or_default();
         let engine = self.clone();
         let session = self.api.session_generation();
         self.rt.spawn(async move {
-            let result = engine.api.get_personal_wave(seed, &seen).await;
+            let result = engine
+                .api
+                .get_personal_wave_with_filter(seed, &seen, filter, &skip_penalties)
+                .await;
             let track = {
                 let mut m = engine.meta.write();
                 if m.wave_request != request || !m.personal_wave {
@@ -1658,7 +1731,7 @@ impl AudioEngine {
                     Ok(tracks) if !tracks.is_empty() => tracks,
                     _ => {
                         m.error = Some(
-                            "Для волны сейчас нет новых треков. Попробуй начать с другого трека."
+                            "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека."
                                 .into(),
                         );
                         if initial {
@@ -1669,6 +1742,21 @@ impl AudioEngine {
                         return;
                     }
                 };
+                // Remember delivered track IDs (capped ring of 250) so repeating waves stay fresh.
+                let mut updated_seen = recent_seen;
+                for t in &tracks {
+                    if !updated_seen.contains(&t.id) {
+                        updated_seen.push(t.id);
+                    }
+                }
+                if updated_seen.len() > 250 {
+                    let drop_n = updated_seen.len() - 250;
+                    updated_seen.drain(0..drop_n);
+                }
+                let _ = engine
+                    .api
+                    .storage()
+                    .set_json("wave_recent_seen", &updated_seen);
                 let user_paused = !initial && m.state == PlayState::Paused;
                 if initial {
                     m.queue_state.replace_all(tracks, 0);
@@ -2175,6 +2263,27 @@ impl AudioEngine {
     }
 
     fn advance_next(self: &Arc<Self>, mixed: Option<(u64, f64)>) {
+        // Gently downrank artists skipped early (< 15s) during manual skips inside My Wave.
+        if mixed.is_none() {
+            let skipped_artist = {
+                let m = self.meta.read();
+                let pos = self
+                    .shared
+                    .lock()
+                    .buffer
+                    .as_ref()
+                    .map(|b| self.atomics.playhead() / b.sample_rate.max(1) as f64)
+                    .unwrap_or(0.0);
+                if m.personal_wave && m.state == PlayState::Playing && pos > 1.0 && pos < 15.0 {
+                    m.queue_state.current_track().map(|t| t.user.id)
+                } else {
+                    None
+                }
+            };
+            if let Some(artist_id) = skipped_artist {
+                self.record_wave_artist_skip(artist_id);
+            }
+        }
         let wave_tail = {
             let m = self.meta.read();
             if m.personal_wave && m.queue_state.current_index() + 1 >= m.queue_state.len() {
@@ -2475,6 +2584,7 @@ impl AudioEngine {
             auto_radio: m.auto_radio,
             personal_wave: m.personal_wave,
             wave_loading: m.radio_loading && m.personal_wave,
+            wave_filter: m.wave_filter,
             sleep_mode: m.sleep_mode,
             sleep_remaining_secs: sleep_rem,
             output_device,

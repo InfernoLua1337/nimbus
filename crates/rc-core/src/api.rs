@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use rc_net::NetClient;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2368,51 +2368,166 @@ impl SoundCloudApi {
         seed: Option<u64>,
         seen: &HashSet<u64>,
     ) -> Result<Vec<Track>> {
+        self.get_personal_wave_with_filter(seed, seen, crate::WaveFilter::default(), &HashMap::new())
+            .await
+    }
+
+    /// Smart Yandex-Music-style "Моя волна" generator:
+    /// - parallel multi-seed fetch (`join_all`) from explicit seed + liked history + plays + spread likes
+    /// - round-robin interleaving across seeds + artist diversity cap (max 1 per artist in rolling window)
+    /// - mood scoring via SoundCloud genre/tags/title metadata
+    /// - character modes (`Favorite`, `Balanced`, `Discovery`)
+    /// - 2nd-hop related expansion before any chart fallback
+    /// - downranks skipped artists (`skip_penalties`)
+    pub async fn get_personal_wave_with_filter(
+        &self,
+        seed: Option<u64>,
+        seen: &HashSet<u64>,
+        filter: crate::WaveFilter,
+        skip_penalties: &HashMap<u64, u32>,
+    ) -> Result<Vec<Track>> {
+        const TARGET_LEN: usize = 28;
         let mut excluded = seen.clone();
         let hidden: HashSet<u64> = self
             .storage
             .get_json("wave_hidden_tracks")
             .unwrap_or_default();
-        excluded.extend(hidden);
-        let mut seeds = Vec::new();
-        if let Some(id) = seed {
-            seeds.push(id);
-        }
+        excluded.extend(hidden.iter().copied());
+
         let history = self.storage.list_play_history();
         let likes = self.account_social_ids(SocialKind::Like);
+        if filter.character == crate::WaveCharacter::Discovery {
+            excluded.extend(likes.iter().copied());
+        }
+
+        let mut seeds = Vec::new();
+        if let Some(id) = seed.filter(|&id| id != 0 && (id & 0x8000_0000_0000_0000) == 0) {
+            seeds.push(id);
+        }
         for row in history
             .iter()
-            .take(40)
-            .filter(|row| likes.contains(&row.track_id))
+            .take(60)
+            .filter(|row| likes.contains(&row.track_id) && row.listened_ms >= 20_000)
         {
-            if !excluded.contains(&row.track_id) && !seeds.contains(&row.track_id) {
+            if !seeds.contains(&row.track_id) {
                 seeds.push(row.track_id);
             }
-            if seeds.len() == 3 {
-                break;
-            }
-        }
-        for row in history.iter().take(25) {
             if seeds.len() >= 4 {
                 break;
             }
-            if row.listened_ms >= 30_000
-                && !excluded.contains(&row.track_id)
+        }
+        for row in history.iter().take(40) {
+            if seeds.len() >= 6 {
+                break;
+            }
+            if row.listened_ms >= 45_000
                 && !seeds.contains(&row.track_id)
+                && (row.track_id & 0x8000_0000_0000_0000) == 0
             {
                 seeds.push(row.track_id);
             }
         }
-        for id in likes {
-            if seeds.len() >= 4 {
-                break;
-            }
-            if !excluded.contains(&id) && !seeds.contains(&id) {
-                seeds.push(id);
+        // Spread extra seeds deterministically across saved likes instead of grabbing arbitrary HashSet order.
+        if seeds.len() < 6 {
+            let mut sorted_likes: Vec<u64> = likes
+                .iter()
+                .copied()
+                .filter(|id| *id != 0 && (*id & 0x8000_0000_0000_0000) == 0)
+                .collect();
+            sorted_likes.sort_unstable();
+            if !sorted_likes.is_empty() {
+                let step = (sorted_likes.len() / 6).max(1);
+                let salt = (chrono::Utc::now().timestamp().unsigned_abs() as usize)
+                    % sorted_likes.len();
+                for i in 0..sorted_likes.len() {
+                    if seeds.len() >= 6 {
+                        break;
+                    }
+                    let id = sorted_likes[(salt + i * step) % sorted_likes.len()];
+                    if !seeds.contains(&id) {
+                        seeds.push(id);
+                    }
+                }
             }
         }
+
+        // Fetch related tracks for all seeds in parallel (eliminates sequential waterfall lag).
+        let seed_batches = futures_util::future::join_all(
+            seeds.iter().map(|&sid| self.get_related_tracks(sid, 16)),
+        )
+        .await;
+
+        let mut buckets: Vec<Vec<Track>> = seed_batches
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|batch| {
+                batch
+                    .into_iter()
+                    .filter(|t| !t.is_geo_blocked() && !t.is_snip() && t.id != 0)
+                    .collect()
+            })
+            .filter(|b: &Vec<Track>| !b.is_empty())
+            .collect();
+
+        // 2nd-hop expansion: if 1st hop is thin, pull related from top unseen candidates
+        // instead of blindly dumping unrelated global trending charts!
+        let total_candidates: usize = buckets.iter().map(Vec::len).sum();
+        if total_candidates < TARGET_LEN {
+            let mut hop2_seeds = Vec::new();
+            for b in &buckets {
+                for t in b.iter().take(2) {
+                    if !seeds.contains(&t.id)
+                        && !excluded.contains(&t.id)
+                        && !hop2_seeds.contains(&t.id)
+                    {
+                        hop2_seeds.push(t.id);
+                    }
+                    if hop2_seeds.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !hop2_seeds.is_empty() {
+                let hop2 = futures_util::future::join_all(
+                    hop2_seeds.iter().map(|&sid| self.get_related_tracks(sid, 12)),
+                )
+                .await;
+                for batch in hop2.into_iter().flatten() {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| !t.is_geo_blocked() && !t.is_snip() && t.id != 0)
+                        .collect();
+                    if !clean.is_empty() {
+                        buckets.push(clean);
+                    }
+                }
+            }
+        }
+
+        // Only fall back to trending if the user has zero personal candidates at all.
+        if buckets.is_empty() {
+            return self
+                .get_discovery_reels(&seeds, &excluded, TARGET_LEN)
+                .await;
+        }
+
+        // Keep explicit seed excluded so it doesn't repeat right back in the queue.
         excluded.extend(seeds.iter().copied());
-        self.get_discovery_reels(&seeds, &excluded, 24).await
+        let picked = rank_and_interleave_wave(
+            buckets,
+            &excluded,
+            &likes,
+            filter,
+            skip_penalties,
+            TARGET_LEN,
+        );
+        if picked.is_empty() {
+            // If everything was filtered out by `seen` / mood, relax `seen` once while still respecting `hidden`.
+            return self
+                .get_discovery_reels(&seeds, &hidden, TARGET_LEN)
+                .await;
+        }
+        Ok(picked)
     }
 
     /// Генерирует бесконечную ленту «Рилсы / Открытия» на основе любимых треков и чартов.
@@ -2892,6 +3007,194 @@ mod tests {
         // Liking track #5: presence on page 1 confirms like succeeded.
         assert_eq!(can_confirm_like_from_first_page(&top_30, 30, 5, true), Some(true));
     }
+
+    #[test]
+    fn wave_interleave_enforces_diversity_and_round_robin() {
+        let mk = |id: u64, artist: u64, genre: &str, title: &str| Track {
+            id,
+            title: title.into(),
+            genre: Some(genre.into()),
+            user: crate::UserProfile {
+                id: artist,
+                username: format!("artist_{artist}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let b1 = vec![
+            mk(1, 10, "phonk", "Fast A"),
+            mk(2, 10, "phonk", "Fast B"),
+            mk(3, 10, "phonk", "Fast C"),
+        ];
+        let b2 = vec![
+            mk(4, 20, "ambient", "Calm A"),
+            mk(5, 30, "edm", "Drop B"),
+            mk(6, 40, "techno", "Rave C"),
+        ];
+        let filter = crate::WaveFilter {
+            character: crate::WaveCharacter::Balanced,
+            mood: crate::WaveMood::Energetic,
+        };
+        let out = rank_and_interleave_wave(
+            vec![b1, b2],
+            &HashSet::new(),
+            &HashSet::new(),
+            filter,
+            &HashMap::new(),
+            5,
+        );
+        assert_eq!(out.len(), 5);
+        // No consecutive tracks by artist 10!
+        for w in out.windows(2) {
+            assert_ne!(w[0].user.id, w[1].user.id, "adjacent duplicate artist in wave");
+        }
+        // Energetic mood must rank edm/techno ahead of ambient inside bucket 2.
+        assert_ne!(out[1].id, 4);
+    }
+
+    #[test]
+    fn wave_discovery_and_skip_penalty_work() {
+        let mk = |id: u64, artist: u64| Track {
+            id,
+            title: format!("Track {id}"),
+            user: crate::UserProfile {
+                id: artist,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut likes = HashSet::new();
+        likes.insert(1);
+        let mut excluded = HashSet::new();
+        excluded.extend(likes.iter().copied());
+        let mut penalties = HashMap::new();
+        penalties.insert(99, 5);
+        let out = rank_and_interleave_wave(
+            vec![vec![mk(1, 1), mk(2, 99), mk(3, 42)]],
+            &excluded,
+            &likes,
+            crate::WaveFilter {
+                character: crate::WaveCharacter::Discovery,
+                mood: crate::WaveMood::Any,
+            },
+            &penalties,
+            5,
+        );
+        assert!(!out.iter().any(|t| t.id == 1));
+        assert_eq!(out[0].id, 3);
+    }
+}
+
+/// Scores how well a SoundCloud track matches the requested "My Wave" mood using genre/tags/title.
+fn track_mood_score(track: &Track, mood: crate::WaveMood) -> i32 {
+    let kws = mood.keywords();
+    if kws.is_empty() {
+        return 0;
+    }
+    let genre = track.genre.as_deref().unwrap_or("").to_ascii_lowercase();
+    let tags = track.tag_list.as_deref().unwrap_or("").to_ascii_lowercase();
+    let title = track.title.to_ascii_lowercase();
+    let mut score = 0i32;
+    for kw in kws {
+        if genre.contains(kw) {
+            score += 4;
+        }
+        if tags.contains(kw) {
+            score += 2;
+        }
+        if title.contains(kw) {
+            score += 2;
+        }
+    }
+    score
+}
+
+/// Round-robin interleaves tracks across seed buckets with artist diversity cap, mood ranking,
+/// character shaping (`Favorite`, `Balanced`, `Discovery`), and early-skip penalties.
+fn rank_and_interleave_wave(
+    buckets: Vec<Vec<Track>>,
+    excluded: &HashSet<u64>,
+    likes: &HashSet<u64>,
+    filter: crate::WaveFilter,
+    skip_penalties: &HashMap<u64, u32>,
+    target_len: usize,
+) -> Vec<Track> {
+    let mut seen = excluded.clone();
+    // Deduplicate and score within each seed bucket while preserving cross-seed diversity.
+    let mut scored_buckets: Vec<Vec<(i32, Track)>> = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let mut items = Vec::new();
+        for t in bucket {
+            if t.id == 0 || !seen.insert(t.id) {
+                continue;
+            }
+            let liked = likes.contains(&t.id);
+            let mut score = track_mood_score(&t, filter.mood) * 5;
+            match filter.character {
+                crate::WaveCharacter::Favorite => {
+                    if liked {
+                        score += 20;
+                    }
+                }
+                crate::WaveCharacter::Balanced => {
+                    if liked {
+                        score += 2;
+                    }
+                }
+                crate::WaveCharacter::Discovery => {
+                    if liked {
+                        score -= 100;
+                    }
+                }
+            }
+            let penalty = skip_penalties.get(&t.user.id).copied().unwrap_or(0) as i32;
+            score -= penalty * 8;
+            items.push((score, t));
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        if !items.is_empty() {
+            scored_buckets.push(items);
+        }
+    }
+
+    // Round-robin flatten so we never dump 12 tracks from seed #1 before touching seed #2.
+    let mut interleaved: Vec<(i32, Track)> = Vec::new();
+    let max_bucket = scored_buckets.iter().map(Vec::len).max().unwrap_or(0);
+    for round in 0..max_bucket {
+        for b in &scored_buckets {
+            if let Some(entry) = b.get(round) {
+                interleaved.push(entry.clone());
+            }
+        }
+    }
+
+    // Enforce artist diversity: at most 1 track by the same artist in any rolling window of 4.
+    let mut picked: Vec<Track> = Vec::with_capacity(target_len);
+    let mut deferred: Vec<Track> = Vec::new();
+    for (_score, track) in interleaved {
+        if picked.len() >= target_len {
+            break;
+        }
+        let artist_id = track.user.id;
+        let recent_clash = artist_id != 0
+            && picked
+                .iter()
+                .rev()
+                .take(4)
+                .any(|p| p.user.id == artist_id);
+        if recent_clash {
+            deferred.push(track);
+        } else {
+            picked.push(track);
+        }
+    }
+    for track in deferred {
+        if picked.len() >= target_len {
+            break;
+        }
+        picked.push(track);
+    }
+    picked
 }
 
 /// Typed outcome for confirmed vs rejected vs uncertain server mutations.
