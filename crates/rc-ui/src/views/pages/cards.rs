@@ -19,7 +19,9 @@ pub(super) fn draw_borderless_track_row(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 for (idx, tr) in tracks.iter().enumerate() {
-                    draw_borderless_track_tile(ui, tr, tracks, idx, hub, audio, snap, images, vis);
+                    ui.push_id(("tr_tile_slot", salt, idx, tr.id), |ui| {
+                        draw_borderless_track_tile(ui, tr, tracks, idx, hub, audio, snap, images, vis);
+                    });
                 }
             });
             ui.add_space(10.0);
@@ -174,7 +176,7 @@ pub(super) fn draw_borderless_track_tile(
                 .add(
                     egui::Label::new(txt_semi(
                         &track.title,
-                        13.0,
+                        13.5,
                         if is_this {
                             vis.wave_accent
                         } else {
@@ -194,7 +196,7 @@ pub(super) fn draw_borderless_track_tile(
             }
             let artist_r = ui
                 .add(
-                    egui::Label::new(txt_reg(track.user.display_name(), 11.5, vis.text_secondary))
+                    egui::Label::new(txt_reg(track.user.display_name(), 12.5, vis.text_secondary))
                         .truncate()
                         .sense(Sense::click()),
                 )
@@ -310,7 +312,7 @@ pub(super) fn draw_borderless_playlist_tile(
             .unwrap_or(&pl.title);
         let lbl_r = ui
             .add(
-                egui::Label::new(txt_semi(clean_title, 13.0, vis.text_primary))
+                egui::Label::new(txt_semi(clean_title, 13.5, vis.text_primary))
                     .truncate()
                     .sense(Sense::click()),
             )
@@ -326,7 +328,7 @@ pub(super) fn draw_borderless_playlist_tile(
         } else {
             owner.to_owned()
         };
-        ui.add(egui::Label::new(txt_reg(description, 11.5, vis.text_secondary)).truncate());
+        ui.add(egui::Label::new(txt_reg(description, 12.5, vis.text_secondary)).truncate());
         resp.clicked() || lbl_click
     });
     let card_rect = tile_resp.response.rect;
@@ -457,7 +459,7 @@ pub fn draw_track_collection(
             let gap_x = 18.0_f32;
             let cols = (((avail_w + gap_x) / (tile_w + gap_x)).floor() as usize).max(1);
             let total_rows = tracks.len().div_ceil(cols);
-            let est_row_h = 230.0_f32;
+            let est_row_h = 214.0_f32;
             let (first_row, last_row) =
                 visible_row_range(start_y, clip.top(), clip.bottom(), est_row_h, total_rows, 2);
 
@@ -469,15 +471,17 @@ pub fn draw_track_collection(
                 let slice_end = (slice_start + cols).min(tracks.len());
                 let chunk = &tracks[slice_start..slice_end];
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(gap_x, 22.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(gap_x, 20.0);
                     for (c, tr) in chunk.iter().enumerate() {
                         let idx = slice_start + c;
-                        draw_borderless_track_tile(
-                            ui, tr, tracks, idx, hub, audio, snap, images, vis,
-                        );
+                        ui.push_id(("grid_tile", row_idx, c, tr.id), |ui| {
+                            draw_borderless_track_tile(
+                                ui, tr, tracks, idx, hub, audio, snap, images, vis,
+                            );
+                        });
                     }
                 });
-                ui.add_space(18.0);
+                ui.add_space(16.0);
             }
             let rem_rows = total_rows.saturating_sub(last_row);
             if rem_rows > 0 {

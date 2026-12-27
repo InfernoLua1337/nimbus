@@ -436,52 +436,52 @@ pub fn render_settings_view(
                 ui.add_space(10.0);
 
                 // =========================================================================
-                // ДВЕ КАРТОЧКИ ВЫБОРА ОФОРМЛЕНИЯ: СЛЕВА «Classic», СПРАВА «Custom» (Фото 4!)
+                // ДВЕ ЕДИНСТВЕННЫЕ ТЕМЫ: «Legacy» (SoundCloud) и «New» (Dark / Light)
                 // =========================================================================
                 ui.columns(2, |cols| {
-                    // КАРТОЧКА 1: Classic
+                    // КАРТОЧКА 1: Legacy (SoundCloud Classic)
                     let is_classic = theme.mode == UiMode::SoundCloudClassic;
                     Frame::new()
                         .fill(card_bg)
                         .stroke(Stroke::new(
-                            if is_classic { 1.8 } else { 1.0 },
+                            if is_classic { 1.6 } else { 1.0 },
                             if is_classic { text_primary } else { card_stroke },
                         ))
-                        .corner_radius(CornerRadius::same(rounding.clamp(8.0, 12.0) as u8))
+                        .corner_radius(CornerRadius::same(16))
                         .inner_margin(Margin::same(18))
                         .show(&mut cols[0], |ui| {
                             draw_classic_preview(ui, theme.classic_variant);
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                ui.label(txt_bold("Classic", 16.0, text_primary));
+                                ui.label(txt_bold("Legacy", 18.0, text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(txt_med(
-                                        if is_classic { loc("Active", "Активен") } else { loc("Default", "Базовый") },
-                                        11.5,
-                                        if is_classic { SC_ORANGE } else { text_secondary },
+                                        if is_classic { loc("Active", "Активна") } else { "SoundCloud" },
+                                        13.0,
+                                        text_secondary,
                                     ));
                                 });
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(txt_reg(
                                 loc(
-                                    "Clean SoundCloud-faithful layout: monochrome header, interactive waveforms, right sidebar & sleek 48px player.",
-                                    "Привычный строгий стиль SoundCloud: монохромная шапка, интерактивные волны, правая очередь и классический нижний плеер.",
+                                    "Classic SoundCloud layout with interactive waveforms, right queue sidebar & compact 48px bar.",
+                                    "Классический стиль SoundCloud с волнами, правой очередью и компактным нижним баром.",
                                 ),
-                                12.0,
+                                13.0,
                                 text_secondary,
                             ));
-                            ui.add_space(14.0);
+                            ui.add_space(16.0);
                             ui.horizontal(|ui| {
-                                let bg = if is_classic { Color32::WHITE } else { seg_bg };
+                                let bg = if is_classic { text_primary } else { seg_bg };
                                 if pill_btn(
                                     ui,
                                     "pick_mode_classic",
-                                    if is_classic { loc("Selected", "Выбран") } else { loc("Enable Classic", "Включить Classic") },
+                                    if is_classic { loc("Selected", "Выбрана") } else { loc("Enable Legacy", "Выбрать Legacy") },
                                     if is_classic { Some(Icon::Check) } else { None },
                                     Vec2::new(138.0, 34.0),
                                     bg,
-                                    if is_classic { Color32::from_rgb(232, 232, 238) } else { seg_act },
+                                    seg_act,
                                     if is_classic { contrast_fg(bg) } else { text_primary },
                                     None,
                                     17.0,
@@ -498,96 +498,64 @@ pub fn render_settings_view(
                                     ui,
                                     &mut theme.classic_variant,
                                     &[
-                                        (ClassicVariant::Dark, loc("Dark", "Тёмный")),
-                                        (ClassicVariant::Light, loc("Light", "Светлый")),
+                                        (ClassicVariant::Dark, loc("Dark", "Тёмная")),
+                                        (ClassicVariant::Light, loc("Light", "Светлая")),
                                     ],
                                     seg_bg,
                                     seg_act,
                                     text_secondary,
                                     text_primary,
-                                    8.0,
+                                    10.0,
                                 ) {
                                     theme_changed = true;
                                 }
                             });
                         });
 
-                    // КАРТОЧКА 2: Custom (быстро выбираемые пресеты + расширенная настройка)
+                    // КАРТОЧКА 2: New (Liquid Glass — Dark / Light)
                     let is_custom = theme.mode == UiMode::CustomGlassStudio;
-                    let st_acc = Color32::from_rgb(
-                        theme.studio.accent_color[0],
-                        theme.studio.accent_color[1],
-                        theme.studio.accent_color[2],
-                    );
+                    let st_acc = text_primary;
                     Frame::new()
                         .fill(card_bg)
                         .stroke(Stroke::new(
-                            if is_custom { 1.8 } else { 1.0 },
+                            if is_custom { 1.6 } else { 1.0 },
                             if is_custom { st_acc } else { card_stroke },
                         ))
-                        .corner_radius(CornerRadius::same(rounding.clamp(8.0, 12.0) as u8))
+                        .corner_radius(CornerRadius::same(16))
                         .inner_margin(Margin::same(18))
                         .show(&mut cols[1], |ui| {
                             draw_glass_studio_preview(ui, st_acc);
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                ui.label(txt_bold("Custom", 16.0, text_primary));
+                                ui.label(txt_bold("New", 18.0, text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(txt_med(
-                                        if is_custom { loc("Active", "Активен") } else { "DX12 Glass" },
-                                        11.5,
-                                        if is_custom { SC_ORANGE } else { text_secondary },
+                                        if is_custom { loc("Active", "Активна") } else { "Liquid Glass" },
+                                        13.0,
+                                        text_secondary,
                                     ));
                                 });
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(txt_reg(
                                 loc(
-                                    "Fully customizable GPU Glass UI: 10 built-in presets, Acrylic/Mica, custom wallpapers, fonts, colors, waves & layout.",
-                                    "Полная кастомизация: 10 готовых пресетов, стекло Acrylic/Mica, свои обои, шрифты, цвета, стиль волн и свободная раскладка.",
+                                    "Floating Liquid Glass capsules, sculpted living aurora backdrop, gliding pills & full Dark / Light polarity.",
+                                    "Парящие капсулы Liquid Glass, живой шейдерный фон, плавные пиллы и чистые тёмная / светлая версии.",
                                 ),
-                                12.0,
+                                13.0,
                                 text_secondary,
                             ));
-                            ui.add_space(10.0);
-                            // Быстрый выбор пресетов Custom прямо на карточке
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for pr in CustomStudioConfig::all_builtin_presets().into_iter().take(6) {
-                                    let cur = is_custom && theme.studio.preset_name == pr.preset_name;
-                                    let pbg = if cur { Color32::WHITE } else { seg_bg };
-                                    if pill_btn(
-                                        ui,
-                                        ("quick_custom_pr", pr.preset_name.as_str()),
-                                        &pr.preset_name,
-                                        None,
-                                        Vec2::new(62.0, 24.0),
-                                        pbg,
-                                        if cur { Color32::from_rgb(232, 232, 238) } else { seg_act },
-                                        if cur { contrast_fg(pbg) } else { text_secondary },
-                                        None,
-                                        12.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        theme.mode = UiMode::CustomGlassStudio;
-                                        theme.studio = pr;
-                                        studio_drawer.fonts_dirty = true;
-                                        theme_changed = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(10.0);
+                            ui.add_space(16.0);
                             ui.horizontal(|ui| {
-                                let bg = if is_custom { Color32::WHITE } else { seg_bg };
+                                let bg = if is_custom { text_primary } else { seg_bg };
                                 if pill_btn(
                                     ui,
                                     "pick_mode_custom",
-                                    if is_custom { loc("Selected", "Выбран") } else { loc("Enable Custom", "Включить Custom") },
+                                    if is_custom { loc("Selected", "Выбрана") } else { loc("Enable New", "Выбрать New") },
                                     if is_custom { Some(Icon::Check) } else { None },
-                                    Vec2::new(134.0, 34.0),
+                                    Vec2::new(132.0, 34.0),
                                     bg,
-                                    if is_custom { Color32::from_rgb(232, 232, 238) } else { seg_act },
+                                    seg_act,
                                     if is_custom { contrast_fg(bg) } else { text_primary },
                                     None,
                                     17.0,
@@ -595,25 +563,37 @@ pub fn render_settings_view(
                                 .clicked()
                                 {
                                     theme.mode = UiMode::CustomGlassStudio;
+                                    theme.studio = if theme.classic_variant == ClassicVariant::Light {
+                                        CustomStudioConfig::preset_new_light()
+                                    } else {
+                                        CustomStudioConfig::preset_new_dark()
+                                    };
+                                    studio_drawer.fonts_dirty = true;
                                     theme_changed = true;
                                 }
                                 ui.add_space(8.0);
-                                if pill_btn(
+                                let prev_variant = theme.classic_variant;
+                                if segmented_bar(
                                     ui,
-                                    "open_studio_from_card",
-                                    loc("Customize Design", "Настроить дизайн"),
-                                    Some(Icon::Palette),
-                                    Vec2::new(165.0, 34.0),
+                                    &mut theme.classic_variant,
+                                    &[
+                                        (ClassicVariant::Dark, loc("Dark", "Тёмная")),
+                                        (ClassicVariant::Light, loc("Light", "Светлая")),
+                                    ],
                                     seg_bg,
                                     seg_act,
+                                    text_secondary,
                                     text_primary,
-                                    Some(card_stroke),
-                                    17.0,
-                                )
-                                .clicked()
-                                {
-                                    theme.mode = UiMode::CustomGlassStudio;
-                                    studio_drawer.open = true;
+                                    10.0,
+                                ) {
+                                    if theme.mode == UiMode::CustomGlassStudio && theme.classic_variant != prev_variant {
+                                        theme.studio = if theme.classic_variant == ClassicVariant::Light {
+                                            CustomStudioConfig::preset_new_light()
+                                        } else {
+                                            CustomStudioConfig::preset_new_dark()
+                                        };
+                                        studio_drawer.fonts_dirty = true;
+                                    }
                                     theme_changed = true;
                                 }
                             });

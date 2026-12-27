@@ -1,3 +1,6 @@
+// Living sculpted aurora/silk backdrop shader for BOTH New Dark and New Light modes!
+// Uses u._pad0.x >= 0.5 as `is_light` flag. Never looks like a flat solid fill!
+
 struct Uniforms {
     resolution: vec2<f32>,
     time: f32,
@@ -11,7 +14,7 @@ struct Uniforms {
     has_texture: f32,
     like_pulse: f32,
     wave_intensity: f32,
-    _pad0: vec2<f32>,
+    _pad0: vec2<f32>, // _pad0.x = is_light (0.0 dark / 1.0 light)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -46,8 +49,8 @@ fn hash12(p: vec2<f32>) -> f32 {
 }
 
 fn cover_uv(uv: vec2<f32>, aspect: f32, t: f32) -> vec2<f32> {
-    let slow_drift = vec2<f32>(sin(t * 0.05) * 0.015, cos(t * 0.04) * 0.012);
-    let zoom = 0.72;
+    let slow_drift = vec2<f32>(sin(t * 0.06) * 0.025, cos(t * 0.05) * 0.020);
+    let zoom = 0.78;
     var base_uv = (uv - vec2<f32>(0.5, 0.5)) * zoom + vec2<f32>(0.5, 0.5) + slow_drift;
     if (aspect > 1.0) {
         base_uv.y = (base_uv.y - 0.5) / aspect + 0.5;
@@ -57,63 +60,84 @@ fn cover_uv(uv: vec2<f32>, aspect: f32, t: f32) -> vec2<f32> {
     return clamp(base_uv, vec2<f32>(0.02), vec2<f32>(0.98));
 }
 
-fn sample_kawase_pyramid(uv: vec2<f32>) -> vec3<f32> {
+fn sample_kawase(uv: vec2<f32>) -> vec3<f32> {
     let m = textureSample(bg_blur_mid, bg_samp, uv).rgb;
     let d = textureSample(bg_blur_deep, bg_samp, uv).rgb;
-    return mix(m, d, 0.78);
+    return mix(m, d, 0.80);
 }
 
-// Clean, refined midnight-graphite canvas (Apple Music Dark × liquidglassdesign.com):
-// Deep cool neutral obsidian with sculpted subtle light planes so floating Liquid Glass
-// capsules look crisp, glassy, and NEVER turn muddy brown/red from random dark covers.
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let t = u.time;
+    let is_light = u._pad0.x >= 0.5;
     let aspect = u.resolution.x / max(u.resolution.y, 1.0);
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
+    let bass = clamp(u.bass_energy, 0.0, 1.0);
 
-    // Base rich obsidian-slate gradient (#0B0D12 bottom -> #131722 top).
-    let base_bot = vec3<f32>(0.042, 0.048, 0.064);
-    let base_top = vec3<f32>(0.072, 0.084, 0.114);
-    var color = mix(base_bot, base_top, clamp(1.0 - uv.y * 0.92, 0.0, 1.0));
+    // Domain-warped flowing silk coordinates (slow, hypnotic, museum-grade motion).
+    let w = vec2<f32>(
+        sin(p.y * 2.1 + t * 0.14) * 0.24 + cos(p.x * 1.4 - t * 0.11) * 0.18,
+        cos(p.x * 1.8 - t * 0.12) * 0.20 + sin(p.y * 1.5 + t * 0.10) * 0.14
+    );
+    let wp = p + w * (0.85 + bass * 0.25);
 
-    // Soft architectural cool-slate ambient glow near top horizon (gives Liquid Glass real light to catch).
-    let q1 = vec2<f32>(-0.28 * aspect + sin(t * 0.09) * 0.10, -0.34);
-    let q2 = vec2<f32>( 0.30 * aspect + cos(t * 0.08) * 0.10, -0.26);
-    let lobe1 = exp(-dot(p - q1, p - q1) * 1.45);
-    let lobe2 = exp(-dot(p - q2, p - q2) * 1.60);
-    color += vec3<f32>(0.10, 0.13, 0.21) * (lobe1 * 0.42);
-    color += vec3<f32>(0.085, 0.105, 0.165) * (lobe2 * 0.34);
+    // Sculpted layered aurora ribbons that give floating Liquid Glass REAL light & depth to bend!
+    let c1 = vec2<f32>(-0.46 * aspect + sin(t * 0.09) * 0.18, -0.32 + cos(t * 0.07) * 0.12);
+    let c2 = vec2<f32>( 0.48 * aspect + cos(t * 0.08) * 0.20, -0.18 + sin(t * 0.09) * 0.14);
+    let c3 = vec2<f32>( 0.02 * aspect + sin(t * 0.07) * 0.28,  0.34 + cos(t * 0.06) * 0.10);
 
-    // Whisper-subtle desaturated cover echo (14% max!) so artwork inspires mood without muddying UI.
-    if (u.has_texture > 0.5) {
-        let cuv = cover_uv(uv, aspect, t);
-        let art = sample_kawase_pyramid(cuv);
-        let luma = dot(art, vec3<f32>(0.299, 0.587, 0.114));
-        let calm = mix(vec3<f32>(luma), art, 0.45);
-        // Clamp brightness gently so bright white covers don't bleach the obsidian theme.
-        let toned = clamp(calm * 0.32, vec3<f32>(0.0), vec3<f32>(0.22));
-        let top_mask = smoothstep(0.95, 0.05, uv.y);
-        color = mix(color, color + toned * 0.65, 0.42 * top_mask);
+    let lobe1 = exp(-dot(wp - c1, wp - c1) * 1.15);
+    let lobe2 = exp(-dot(wp - c2, wp - c2) * 1.25);
+    let lobe3 = exp(-dot(wp - c3, wp - c3) * 1.30);
+
+    // Delicate diagonal flowing silk caustic crest.
+    let ribbon_d = abs(wp.y + sin(wp.x * 1.9 + t * 0.16) * 0.22 + 0.08);
+    let silk = exp(-ribbon_d * ribbon_d * 10.0) * (0.55 + 0.45 * cos(wp.x * 1.2 - t * 0.12));
+
+    var color: vec3<f32>;
+    if (is_light) {
+        // Airy gallery pearl-ice canvas (#E7EDF7 -> #F7F9FC) with watercolor indigo & cool silver ribbons.
+        color = mix(vec3<f32>(0.905, 0.928, 0.968), vec3<f32>(0.968, 0.976, 0.992), clamp(1.0 - uv.y * 0.8, 0.0, 1.0));
+        color = mix(color, vec3<f32>(0.76, 0.83, 0.96), lobe1 * 0.46);
+        color = mix(color, vec3<f32>(0.84, 0.80, 0.95), lobe2 * 0.40);
+        color = mix(color, vec3<f32>(0.78, 0.88, 0.94), lobe3 * 0.34);
+        color += vec3<f32>(1.0, 1.0, 1.0) * (silk * 0.12);
+    } else {
+        // Rich midnight-slate obsidian (#080B12 -> #111622) with luminous indigo, slate-teal & pearl silk waves.
+        color = mix(vec3<f32>(0.032, 0.042, 0.068), vec3<f32>(0.062, 0.078, 0.122), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
+        color += vec3<f32>(0.095, 0.145, 0.285) * (lobe1 * (0.78 + bass * 0.18));
+        color += vec3<f32>(0.115, 0.095, 0.245) * (lobe2 * 0.68);
+        color += vec3<f32>(0.065, 0.135, 0.215) * (lobe3 * 0.56);
+        color += vec3<f32>(0.36, 0.44, 0.64) * (silk * (0.14 + bass * 0.08));
     }
 
-    // Expanding subtle white-silver ripple on Like.
+    // Whisper-calm cover mood echo (keeps the app cohesive without turning muddy brown/red!).
+    if (u.has_texture > 0.5) {
+        let cuv = cover_uv(uv, aspect, t);
+        let art = sample_kawase(cuv);
+        let luma = dot(art, vec3<f32>(0.299, 0.587, 0.114));
+        let calm = mix(vec3<f32>(luma), art, 0.50);
+        if (is_light) {
+            let pastel = mix(vec3<f32>(0.94), clamp(calm, vec3<f32>(0.2), vec3<f32>(0.95)), 0.45);
+            color = mix(color, pastel, 0.14);
+        } else {
+            let moody = clamp(calm * 0.42, vec3<f32>(0.0), vec3<f32>(0.26));
+            color += moody * (0.28 + 0.12 * lobe1);
+        }
+    }
+
+    // Expanding liquid ripple on Like.
     if (u.like_pulse > 0.001) {
         let lp = clamp(u.like_pulse, 0.0, 1.0);
         let ring_r = 0.08 + (1.0 - lp) * 1.25;
         let dist = length(p);
         let ring = exp(-pow((dist - ring_r) * 7.5, 2.0)) * lp * lp;
-        color += vec3<f32>(0.90, 0.94, 1.0) * (ring * 0.22);
+        let ring_col = select(vec3<f32>(0.88, 0.93, 1.0), vec3<f32>(0.35, 0.50, 0.85), is_light);
+        color += ring_col * (ring * 0.24);
     }
 
-    // Gentle edge vignette keeps focus centered.
-    let vig = clamp(1.03 - length(uv - vec2<f32>(0.5, 0.45)) * 0.30, 0.72, 1.0);
-    color *= vig;
-
-    // Fine anti-banding film dither.
-    let grain = (hash12(in.pos.xy + fract(t * 0.1) * 16.0) - 0.5) * 0.010;
+    let grain = (hash12(in.pos.xy + fract(t * 0.08) * 16.0) - 0.5) * select(0.011, 0.008, is_light);
     color = clamp(color + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
-
     return vec4<f32>(color, 1.0);
 }

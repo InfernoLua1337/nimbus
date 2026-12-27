@@ -973,16 +973,23 @@ pub fn paint_liquid_glass_rect(
     if rect.width() < 8.0 || rect.height() < 8.0 {
         return;
     }
+    let is_light = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_is_light_theme")))
+        .unwrap_or(false);
     let gpu_on = ctx
         .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_glass_gpu_active")))
         .unwrap_or(false);
     if !gpu_on {
-        let fill = egui::Color32::from_rgba_unmultiplied(
-            (params.tint[0] * 255.0) as u8,
-            (params.tint[1] * 255.0) as u8,
-            (params.tint[2] * 255.0) as u8,
-            (params.tint[3] * 255.0).clamp(0.0, 245.0) as u8,
-        );
+        let fill = if is_light {
+            egui::Color32::from_rgba_unmultiplied(248, 250, 254, 224)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(
+                (params.tint[0] * 255.0) as u8,
+                (params.tint[1] * 255.0) as u8,
+                (params.tint[2] * 255.0) as u8,
+                (params.tint[3] * 255.0).clamp(0.0, 245.0) as u8,
+            )
+        };
         let cr = egui::CornerRadius::same(params.corner_radius.clamp(0.0, 64.0) as u8);
         painter.rect_filled(rect, cr, fill);
         painter.rect_stroke(
@@ -990,7 +997,11 @@ pub fn paint_liquid_glass_rect(
             cr,
             egui::Stroke::new(
                 1.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, (params.rim_intensity * 36.0) as u8),
+                if is_light {
+                    egui::Color32::from_rgba_unmultiplied(20, 28, 48, 26)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, (params.rim_intensity * 32.0) as u8)
+                },
             ),
             egui::StrokeKind::Inside,
         );
@@ -1011,7 +1022,7 @@ pub fn paint_liquid_glass_rect(
             params.accent.r() as f32 / 255.0,
             params.accent.g() as f32 / 255.0,
             params.accent.b() as f32 / 255.0,
-            1.0,
+            if is_light { 1.0 } else { 0.0 },
         ],
         refraction_strength: params.refraction,
         dispersion: params.dispersion,
@@ -1096,6 +1107,9 @@ pub fn paint_my_wave_orb(
         painter.rect_filled(rect, cr, accent_primary.gamma_multiply(0.14));
         return;
     }
+    let is_light = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_is_light_theme")))
+        .unwrap_or(false);
     let time = ctx.input(|i| i.time as f32);
     let uniforms = WaveOrbUniforms {
         resolution: [rect.width(), rect.height()],
@@ -1121,7 +1135,7 @@ pub fn paint_my_wave_orb(
             bg_color.r() as f32 / 255.0,
             bg_color.g() as f32 / 255.0,
             bg_color.b() as f32 / 255.0,
-            1.0,
+            if is_light { 1.0 } else { 0.0 },
         ],
     };
     painter.add(egui_wgpu::Callback::new_paint_callback(

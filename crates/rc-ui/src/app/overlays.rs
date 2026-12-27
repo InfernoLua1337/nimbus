@@ -182,17 +182,17 @@ impl RustsoundApp {
                                 ui.set_opacity(opacity);
                                 ui.add_space((1.0 - entry) * 5.0);
                                 Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(24, 24, 28, 246))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                                    ))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(14, 9))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(360.0);
-                                        ui.label(txt_med(&toast.text, 12.5, Color32::WHITE));
-                                    });
+                            .fill(Color32::from_rgba_unmultiplied(20, 24, 34, 232))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            ))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(16, 10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(360.0);
+                                ui.label(txt_med(&toast.text, 13.0, Color32::WHITE));
+                            });
                             });
                             ui.add_space(5.0);
                         }

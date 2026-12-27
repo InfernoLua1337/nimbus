@@ -23,29 +23,50 @@ impl RustsoundApp {
             st.spacing.scroll.foreground_color = true;
         });
         let s = self.theme.studio.clone();
+        let is_light = self.theme.classic_variant == ClassicVariant::Light;
         let text_primary = rgba_to_c32(s.text_primary);
         let text_secondary = rgba_to_c32(s.text_secondary);
         let panel_alpha = (s.panel_opacity.clamp(0.18, 0.96) * 225.0) as u8;
-        let card_bg = Color32::from_rgba_unmultiplied(
-            s.card_tint[0],
-            s.card_tint[1],
-            s.card_tint[2],
-            panel_alpha,
-        );
-        let dock_bg = Color32::from_rgba_unmultiplied(
-            s.card_tint[0].saturating_sub(4),
-            s.card_tint[1].saturating_sub(4),
-            s.card_tint[2].saturating_sub(3),
-            panel_alpha.saturating_add(12),
-        );
-        let card_stroke = Color32::from_rgba_unmultiplied(
-            255,
-            255,
-            255,
-            (s.border_opacity.clamp(0.0, 0.6) * 180.0) as u8,
-        );
-        let surface_btn = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-        let surface_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+        let card_bg = if is_light {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(
+                s.card_tint[0],
+                s.card_tint[1],
+                s.card_tint[2],
+                panel_alpha,
+            )
+        };
+        let dock_bg = if is_light {
+            Color32::from_rgba_unmultiplied(250, 252, 255, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(
+                s.card_tint[0].saturating_sub(4),
+                s.card_tint[1].saturating_sub(4),
+                s.card_tint[2].saturating_sub(3),
+                panel_alpha.saturating_add(12),
+            )
+        };
+        let card_stroke = if is_light {
+            Color32::from_rgba_unmultiplied(20, 28, 48, 22)
+        } else {
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (s.border_opacity.clamp(0.0, 0.6) * 180.0) as u8,
+            )
+        };
+        let surface_btn = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 14)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        };
+        let surface_hover = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 28)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+        };
         let edit_stroke = Stroke::new(1.5, c32_with_alpha(accent, 210));
         let show_edit = self.studio_drawer.layout_edit_overlay || self.glass_layout.edit_mode;
         let gap = (s.panel_gap.clamp(4.0, 26.0)) as i8;
@@ -109,12 +130,11 @@ impl RustsoundApp {
                 }
             }
         }
-        // Always paint the Dual Kawase + Yandex Music ambient aura behind Glass Studio panels
-        // when no static/video wallpaper overrides it (even on legacy TransparentDesktop configs).
+        // Always paint the sculpted living aurora/silk WGSL shader backdrop in New mode
+        // (fixes the dead flat fill when `show_ambient_glow` was previously false!).
         if !drew_custom_wallpaper
             && !gm_active
             && !self.hub.prefs.performance_profile.is_lite()
-            && s.widgets.show_ambient_glow
         {
             self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
         }
@@ -130,10 +150,18 @@ impl RustsoundApp {
                     top_screen.min,
                     Vec2::new(top_screen.width(), 60.0),
                 );
-                // Delicate top-down scrim so bright scrolled art never clashes with white header icons.
+                // Delicate top-down scrim so bright scrolled art never clashes with header icons.
                 let mut scrim = egui::Mesh::default();
-                let top_col = Color32::from_rgba_unmultiplied(10, 11, 16, 148);
-                let bot_col = Color32::from_rgba_unmultiplied(10, 11, 16, 0);
+                let top_col = if is_light {
+                    Color32::from_rgba_unmultiplied(238, 242, 249, 175)
+                } else {
+                    Color32::from_rgba_unmultiplied(10, 13, 20, 148)
+                };
+                let bot_col = if is_light {
+                    Color32::from_rgba_unmultiplied(238, 242, 249, 0)
+                } else {
+                    Color32::from_rgba_unmultiplied(10, 13, 20, 0)
+                };
                 let s_rect = Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.right(), bar_rect.bottom() + 14.0));
                 scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.left_top(), uv: Pos2::ZERO, color: top_col });
                 scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.right_top(), uv: Pos2::ZERO, color: top_col });
@@ -202,10 +230,14 @@ impl RustsoundApp {
                         pill_rect.shrink2(Vec2::new(5.0, 4.0)),
                         &labels,
                         active_idx,
-                        12.5,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                        Color32::WHITE,
-                        Color32::from_rgba_unmultiplied(222, 226, 236, 200),
+                        13.0,
+                        if is_light {
+                            Color32::from_rgba_unmultiplied(18, 24, 38, 24)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+                        },
+                        text_primary,
+                        text_secondary,
                         animate_nav,
                     );
                     hdr_ctrl_busy |= nav_busy;
@@ -361,7 +393,7 @@ impl RustsoundApp {
                             surface_hover,
                             text_secondary,
                             text_primary,
-                            7.0,
+                            14.0,
                         )
                         .on_hover_text(tr("player.mini_tooltip"));
                         hdr_ctrl_busy |= mini_r.hovered() || mini_r.is_pointer_button_down_on();
@@ -382,7 +414,7 @@ impl RustsoundApp {
                             },
                             surface_hover,
                             if self.hub.page == NavPage::Settings {
-                                Color32::WHITE
+                                text_primary
                             } else {
                                 text_secondary
                             },
@@ -408,7 +440,7 @@ impl RustsoundApp {
                             },
                             surface_hover,
                             if self.hub.page == NavPage::Search {
-                                Color32::WHITE
+                                text_primary
                             } else {
                                 text_secondary
                             },
@@ -435,7 +467,7 @@ impl RustsoundApp {
                             surface_hover,
                             if show_edit { accent } else { text_secondary },
                             text_primary,
-                            7.0,
+                            14.0,
                         )
                         .on_hover_text(tr("layout.edit_mode"));
                         hdr_ctrl_busy |= ed_r.hovered() || ed_r.is_pointer_button_down_on();
@@ -464,7 +496,7 @@ impl RustsoundApp {
                                 text_secondary
                             },
                             text_primary,
-                            7.0,
+                            14.0,
                         )
                         .on_hover_text(loc(
                             "Custom Design (Ctrl+E)",

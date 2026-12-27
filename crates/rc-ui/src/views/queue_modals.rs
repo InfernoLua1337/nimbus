@@ -408,16 +408,38 @@ pub fn render_add_to_playlist_modal(ctx: &Context, hub: &mut DataHub, accent: Co
     let w = 420.0_f32.min(screen.width() - 32.0);
     let pos = Pos2::new(screen.center().x - w * 0.5, screen.center().y - 210.0);
 
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        hub.add_to_playlist_track = None;
+        return;
+    }
+    let screen = ctx.content_rect();
+    let scrim = Area::new(Id::unique("rc_add_to_pl_scrim"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
+            resp
+        })
+        .inner;
+    if scrim.clicked() {
+        hub.add_to_playlist_track = None;
+        return;
+    }
     Area::new(Id::unique("rc_add_to_pl_modal"))
         .order(Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
+            let modal_rect = egui::Rect::from_min_size(pos, Vec2::new(w, 420.0));
+            let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                0x00A1_7A0E_0081,
+                16.0,
+                accent,
+                0.72,
+            );
+            crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), modal_rect, lp);
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(16, 17, 21, 252))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                ))
+                .fill(Color32::TRANSPARENT)
                 .corner_radius(CornerRadius::same(16))
                 .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
@@ -663,13 +685,17 @@ pub fn render_sleep_timer_popup(
         .order(Order::Foreground)
         .anchor(align, Vec2::new(right - screen.right(), offset_y))
         .show(ctx, |ui| {
+            let pop_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(260.0, 220.0));
+            let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                0x00A1_7A0E_0082,
+                16.0,
+                Color32::from_rgb(245, 246, 250),
+                0.72,
+            );
+            crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), pop_rect, lp);
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(16, 17, 21, 252))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                ))
-                .corner_radius(CornerRadius::same(14))
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(CornerRadius::same(16))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(232.0);

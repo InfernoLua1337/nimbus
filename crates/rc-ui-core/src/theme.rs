@@ -200,8 +200,8 @@ impl Default for WidgetVisibility {
             show_right_sidebar: true,
             show_live_spectrum_bg: false,
             show_track_stats: true,
-            show_genre_badges: true,
-            show_ambient_glow: false,
+            show_genre_badges: false,
+            show_ambient_glow: true,
             show_net_status_pill: true,
         }
     }
@@ -272,30 +272,35 @@ impl Default for CustomStudioConfig {
 }
 
 impl CustomStudioConfig {
-    /// Unified signature preset: calm Yandex Music Desktop × Liquid Glass (zero neon).
+    /// Unified flagship preset: New (Dark) — Apple Liquid Glass × Yandex Music Desktop.
     pub fn preset_obsidian_arc() -> Self {
+        Self::preset_new_dark()
+    }
+
+    /// Canonical `New · Dark` theme.
+    pub fn preset_new_dark() -> Self {
         Self {
-            preset_name: "Yandex Glass".to_string(),
+            preset_name: "New Dark".to_string(),
             dynamic_album_accent: false,
             accent_color: [245, 246, 250, 255],
-            secondary_accent: [98, 114, 148, 255],
-            bg_tint: [11, 13, 18, 255],
-            card_tint: [22, 25, 34, 192],
-            text_primary: [245, 246, 250, 255],
-            text_secondary: [148, 153, 168, 255],
-            blur_strength: 0.82,
-            panel_opacity: 0.66,
-            border_opacity: 0.06,
-            frost_grain: 0.16,
-            glow_intensity: 0.34,
+            secondary_accent: [108, 134, 186, 255],
+            bg_tint: [10, 13, 20, 255],
+            card_tint: [22, 26, 36, 210],
+            text_primary: [244, 246, 251, 255],
+            text_secondary: [154, 162, 180, 255],
+            blur_strength: 0.85,
+            panel_opacity: 0.72,
+            border_opacity: 0.08,
+            frost_grain: 0.12,
+            glow_intensity: 0.42,
             animation_speed: 1.0,
             dwm_backdrop: DwmBackdrop::Acrylic,
             custom_wallpaper: None,
-            card_rounding: 14.0,
+            card_rounding: 12.0,
             button_rounding: 12.0,
             panel_gap: 16.0,
             card_density: CardDensity::Grid,
-            font_preset: FontPreset::Onest,
+            font_preset: FontPreset::Inter,
             font_scale: 1.0,
             custom_font_path: None,
             wave_style: WaveStyle::ClassicBars,
@@ -315,6 +320,21 @@ impl CustomStudioConfig {
             sidebar_inset: 0.0,
             sidebar_row_height: default_sidebar_row_height(),
         }
+    }
+
+    /// Canonical `New · Light` theme — airy sculpted pearl-ice canvas with crisp frosted glass.
+    pub fn preset_new_light() -> Self {
+        let mut s = Self::preset_new_dark();
+        s.preset_name = "New Light".to_string();
+        s.accent_color = [20, 24, 34, 255];
+        s.secondary_accent = [110, 138, 196, 255];
+        s.bg_tint = [238, 242, 249, 255];
+        s.card_tint = [255, 255, 255, 214];
+        s.text_primary = [18, 22, 32, 255];
+        s.text_secondary = [92, 100, 120, 255];
+        s.border_opacity = 0.10;
+        s.glow_intensity = 0.36;
+        s
     }
 
     pub fn preset_vision_monochrome() -> Self {
@@ -506,19 +526,9 @@ impl CustomStudioConfig {
         s
     }
 
+    /// Strictly 2 canonical New variants (Dark & Light); Legacy is `UiMode::SoundCloudClassic`.
     pub fn all_builtin_presets() -> Vec<Self> {
-        vec![
-            Self::preset_obsidian_arc(),
-            Self::preset_vision_monochrome(),
-            Self::preset_amoled_pure(),
-            Self::preset_studio_orange_glass(),
-            Self::preset_carbon_matte(),
-            Self::preset_solar_ember(),
-            Self::preset_liquid_quartz(),
-            Self::preset_stealth_minimal(),
-            Self::preset_cyber_slate(),
-            Self::preset_midnight_frost(),
-        ]
+        vec![Self::preset_new_dark(), Self::preset_new_light()]
     }
 
     pub fn export_share_code(&self) -> Result<String> {

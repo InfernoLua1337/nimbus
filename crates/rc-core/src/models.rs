@@ -454,6 +454,35 @@ impl WaveMood {
     }
 }
 
+/// Language preference filter for personal "My Wave" station (pure Unicode script detection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveLanguage {
+    #[default]
+    All,
+    Russian,
+    English,
+}
+
+impl WaveLanguage {
+    pub const ALL: [Self; 3] = [Self::All, Self::Russian, Self::English];
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Russian => "RU",
+            Self::English => "EN",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Russian => "RU",
+            Self::English => "EN",
+        }
+    }
+}
+
 /// Combined tuning filter for personal "My Wave" station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WaveFilter {
@@ -461,6 +490,8 @@ pub struct WaveFilter {
     pub character: WaveCharacter,
     #[serde(default)]
     pub mood: WaveMood,
+    #[serde(default)]
+    pub language: WaveLanguage,
 }
 
 /// Поисковая выдача.

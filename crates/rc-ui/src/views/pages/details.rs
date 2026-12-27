@@ -86,31 +86,40 @@ pub(super) fn render_track_hero_page(
 
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(18, 18, 18, 232))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.label(txt_bold(&track.title, 20.0, Color32::WHITE));
-                                });
-                            ui.add_space(4.0);
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(18, 18, 18, 220))
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(txt_med(
-                                                track.user.display_name(),
-                                                13.5,
-                                                Color32::from_rgb(190, 190, 195),
-                                            ))
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        hub.open_artist(track.user.id);
-                                    }
-                                });
+                            if vis.is_classic {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(18, 18, 18, 232))
+                                    .inner_margin(Margin::symmetric(10, 5))
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(txt_bold(&track.title, 20.0, Color32::WHITE)).truncate());
+                                    });
+                                ui.add_space(4.0);
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(18, 18, 18, 220))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(egui::Label::new(txt_med(track.user.display_name(), 13.5, Color32::from_rgb(190, 190, 195))).truncate().sense(Sense::click()))
+                                            .clicked()
+                                        {
+                                            hub.open_artist(track.user.id);
+                                        }
+                                    });
+                            } else {
+                                ui.add(egui::Label::new(txt_bold(&track.title, 24.0, Color32::WHITE)).truncate());
+                                ui.add_space(2.0);
+                                let ar = ui.add(
+                                    egui::Label::new(txt_med(track.user.display_name(), 14.0, Color32::from_rgba_unmultiplied(235, 238, 246, 215)))
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                );
+                                if ar.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if ar.clicked() {
+                                    hub.open_artist(track.user.id);
+                                }
+                            }
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {

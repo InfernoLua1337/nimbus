@@ -57,6 +57,10 @@ pub fn render_reels_page(
         }
         ui.data_mut(|d| d.insert_temp(wheel_key,(stamp,delta)));
     }
+    egui::ScrollArea::vertical()
+        .id_salt("reels_outer_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     ui.vertical_centered(|ui| {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -491,5 +495,7 @@ pub fn render_reels_page(
                     });
                 });
             });
+        ui.add_space(120.0);
+    });
     });
 }

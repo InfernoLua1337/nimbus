@@ -155,32 +155,31 @@ pub fn render_stats_page(
                         }
                     }
                 }
+                if ready
+                    && pill_btn(
+                        ui,
+                        "stats_export_csv",
+                        loc("Export CSV", "Экспорт CSV"),
+                        None,
+                        Vec2::new(124.0, 32.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                        text_primary,
+                        None,
+                        16.0,
+                    )
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("rustsound_stats.csv")
+                        .add_filter("CSV", &["csv"])
+                        .save_file()
+                {
+                    st.export_status = Some(match export_stats_csv(&path, &st.cached_summary) {
+                        Ok(()) => format!("{} {}", loc("Saved:", "Сохранено:"), path.display()),
+                        Err(e) => format!("{} {e}", loc("Export error:", "Ошибка экспорта:")),
+                    });
+                }
             });
-
-            if ready
-                && pill_btn(
-                    ui,
-                    "stats_export_csv",
-                    loc("Export CSV", "Экспорт CSV"),
-                    None,
-                    Vec2::new(124.0, 32.0),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                    text_primary,
-                    None,
-                    16.0,
-                )
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("rustsound_stats.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-            {
-                st.export_status = Some(match export_stats_csv(&path, &st.cached_summary) {
-                    Ok(()) => format!("{} {}", loc("Saved:", "Сохранено:"), path.display()),
-                    Err(e) => format!("{} {e}", loc("Export error:", "Ошибка экспорта:")),
-                });
-            }
             if let Some(ref msg) = st.export_status {
                 ui.add_space(4.0);
                 ui.label(txt_reg(msg, 12.0, brand_hi));
@@ -200,7 +199,7 @@ pub fn render_stats_page(
             ui.painter().rect_filled(
                 bar_r,
                 CornerRadius::same(18),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 14),
             );
             let (st_clicked, _) = crate::kit::liquid_sliding_pill_bar(
                 ui,
@@ -208,10 +207,10 @@ pub fn render_stats_page(
                 bar_r.shrink2(Vec2::new(3.0, 3.0)),
                 &tab_refs,
                 Some(st.period_idx),
-                12.5,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                Color32::WHITE,
-                Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                13.0,
+                Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 34),
+                text_primary,
+                text_secondary,
                 true,
             );
             if let Some(i) = st_clicked {

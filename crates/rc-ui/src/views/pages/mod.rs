@@ -163,7 +163,8 @@ fn draw_my_wave_banner(
     }
 
     // Subtle floating Refresh button tucked into top-right below the floating top bar.
-    let ref_rect = Rect::from_min_size(Pos2::new(rect.right() - 60.0, rect.top() + 70.0), Vec2::splat(32.0));
+    let ref_top = if vis.is_classic { rect.top() + 20.0 } else { rect.top() + 70.0 };
+    let ref_rect = Rect::from_min_size(Pos2::new(rect.right() - 56.0, ref_top), Vec2::splat(32.0));
     let mut ref_ui = ui.new_child(egui::UiBuilder::new().max_rect(ref_rect));
     if hub.loading_home {
         ref_ui.spinner();
@@ -175,10 +176,10 @@ fn draw_my_wave_banner(
                 Icon::Refresh,
                 Vec2::splat(32.0),
                 16.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                Color32::from_rgba_unmultiplied(235, 238, 246, 200),
-                Color32::WHITE,
+                vis.surface_btn,
+                vis.surface_hover,
+                vis.text_primary,
+                vis.text_primary,
                 16.0,
             )
             .on_hover_text(loc("Refresh home shelves", "Обновить подборки"))
@@ -189,7 +190,7 @@ fn draw_my_wave_banner(
         hub.refresh_initial_library();
     }
 
-    // 2. Centered monumental editorial typography + single crisp white Play orb + inline non-button controls.
+    // 2. Centered monumental editorial typography + single crisp Play orb + inline controls.
     let top_clear = if vis.is_classic { 28.0 } else { 76.0 };
     let inner = Rect::from_min_max(
         Pos2::new(rect.left() + 28.0, rect.top() + top_clear),
@@ -202,11 +203,11 @@ fn draw_my_wave_banner(
     body.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let title_sz = if compact { 40.0 } else { 52.0 };
-        ui.label(txt_bold(loc("My Wave", "Моя волна"), title_sz, Color32::from_rgb(248, 248, 250)));
+        ui.label(txt_bold(loc("My Wave", "Моя волна"), title_sz, vis.text_primary));
         ui.add_space(6.0);
         let subtitle = if snap.personal_wave {
             format!(
-                "{} · {}",
+                "{} · {} · {}",
                 if is_ru {
                     snap.wave_filter.character.label_ru()
                 } else {
@@ -216,6 +217,11 @@ fn draw_my_wave_banner(
                     snap.wave_filter.mood.label_ru()
                 } else {
                     snap.wave_filter.mood.label_en()
+                },
+                if is_ru {
+                    snap.wave_filter.language.label_ru()
+                } else {
+                    snap.wave_filter.language.label_en()
                 }
             )
         } else {
@@ -225,11 +231,7 @@ fn draw_my_wave_banner(
             )
             .to_string()
         };
-        ui.label(txt_reg(
-            subtitle,
-            14.0,
-            Color32::from_rgba_unmultiplied(222, 226, 236, 185),
-        ));
+        ui.label(txt_reg(subtitle, 14.0, vis.text_secondary));
 
         ui.add_space(22.0);
 
@@ -353,7 +355,7 @@ fn draw_my_wave_banner(
 
         ui.add_space(24.0);
 
-        // Centered Apple Liquid Glass spring sliding pills for Character & Mood!
+        // Centered dynamically-measured gliding pill controls: Character + Mood + Language (Все / RU / EN)!
         let mut filter = snap.wave_filter;
         let mut filter_changed = false;
         let char_labels: Vec<&str> = rc_core::WaveCharacter::ALL
@@ -364,72 +366,103 @@ fn draw_my_wave_banner(
             .iter()
             .map(|m| if is_ru { m.label_ru() } else { m.label_en() })
             .collect();
+        let lang_labels: Vec<&str> = rc_core::WaveLanguage::ALL
+            .iter()
+            .map(|l| if is_ru { l.label_ru() } else { l.label_en() })
+            .collect();
         let char_active = rc_core::WaveCharacter::ALL.iter().position(|c| *c == filter.character);
         let mood_active = rc_core::WaveMood::ALL.iter().position(|m| *m == filter.mood);
+        let lang_active = rc_core::WaveLanguage::ALL.iter().position(|l| *l == filter.language);
 
-        let char_w: f32 = if is_ru { 296.0 } else { 244.0 };
-        let mood_w: f32 = if is_ru { 392.0 } else { 336.0 };
-        let total_w: f32 = if compact { char_w } else { char_w + 14.0 + mood_w };
-        let seg_h = 34.0;
-        let row_rect = ui.allocate_exact_size(Vec2::new(total_w.min(inner.width()), seg_h), Sense::hover()).0;
+        let measure_bar = |ui: &Ui, lbls: &[&str]| -> f32 {
+            let mut sum = 6.0_f32;
+            for &l in lbls {
+                let g = ui.painter().layout_no_wrap(l.to_string(), crate::fonts::font_semibold(13.0), vis.text_primary);
+                sum += g.size().x + 24.0;
+            }
+            sum.ceil()
+        };
+        let char_w = measure_bar(ui, &char_labels);
+        let mood_w = measure_bar(ui, &mood_labels);
+        let lang_w = measure_bar(ui, &lang_labels);
+        let gap_bar = 12.0_f32;
+        let seg_h = 36.0_f32;
+        let single_row_w = char_w + gap_bar + mood_w + gap_bar + lang_w;
         let anim_on = !hub.prefs.performance_profile.is_lite();
+        let is_light = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("rc_is_light_theme"))).unwrap_or(false);
+        let pill_track_bg = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        };
+        let pill_drop_bg = if is_light {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+        };
+        let pill_rim = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        };
 
-        if compact {
-            let cw = row_rect.width().min(char_w);
-            let cr = Rect::from_center_size(row_rect.center(), Vec2::new(cw, seg_h));
-            ui.painter().rect_filled(cr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
-            let (cc, _) = crate::kit::liquid_sliding_pill_bar(
-                ui,
-                "wave_char_slide",
-                cr.shrink2(Vec2::new(3.0, 3.0)),
-                &char_labels,
-                char_active,
-                12.5,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-                Color32::WHITE,
-                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
-                anim_on,
+        let draw_group = |ui: &mut Ui, id: &str, rect: Rect, lbls: &[&str], active: Option<usize>| -> Option<usize> {
+            ui.painter().rect_filled(rect, CornerRadius::same((seg_h * 0.5) as u8), pill_track_bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same((seg_h * 0.5) as u8),
+                Stroke::new(0.8, pill_rim),
+                egui::StrokeKind::Inside,
             );
-            if let Some(i) = cc && char_active != Some(i) {
+            crate::kit::liquid_sliding_pill_bar(
+                ui,
+                id,
+                rect.shrink2(Vec2::new(3.0, 3.0)),
+                lbls,
+                active,
+                13.0,
+                pill_drop_bg,
+                vis.text_primary,
+                vis.text_secondary,
+                anim_on,
+            )
+            .0
+        };
+
+        if inner.width() >= single_row_w + 8.0 {
+            let row_rect = ui.allocate_exact_size(Vec2::new(single_row_w, seg_h), Sense::hover()).0;
+            let cr = Rect::from_min_size(row_rect.min, Vec2::new(char_w, seg_h));
+            let mr = Rect::from_min_size(Pos2::new(cr.right() + gap_bar, row_rect.top()), Vec2::new(mood_w, seg_h));
+            let lr = Rect::from_min_size(Pos2::new(mr.right() + gap_bar, row_rect.top()), Vec2::new(lang_w, seg_h));
+            if let Some(i) = draw_group(ui, "wave_char_slide", cr, &char_labels, char_active) && char_active != Some(i) {
                 filter.character = rc_core::WaveCharacter::ALL[i];
+                filter_changed = true;
+            }
+            if let Some(i) = draw_group(ui, "wave_mood_slide", mr, &mood_labels, mood_active) && mood_active != Some(i) {
+                filter.mood = rc_core::WaveMood::ALL[i];
+                filter_changed = true;
+            }
+            if let Some(i) = draw_group(ui, "wave_lang_slide", lr, &lang_labels, lang_active) && lang_active != Some(i) {
+                filter.language = rc_core::WaveLanguage::ALL[i];
                 filter_changed = true;
             }
         } else {
-            let cr = Rect::from_min_size(row_rect.min, Vec2::new(char_w, seg_h));
-            let mr = Rect::from_min_size(Pos2::new(cr.right() + 14.0, row_rect.top()), Vec2::new(mood_w, seg_h));
-            ui.painter().rect_filled(cr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
-            ui.painter().rect_filled(mr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
-            ui.painter().rect_stroke(cr, CornerRadius::same(17), Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
-            ui.painter().rect_stroke(mr, CornerRadius::same(17), Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
-            let (cc, _) = crate::kit::liquid_sliding_pill_bar(
-                ui,
-                "wave_char_slide",
-                cr.shrink2(Vec2::new(3.0, 3.0)),
-                &char_labels,
-                char_active,
-                12.5,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                Color32::WHITE,
-                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
-                anim_on,
-            );
-            if let Some(i) = cc && char_active != Some(i) {
+            // Compact/narrow fallback: wrap cleanly into 2 rows — NEVER drop Mood!
+            let top_w = (char_w + gap_bar + lang_w).min(inner.width());
+            let top_r = ui.allocate_exact_size(Vec2::new(top_w, seg_h), Sense::hover()).0;
+            let cr = Rect::from_min_size(top_r.min, Vec2::new((top_w - lang_w - gap_bar).max(120.0), seg_h));
+            let lr = Rect::from_min_size(Pos2::new(cr.right() + gap_bar, top_r.top()), Vec2::new(lang_w, seg_h));
+            if let Some(i) = draw_group(ui, "wave_char_slide", cr, &char_labels, char_active) && char_active != Some(i) {
                 filter.character = rc_core::WaveCharacter::ALL[i];
                 filter_changed = true;
             }
-            let (mc, _) = crate::kit::liquid_sliding_pill_bar(
-                ui,
-                "wave_mood_slide",
-                mr.shrink2(Vec2::new(3.0, 3.0)),
-                &mood_labels,
-                mood_active,
-                12.5,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                Color32::WHITE,
-                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
-                anim_on,
-            );
-            if let Some(i) = mc && mood_active != Some(i) {
+            if let Some(i) = draw_group(ui, "wave_lang_slide", lr, &lang_labels, lang_active) && lang_active != Some(i) {
+                filter.language = rc_core::WaveLanguage::ALL[i];
+                filter_changed = true;
+            }
+            ui.add_space(8.0);
+            let mr = ui.allocate_exact_size(Vec2::new(mood_w.min(inner.width()), seg_h), Sense::hover()).0;
+            if let Some(i) = draw_group(ui, "wave_mood_slide", mr, &mood_labels, mood_active) && mood_active != Some(i) {
                 filter.mood = rc_core::WaveMood::ALL[i];
                 filter_changed = true;
             }
@@ -520,9 +553,9 @@ fn render_home_page(
                                         rect,
                                         CornerRadius::same(12),
                                         Color32::from_rgba_unmultiplied(
-                                            255,
-                                            255,
-                                            255,
+                                            vis.text_primary.r(),
+                                            vis.text_primary.g(),
+                                            vis.text_primary.b(),
                                             (10.0 + ht * 16.0) as u8,
                                         ),
                                     );
@@ -615,12 +648,12 @@ fn render_home_page(
                                         );
                                     }
                                     let bg = Color32::from_rgba_unmultiplied(
-                                        255,
-                                        255,
-                                        255,
-                                        (12.0 + hov_t * 22.0) as u8,
+                                        vis.text_primary.r(),
+                                        vis.text_primary.g(),
+                                        vis.text_primary.b(),
+                                        (12.0 + hov_t * 20.0) as u8,
                                     );
-                                    p.rect_filled(rect, CornerRadius::same(14), bg);
+                                    p.rect_filled(rect, CornerRadius::same(12), bg);
                                 }
                                 let inner = rect.shrink(8.0);
                                 let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -630,7 +663,7 @@ fn render_home_page(
                                         images,
                                         tr.small_artwork_url().as_deref(),
                                         48.0,
-                                        10.0,
+                                        8.0,
                                         vis.accent,
                                         is_play,
                                         1.0 + hov_t * 0.09,
@@ -641,20 +674,20 @@ fn render_home_page(
                                         Vec2::new(tw, 38.0),
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.spacing_mut().item_spacing.y = 2.0;
                                             ui.set_max_width(tw);
                                             ui.add(
                                                 egui::Label::new(txt_semi(
                                                     &tr.title,
-                                                    13.0,
-                                                    Color32::WHITE,
+                                                    13.5,
+                                                    vis.text_primary,
                                                 ))
                                                 .truncate(),
                                             );
                                             ui.add(
                                                 egui::Label::new(txt_reg(
                                                     tr.user.display_name(),
-                                                    11.5,
+                                                    12.5,
                                                     vis.text_secondary,
                                                 ))
                                                 .truncate(),
@@ -812,9 +845,11 @@ fn render_home_page(
                                 } else {
                                     let preview: Vec<Track> =
                                         shelf.tracks.iter().take(10).cloned().collect();
-                                    draw_track_collection(
-                                        ui, &preview, hub, audio, snap, images, vis,
-                                    );
+                                    ui.push_id(("home_shelf_tracks", s_idx), |ui| {
+                                        draw_track_collection(
+                                            ui, &preview, hub, audio, snap, images, vis,
+                                        );
+                                    });
                                 }
                                 ui.add_space(26.0);
                             }
@@ -852,15 +887,17 @@ fn render_home_page(
                                     ui, 901, &tracks, hub, audio, snap, images, vis,
                                 );
                             } else {
-                                draw_track_collection(
-                                    ui,
-                                    &tracks[..tracks.len().min(6)],
-                                    hub,
-                                    audio,
-                                    snap,
-                                    images,
-                                    vis,
-                                );
+                                ui.push_id("home_stream_preview", |ui| {
+                                    draw_track_collection(
+                                        ui,
+                                        &tracks[..tracks.len().min(6)],
+                                        hub,
+                                        audio,
+                                        snap,
+                                        images,
+                                        vis,
+                                    );
+                                });
                             }
                             ui.add_space(26.0);
                         }
@@ -893,15 +930,17 @@ fn render_home_page(
                                     ui, 902, &liked, hub, audio, snap, images, vis,
                                 );
                             } else {
-                                draw_track_collection(
-                                    ui,
-                                    &liked[..liked.len().min(6)],
-                                    hub,
-                                    audio,
-                                    snap,
-                                    images,
-                                    vis,
-                                );
+                                ui.push_id("home_likes_quick", |ui| {
+                                    draw_track_collection(
+                                        ui,
+                                        &liked[..liked.len().min(6)],
+                                        hub,
+                                        audio,
+                                        snap,
+                                        images,
+                                        vis,
+                                    );
+                                });
                             }
                             ui.add_space(26.0);
                         }
@@ -991,7 +1030,7 @@ fn render_feed_page(
                 ui.painter().rect_filled(
                     rep_r,
                     CornerRadius::same(17),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    vis.surface_btn,
                 );
                 let (rc, _) = crate::kit::liquid_sliding_pill_bar(
                     ui,
@@ -999,10 +1038,10 @@ fn render_feed_page(
                     rep_r.shrink2(Vec2::new(3.0, 3.0)),
                     &rep_labels,
                     Some(rep_cur),
-                    12.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                    Color32::WHITE,
-                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    13.0,
+                    vis.surface_hover,
+                    vis.text_primary,
+                    vis.text_secondary,
                     true,
                 );
                 if let Some(i) = rc {
@@ -1025,7 +1064,7 @@ fn render_feed_page(
                 ui.painter().rect_filled(
                     dur_r,
                     CornerRadius::same(17),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    vis.surface_btn,
                 );
                 let (dc, _) = crate::kit::liquid_sliding_pill_bar(
                     ui,
@@ -1033,10 +1072,10 @@ fn render_feed_page(
                     dur_r.shrink2(Vec2::new(3.0, 3.0)),
                     &dur_labels,
                     dur_cur,
-                    12.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                    Color32::WHITE,
-                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    13.0,
+                    vis.surface_hover,
+                    vis.text_primary,
+                    vis.text_secondary,
                     true,
                 );
                 if let Some(i) = dc {

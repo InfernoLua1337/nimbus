@@ -318,29 +318,20 @@ impl RustsoundApp {
         let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
         let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
         let mut theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
-        let migrated_v4: bool = storage.get_json("ui_yandex_glass_v3").unwrap_or(false);
+        let migrated_v4: bool = storage.get_json("ui_new_glass_v4").unwrap_or(false);
         if !migrated_v4 {
-            // One-time upgrade to the full-bleed Apple Liquid Glass × Yandex Music layout
-            // (floating top glass tab bar, full-bleed My Wave hero, borderless shelves, overlay player).
+            // One-time upgrade to the 2-theme system (`Legacy` / `New`) with living aurora shader backdrop enabled.
             theme.mode = UiMode::CustomGlassStudio;
-            theme.studio = crate::theme::CustomStudioConfig::preset_obsidian_arc();
+            theme.classic_variant = ClassicVariant::Dark;
+            theme.studio = crate::theme::CustomStudioConfig::preset_new_dark();
+            theme.saved_presets = crate::theme::CustomStudioConfig::all_builtin_presets();
             let _ = storage.set_json("ui_theme_state_v2", &theme);
-            let _ = storage.set_json("ui_yandex_glass_v3", &true);
+            let _ = storage.set_json("ui_new_glass_v4", &true);
         }
+        // Strictly keep only the 2 canonical New variants (`New Dark`, `New Light`).
+        theme.saved_presets = crate::theme::CustomStudioConfig::all_builtin_presets();
         theme.studio.sanitize();
-        theme.studio.update_amoled_palette();
-        for preset in &mut theme.saved_presets {
-            preset.update_amoled_palette();
-        }
-        for builtin in crate::theme::CustomStudioConfig::all_builtin_presets() {
-            if !theme
-                .saved_presets
-                .iter()
-                .any(|p| p.preset_name == builtin.preset_name)
-            {
-                theme.saved_presets.push(builtin);
-            }
-        }
+        theme.studio.widgets.show_ambient_glow = true;
         let discord_enabled: bool = storage.get_json("discord_rpc").unwrap_or(true);
         let language: LanguageSetting = storage.get_json("ui_language_v1").unwrap_or_default();
         let lang_dir = storage.paths().root.join("lang");
@@ -1081,7 +1072,10 @@ impl RustsoundApp {
             has_texture: 0.0,
             like_pulse,
             wave_intensity,
-            _pad0: [0.0, 0.0],
+            _pad0: [
+                if self.theme.classic_variant == ClassicVariant::Light { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
 
         ctx.layer_painter(egui::LayerId::background()).add(
@@ -1283,8 +1277,11 @@ impl eframe::App for RustsoundApp {
             }
             self.glass_gpu_enabled = use_glass_gpu;
         }
+        let is_new_light = self.theme.mode == UiMode::CustomGlassStudio
+            && self.theme.classic_variant == ClassicVariant::Light;
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("rc_glass_gpu_active"), self.glass_gpu_enabled);
+            d.insert_temp(Id::unique("rc_is_light_theme"), is_new_light);
         });
         ctx.all_styles_mut(|s| {
             s.interaction.selectable_labels = false;
@@ -1780,23 +1777,86 @@ impl eframe::App for RustsoundApp {
         self.smooth_accent = smooth_color(self.smooth_accent, target_accent, anim_spd, dt);
         let live_accent = float_rgb_to_c32(self.smooth_accent);
 
-        // Чистые визуалы без дефолтных серых egui-рамок и синего фокуса
-        let mut visuals = if self.theme.mode == UiMode::SoundCloudClassic
-            && self.theme.classic_variant == ClassicVariant::Light
-            && matches!(self.hub.auth, AuthPhase::Authenticated(_))
-        {
+        // Global cohesive Liquid Glass visuals for ALL egui popups, context menus, ComboBox, TextEdit, windows!
+        let is_light_any = self.theme.classic_variant == ClassicVariant::Light
+            && matches!(self.hub.auth, AuthPhase::Authenticated(_));
+        let mut visuals = if is_light_any {
             egui::Visuals::light()
         } else {
             egui::Visuals::dark()
         };
+        if self.theme.mode == UiMode::CustomGlassStudio
+            && matches!(self.hub.auth, AuthPhase::Authenticated(_))
+        {
+            if is_light_any {
+                let win_fill = Color32::from_rgba_unmultiplied(248, 250, 255, 240);
+                let win_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 28, 48, 26));
+                visuals.window_fill = win_fill;
+                visuals.window_stroke = win_stroke;
+                visuals.window_corner_radius = CornerRadius::same(16);
+                visuals.menu_corner_radius = CornerRadius::same(14);
+                visuals.panel_fill = Color32::from_rgb(238, 242, 249);
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, 36),
+                };
+                visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(15, 23, 42, 10);
+                visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(15, 23, 42, 22));
+                visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+                visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(15, 23, 42, 14);
+                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+                visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(15, 23, 42, 26);
+                visuals.widgets.hovered.bg_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(15, 23, 42, 30));
+                visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+                visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(15, 23, 42, 42);
+                visuals.widgets.active.corner_radius = CornerRadius::same(10);
+            } else {
+                let win_fill = Color32::from_rgba_unmultiplied(20, 24, 34, 238);
+                let win_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                visuals.window_fill = win_fill;
+                visuals.window_stroke = win_stroke;
+                visuals.window_corner_radius = CornerRadius::same(16);
+                visuals.menu_corner_radius = CornerRadius::same(14);
+                visuals.panel_fill = Color32::from_rgb(10, 13, 20);
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+                };
+                visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+                visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+                visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+                visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+                visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+                visuals.widgets.hovered.bg_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 34));
+                visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+                visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
+                visuals.widgets.active.corner_radius = CornerRadius::same(10);
+            }
+            visuals.extreme_bg_color = if is_light_any {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 12)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            };
+        }
         let neutral = if visuals.dark_mode {
             Color32::WHITE
         } else {
-            Color32::BLACK
+            Color32::from_rgb(18, 22, 32)
         };
-        visuals.selection.bg_fill = c32_with_alpha(neutral, 45);
-        visuals.selection.stroke = Stroke::new(1.0, c32_with_alpha(neutral, 140));
-        visuals.hyperlink_color = Color32::from_rgb(105, 159, 255);
+        visuals.selection.bg_fill = c32_with_alpha(neutral, 40);
+        visuals.selection.stroke = Stroke::new(1.0, c32_with_alpha(neutral, 130));
+        visuals.hyperlink_color = if is_light_any {
+            Color32::from_rgb(48, 92, 198)
+        } else {
+            Color32::from_rgb(130, 170, 255)
+        };
         ctx.set_visuals(visuals);
 
         // 1. Обязательный экран входа 1-в-1 к сайту SoundCloud

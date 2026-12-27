@@ -3061,6 +3061,7 @@ mod tests {
         let filter = crate::WaveFilter {
             character: crate::WaveCharacter::Balanced,
             mood: crate::WaveMood::Energetic,
+            language: crate::WaveLanguage::All,
         };
         let out = rank_and_interleave_wave(
             vec![b1, b2],
@@ -3103,6 +3104,7 @@ mod tests {
             crate::WaveFilter {
                 character: crate::WaveCharacter::Discovery,
                 mood: crate::WaveMood::Any,
+                language: crate::WaveLanguage::All,
             },
             &penalties,
             5,
@@ -3333,8 +3335,32 @@ fn clusters_overlap(a: &[String], b: &[String]) -> bool {
     })
 }
 
+/// Universal script-based language check for My Wave (`All` / `Russian` / `English`).
+/// Zero hardcoded artist names — inspects Cyrillic vs Latin letters in title (fallback: uploader/genre).
+fn track_matches_language(track: &Track, lang: crate::WaveLanguage) -> bool {
+    if lang == crate::WaveLanguage::All {
+        return true;
+    }
+    let has_cyrillic = |s: &str| s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let has_latin = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+
+    let title_cyr = has_cyrillic(&track.title);
+    let title_lat = has_latin(&track.title);
+    let (cyr, lat) = if title_cyr || title_lat {
+        (title_cyr, title_lat)
+    } else {
+        let meta = format!("{} {}", track.user.display_name(), track.genre.as_deref().unwrap_or(""));
+        (has_cyrillic(&meta), has_latin(&meta))
+    };
+    match lang {
+        crate::WaveLanguage::All => true,
+        crate::WaveLanguage::Russian => cyr,
+        crate::WaveLanguage::English => lat && !cyr,
+    }
+}
+
 /// Round-robin interleaves tracks across seed buckets using universal phonetic artist clustering,
-/// Jaccard title deduplication, mood ranking, character shaping, and early-skip penalties.
+/// Jaccard title deduplication, mood ranking, character shaping, language filtering, and early-skip penalties.
 fn rank_and_interleave_wave(
     buckets: Vec<Vec<Track>>,
     excluded: &HashSet<u64>,
@@ -3350,6 +3376,9 @@ fn rank_and_interleave_wave(
         let mut items = Vec::new();
         for t in bucket {
             if t.id == 0 || !seen.insert(t.id) {
+                continue;
+            }
+            if !track_matches_language(&t, filter.language) {
                 continue;
             }
             let toks = normalized_title_tokens(&t.title);

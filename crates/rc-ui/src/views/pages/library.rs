@@ -35,12 +35,12 @@ pub(super) fn render_library_page(
     ui.painter().rect_filled(
         bar_rect,
         CornerRadius::same(19),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        vis.surface_btn,
     );
     ui.painter().rect_stroke(
         bar_rect,
         CornerRadius::same(19),
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        Stroke::new(0.8, vis.card_stroke),
         egui::StrokeKind::Inside,
     );
     let (lib_clicked, _) = crate::kit::liquid_sliding_pill_bar(
@@ -49,10 +49,10 @@ pub(super) fn render_library_page(
         bar_rect.shrink2(Vec2::new(3.0, 3.0)),
         &lib_labels,
         lib_active,
-        12.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-        Color32::WHITE,
-        Color32::from_rgba_unmultiplied(212, 216, 226, 195),
+        13.0,
+        vis.surface_hover,
+        vis.text_primary,
+        vis.text_secondary,
         true,
     );
     if let Some(ci) = lib_clicked {
@@ -229,7 +229,7 @@ pub(super) fn render_library_page(
                     ui.painter().rect_filled(
                         sort_rect,
                         CornerRadius::same(16),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                        vis.surface_btn,
                     );
                     let (sc, _) = crate::kit::liquid_sliding_pill_bar(
                         ui,
@@ -237,10 +237,10 @@ pub(super) fn render_library_page(
                         sort_rect.shrink2(Vec2::new(3.0, 3.0)),
                         &labels,
                         cur,
-                        12.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                        Color32::WHITE,
-                        Color32::from_rgba_unmultiplied(208, 212, 224, 190),
+                        13.0,
+                        vis.surface_hover,
+                        vis.text_primary,
+                        vis.text_secondary,
                         true,
                     );
                     if let Some(i) = sc {
@@ -635,7 +635,7 @@ pub(super) fn render_search_page(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(6.0);
-            ui.label(txt_bold("Поиск", 24.0, vis.text_primary));
+            ui.label(txt_bold(loc("Search", "Поиск"), 24.0, vis.text_primary));
             ui.add_space(12.0);
             let s_out = sc_search_box(
                 ui,
@@ -705,7 +705,7 @@ pub(super) fn render_search_page(
                 ui.painter().rect_filled(
                     cat_r,
                     CornerRadius::same(17),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    vis.surface_btn,
                 );
                 let (cc, _) = crate::kit::liquid_sliding_pill_bar(
                     ui,
@@ -713,10 +713,10 @@ pub(super) fn render_search_page(
                     cat_r.shrink2(Vec2::new(3.0, 3.0)),
                     &cats,
                     Some(category),
-                    12.5,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                    Color32::WHITE,
-                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    13.0,
+                    vis.surface_hover,
+                    vis.text_primary,
+                    vis.text_secondary,
                     true,
                 );
                 if let Some(i) = cc {

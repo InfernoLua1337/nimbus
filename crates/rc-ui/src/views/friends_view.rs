@@ -77,7 +77,7 @@ pub fn render_friends_page(
     ui.painter().rect_filled(
         tab_r,
         CornerRadius::same(18),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 14),
     );
     let (fr_clicked, _) = crate::kit::liquid_sliding_pill_bar(
         ui,
@@ -85,10 +85,10 @@ pub fn render_friends_page(
         tab_r.shrink2(Vec2::new(3.0, 3.0)),
         &tab_refs,
         Some(tab_idx),
-        12.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-        Color32::WHITE,
-        Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+        13.0,
+        Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 34),
+        text_primary,
+        text_secondary,
         true,
     );
     if let Some(i) = fr_clicked {
@@ -127,8 +127,8 @@ pub fn render_friends_page(
     ui.horizontal_top(|ui| {
         // Borderless calm translucent surface column (zero wireframe card cage!)
         Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-            .corner_radius(CornerRadius::same(18))
+            .fill(Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 10))
+            .corner_radius(CornerRadius::same(16))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -233,8 +233,8 @@ pub fn render_friends_page(
 
         // Правая колонка: «Что слушает друг» (последние лайки и релизы выбранного друга)
         Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-            .corner_radius(CornerRadius::same(18))
+            .fill(Color32::from_rgba_unmultiplied(text_primary.r(), text_primary.g(), text_primary.b(), 10))
+            .corner_radius(CornerRadius::same(16))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
