@@ -5,7 +5,7 @@ impl RustsoundApp {
     pub(super) fn draw_overlays(&mut self, ctx: &Context, accent: Color32) {
         let screen = ctx.content_rect();
 
-        if self.hub.show_search_preview && !self.mini_mode && !self.zen_mode {
+        if self.hub.show_search_preview && !self.cmd_palette.open && !self.mini_mode && !self.zen_mode {
             self.draw_live_search_preview(ctx, accent);
         }
 
@@ -471,15 +471,23 @@ impl RustsoundApp {
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(popup_x, popup_y))
             .show(ctx, |ui| {
-                let pr = Rect::from_min_size(Pos2::new(popup_x, popup_y), Vec2::new(popup_w, 280.0));
+                let h_id = Id::unique("rc_live_search_h");
+                let prev_h = ctx.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(320.0).clamp(120.0, (screen.height() - popup_y - 24.0).max(160.0));
+                let pr = Rect::from_min_size(Pos2::new(popup_x, popup_y), Vec2::new(popup_w, prev_h));
+                ui.painter().add(egui::epaint::Shadow {
+                    offset: [0, 14],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                }.as_shape(pr, CornerRadius::same(16)));
                 let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                     0x00A1_7A0E_0084,
                     16.0,
                     Color32::from_rgb(245, 246, 250),
-                    0.76,
+                    0.90,
                 );
                 crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), pr, lp);
-                Frame::new()
+                let fr = Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(Margin::same(14))
@@ -855,6 +863,7 @@ impl RustsoundApp {
                             self.hub.run_search();
                         }
                     });
+                ctx.data_mut(|d| d.insert_temp(h_id, fr.response.rect.height()));
             });
 
         if ctx.input(|i| i.pointer.primary_clicked())

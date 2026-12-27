@@ -91,10 +91,14 @@ pub fn render_command_palette(
     let q = raw_q.to_lowercase();
     let mut entries: Vec<PaletteEntry> = Vec::new();
 
-    // Trigger debounced live SoundCloud search while typing inside Ctrl+K!
-    if st.open && raw_q.chars().count() >= 2 && hub.search_query != raw_q {
-        hub.search_query = raw_q.clone();
-        hub.notify_search_edited();
+    // Trigger debounced live SoundCloud search while typing inside Ctrl+K (never show duplicate old popup!).
+    if st.open {
+        hub.show_search_preview = false;
+        if raw_q.chars().count() >= 2 && hub.search_query != raw_q {
+            hub.search_query = raw_q.clone();
+            hub.notify_search_edited();
+            hub.show_search_preview = false;
+        }
     }
 
     // Show real tracks FIRST (live SoundCloud results + local Likes/History/Reels) with cover + duration!
@@ -204,7 +208,7 @@ pub fn render_command_palette(
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 92.0 + slide_y))
         .show(ctx, |ui| {
             ui.multiply_opacity(alpha);
-            let pw = 560.0_f32.min(screen.width() - 40.0);
+            let pw = 600.0_f32.min(screen.width() - 40.0);
             let gpu_on = ctx
                 .data(|d| d.get_temp::<bool>(Id::unique("rc_glass_gpu_active")))
                 .unwrap_or(false);

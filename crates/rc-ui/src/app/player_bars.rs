@@ -484,7 +484,28 @@ impl RustsoundApp {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
-                if let Some(ref tr) = snap.current_track {
+                if let Some(ref tr_raw) = snap.current_track {
+                    // Hydrate stub tracks locally if title/artist came back empty from a lazy SoundCloud endpoint.
+                    let hydrated: rc_core::Track = if tr_raw.title.trim().is_empty()
+                        || tr_raw.user.username.trim().is_empty()
+                    {
+                        self.hub
+                            .likes
+                            .iter()
+                            .chain(self.hub.history.iter())
+                            .chain(self.hub.reels_tracks.iter())
+                            .find(|candidate| candidate.id == tr_raw.id)
+                            .cloned()
+                            .unwrap_or_else(|| tr_raw.clone())
+                    } else {
+                        tr_raw.clone()
+                    };
+                    let tr = &hydrated;
+                    let disp_title = if tr.title.trim().is_empty() {
+                        loc("Loading track…", "Загрузка трека…")
+                    } else {
+                        tr.title.as_str()
+                    };
                     let cover_t = self.anims.value(AnimSlot::CoverCrossfade, 1.0);
                     let art_sz = 46.0 * (0.92 + 0.08 * cover_t);
                     let cov = draw_artwork(
@@ -498,9 +519,24 @@ impl RustsoundApp {
                     );
                     let cov_r = ui
                         .interact(cov, ui.scope_id().with("yl_pl_cov"), Sense::click())
-                        .on_hover_text(format!("{} · {}", tr.title, tr.user.display_name()));
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(loc("Open Fullscreen Now Playing (F11)", "Открыть на весь экран (F11)"));
+                    // Subtle hover expand badge signaling 1-click Fullscreen Canvas mode!
+                    if cov_r.hovered() {
+                        ui.painter().rect_filled(
+                            cov,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 118),
+                        );
+                        crate::icons::draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(cov.center(), Vec2::splat(16.0)),
+                            Icon::Expand,
+                            Color32::WHITE,
+                        );
+                    }
                     if cov_r.clicked() {
-                        self.hub.open_track_hero(tr.clone());
+                        self.set_zen_mode(true, ui.ctx());
                     }
                     crate::views::queue_modals::attach_track_context_menu(
                         &cov_r,
@@ -518,11 +554,11 @@ impl RustsoundApp {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.set_max_width(text_max);
                             let title_r = ui.add(
-                                egui::Label::new(txt_semi(&tr.title, 13.5, text_primary))
+                                egui::Label::new(txt_semi(disp_title, 13.5, text_primary))
                                     .truncate()
                                     .sense(Sense::click()),
                             );
-                            if title_r.on_hover_text(&tr.title).clicked() {
+                            if title_r.on_hover_text(disp_title).clicked() {
                                 self.hub.open_track_hero(tr.clone());
                             }
                             ui.add(

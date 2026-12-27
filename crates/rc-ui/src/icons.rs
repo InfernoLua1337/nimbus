@@ -421,21 +421,23 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line((15.6, 15.6), (20.2, 20.2));
         }
         Icon::Play => {
-            // Оптически отцентрованный треугольник Play
-            fill_poly(&[(7.2, 4.8), (19.6, 12.0), (7.2, 19.2)], color);
+            // SF-style optically centered rounded Play triangle
+            fill_poly(&[(7.6, 5.0), (19.2, 12.0), (7.6, 19.0)], color);
         }
         Icon::Pause => {
-            let bw = s * 0.16;
-            let bh = s * 0.56;
+            // Crisp rounded SF-style pill pause bars
+            let bw = s * 0.185;
+            let bh = s * 0.60;
             let cy = rect.center().y;
             let cx = rect.center().x;
-            let gap = s * 0.12;
+            let gap = s * 0.16;
+            let rad = CornerRadius::same((bw * 0.42).max(1.5).round() as u8);
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(cx - gap * 0.5 - bw, cy - bh * 0.5),
                     Pos2::new(cx - gap * 0.5, cy + bh * 0.5),
                 ),
-                CornerRadius::same(1),
+                rad,
                 color,
             );
             painter.rect_filled(
@@ -443,32 +445,54 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     Pos2::new(cx + gap * 0.5, cy - bh * 0.5),
                     Pos2::new(cx + gap * 0.5 + bw, cy + bh * 0.5),
                 ),
-                CornerRadius::same(1),
+                rad,
                 color,
             );
         }
         Icon::SkipBack => {
-            fill_poly(&[(18.5, 5.5), (8.5, 12.0), (18.5, 18.5)], color);
-            line((6.0, 5.5), (6.0, 18.5));
+            fill_poly(&[(18.6, 5.6), (9.0, 12.0), (18.6, 18.4)], color);
+            let bx = rect.left() + s * (5.6 / 24.0);
+            let bw = (s * 0.09).max(1.6);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(bx, rect.top() + s * (5.6 / 24.0)),
+                    Pos2::new(bx + bw, rect.top() + s * (18.4 / 24.0)),
+                ),
+                CornerRadius::same((bw * 0.5).max(1.0).round() as u8),
+                color,
+            );
         }
         Icon::SkipForward => {
-            fill_poly(&[(5.5, 5.5), (15.5, 12.0), (5.5, 18.5)], color);
-            line((18.0, 5.5), (18.0, 18.5));
+            fill_poly(&[(5.4, 5.6), (15.0, 12.0), (5.4, 18.4)], color);
+            let bx = rect.left() + s * (16.4 / 24.0);
+            let bw = (s * 0.09).max(1.6);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(bx, rect.top() + s * (5.6 / 24.0)),
+                    Pos2::new(bx + bw, rect.top() + s * (18.4 / 24.0)),
+                ),
+                CornerRadius::same((bw * 0.5).max(1.0).round() as u8),
+                color,
+            );
         }
         Icon::Shuffle => {
-            poly(&[(3.5, 17.0), (8.5, 17.0), (15.5, 7.0), (20.0, 7.0)], false);
-            poly(&[(17.2, 4.5), (20.2, 7.0), (17.2, 9.5)], false);
-            poly(&[(3.5, 7.0), (8.5, 7.0), (10.5, 9.8)], false);
-            poly(&[(13.5, 14.2), (15.5, 17.0), (20.0, 17.0)], false);
-            poly(&[(17.2, 14.5), (20.2, 17.0), (17.2, 19.5)], false);
+            let sw = (s * 0.078).max(1.4);
+            let st = Stroke::new(sw, color);
+            painter.add(Shape::line(vec![pt(3.5, 16.8), pt(7.8, 16.8), pt(15.2, 7.2), pt(20.0, 7.2)], st));
+            painter.add(Shape::line(vec![pt(17.2, 4.6), pt(20.2, 7.2), pt(17.2, 9.8)], st));
+            painter.add(Shape::line(vec![pt(3.5, 7.2), pt(7.8, 7.2), pt(10.0, 10.0)], st));
+            painter.add(Shape::line(vec![pt(13.2, 14.0), pt(15.2, 16.8), pt(20.0, 16.8)], st));
+            painter.add(Shape::line(vec![pt(17.2, 14.2), pt(20.2, 16.8), pt(17.2, 19.4)], st));
         }
         Icon::Repeat | Icon::RepeatOne => {
-            poly(&[(4.5, 11.5), (4.5, 7.5), (19.0, 7.5)], false);
-            poly(&[(16.5, 5.0), (19.5, 7.5), (16.5, 10.0)], false);
-            poly(&[(19.5, 12.5), (19.5, 16.5), (5.0, 16.5)], false);
-            poly(&[(7.5, 14.0), (4.5, 16.5), (7.5, 19.0)], false);
+            let sw = (s * 0.078).max(1.4);
+            let st = Stroke::new(sw, color);
+            painter.add(Shape::line(vec![pt(4.6, 11.4), pt(4.6, 8.2), pt(5.8, 7.2), pt(18.8, 7.2)], st));
+            painter.add(Shape::line(vec![pt(16.4, 4.8), pt(19.2, 7.2), pt(16.4, 9.6)], st));
+            painter.add(Shape::line(vec![pt(19.4, 12.6), pt(19.4, 15.8), pt(18.2, 16.8), pt(5.2, 16.8)], st));
+            painter.add(Shape::line(vec![pt(7.6, 14.4), pt(4.8, 16.8), pt(7.6, 19.2)], st));
             if icon == Icon::RepeatOne {
-                painter.circle_filled(pt(12.0, 12.0), s * 0.08, color);
+                painter.circle_filled(pt(12.0, 12.0), s * 0.095, color);
             }
         }
         Icon::Heart => {

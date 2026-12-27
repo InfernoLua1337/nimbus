@@ -35,7 +35,7 @@ impl PerformanceProfile {
 
     pub fn max_cover_px(self) -> u32 {
         match self {
-            Self::Classic => 640,
+            Self::Classic => 448,
             Self::Lite => 160,
             Self::UltraLite => 64,
         }
@@ -43,8 +43,8 @@ impl PerformanceProfile {
 
     pub fn max_cached_textures(self) -> usize {
         match self {
-            Self::Classic => 128,
-            Self::Lite => 48,
+            Self::Classic => 84,
+            Self::Lite => 40,
             Self::UltraLite => 24,
         }
     }
