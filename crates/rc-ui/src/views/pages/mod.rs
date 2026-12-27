@@ -11,7 +11,7 @@ use crate::fonts::{txt_bold, txt_med, txt_reg, txt_semi};
 use crate::i18n::loc;
 use crate::icons::{Icon, draw_icon};
 use crate::images::ImageStore;
-use crate::kit::{circle_play_btn, contrast_fg, icon_btn, pill_btn, sc_nav_tab, sc_search_box};
+use crate::kit::{circle_play_btn, contrast_fg, icon_btn, pill_btn, sc_search_box};
 use crate::state::{DataHub, FeedDurationFilter, LibraryTab, NavPage, TrackSortMode};
 use crate::theme::{
     CardDensity, HomeSection, SC_BG_DARK, SC_ORANGE, UiMode, UiThemeState, WaveStyle,
@@ -472,6 +472,112 @@ fn render_home_page(
                 .show(ui, |ui| {
             ui.add_space(12.0);
 
+            // "Далее в волне" (Up Next queue preview) so the user can see & jump to upcoming Wave tracks!
+            if !vis.is_classic && snap.personal_wave && snap.queue.len() > snap.queue_index + 1 {
+                let next_start = snap.queue_index + 1;
+                let upcoming: Vec<(usize, Track)> = snap
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .skip(next_start)
+                    .take(6)
+                    .map(|(i, t)| (i, t.clone()))
+                    .collect();
+                if !upcoming.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(txt_semi(
+                            loc("Up next in Wave", "Далее в волне"),
+                            14.5,
+                            vis.text_primary,
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(txt_reg(
+                            format!("{} {}", snap.queue.len() - next_start, loc("queued", "в очереди")),
+                            12.0,
+                            vis.text_secondary,
+                        ));
+                    });
+                    ui.add_space(8.0);
+                    ScrollArea::horizontal()
+                        .id_salt("wave_up_next_row")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for (q_idx, tr) in &upcoming {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(224.0, 56.0),
+                                        Sense::click(),
+                                    );
+                                    let ht = ui.ctx().animate_bool_responsive(
+                                        resp.id,
+                                        resp.hovered(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(12),
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            (10.0 + ht * 16.0) as u8,
+                                        ),
+                                    );
+                                    let mut cu = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(rect.shrink(7.0)),
+                                    );
+                                    cu.horizontal_centered(|ui| {
+                                        crate::widgets::draw_artwork_zoomed(
+                                            ui,
+                                            images,
+                                            tr.small_artwork_url().as_deref(),
+                                            42.0,
+                                            8.0,
+                                            vis.accent,
+                                            false,
+                                            1.0 + ht * 0.08,
+                                        );
+                                        ui.add_space(8.0);
+                                        let tw = 152.0;
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(tw, 36.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.set_max_width(tw);
+                                                ui.add(
+                                                    egui::Label::new(txt_semi(
+                                                        &tr.title,
+                                                        12.5,
+                                                        vis.text_primary,
+                                                    ))
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(txt_reg(
+                                                        tr.user.display_name(),
+                                                        11.0,
+                                                        vis.text_secondary,
+                                                    ))
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if resp.clicked() {
+                                        audio.play_queue(snap.queue.as_ref().clone(), *q_idx);
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                        });
+                    ui.add_space(16.0);
+                }
+            }
+
             // Borderless Yandex Music–inspired 3-column Quick Access tiles (zero wireframe borders!).
             if !vis.is_classic {
                 let quick: Vec<Track> = if !hub.history.is_empty() {
@@ -865,72 +971,76 @@ fn render_feed_page(
                 });
             });
 
-            // Фильтры ленты: Скрыть репосты + Длительность (треки <10 мин / миксы >15 мин)
+            // Cohesive smoked-glass sliding filter pills (zero raw selectable_label or bright white clash!)
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                let rep_bg = if hub.feed_hide_reposts {
-                    Color32::WHITE
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let rep_labels = [
+                    loc("All", "Все"),
+                    loc("No reposts", "Без репостов"),
+                    loc("Reposts only", "Только репосты"),
+                ];
+                let rep_cur = if hub.feed_hide_reposts {
+                    1
+                } else if hub.only_reposts {
+                    2
                 } else {
-                    vis.surface_btn
+                    0
                 };
-                if pill_btn(
+                let rep_r = ui.allocate_exact_size(Vec2::new(296.0, 34.0), Sense::hover()).0;
+                ui.painter().rect_filled(
+                    rep_r,
+                    CornerRadius::same(17),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                );
+                let (rc, _) = crate::kit::liquid_sliding_pill_bar(
                     ui,
-                    "feed_no_rep",
-                    loc("Hide Reposts", "Без репостов"),
-                    None,
-                    Vec2::new(118.0, 28.0),
-                    rep_bg,
-                    vis.surface_hover,
-                    if hub.feed_hide_reposts {
-                        contrast_fg(rep_bg)
-                    } else {
-                        vis.text_primary
-                    },
-                    None,
-                    14.0,
-                )
-                .clicked()
-                {
-                    hub.feed_hide_reposts = !hub.feed_hide_reposts;
-                    hub.only_reposts = false;
+                    "feed_rep_slide",
+                    rep_r.shrink2(Vec2::new(3.0, 3.0)),
+                    &rep_labels,
+                    Some(rep_cur),
+                    12.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                    Color32::WHITE,
+                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    true,
+                );
+                if let Some(i) = rc {
+                    hub.feed_hide_reposts = i == 1;
+                    hub.only_reposts = i == 2;
                 }
-                if ui.selectable_label(hub.only_reposts, loc("Reposts only", "Только репосты")).clicked() {
-                    hub.only_reposts = !hub.only_reposts;
-                    hub.feed_hide_reposts = false;
-                }
-                for (df, lbl) in [
-                    (FeedDurationFilter::All, loc("All", "Все")),
-                    (
-                        FeedDurationFilter::TracksUnder10m,
-                        loc("Tracks <10m", "Треки <10 мин"),
-                    ),
-                    (
-                        FeedDurationFilter::MixesOver15m,
-                        loc("Mixes >15m", "Миксы >15 мин"),
-                    ),
-                ] {
-                    let act = hub.feed_dur_filter == df;
-                    let bg = if act { Color32::WHITE } else { vis.surface_btn };
-                    if pill_btn(
-                        ui,
-                        ("feed_df", df as u8),
-                        lbl,
-                        None,
-                        Vec2::new(72.0, 28.0),
-                        bg,
-                        vis.surface_hover,
-                        if act {
-                            contrast_fg(bg)
-                        } else {
-                            vis.text_primary
-                        },
-                        None,
-                        14.0,
-                    )
-                    .clicked()
-                    {
-                        hub.feed_dur_filter = df;
-                    }
+
+                let durs = [
+                    FeedDurationFilter::All,
+                    FeedDurationFilter::TracksUnder10m,
+                    FeedDurationFilter::MixesOver15m,
+                ];
+                let dur_labels = [
+                    loc("All length", "Любая длина"),
+                    loc("< 10 min", "< 10 мин"),
+                    loc("Mixes 15m+", "Миксы 15м+"),
+                ];
+                let dur_cur = durs.iter().position(|d| *d == hub.feed_dur_filter);
+                let dur_r = ui.allocate_exact_size(Vec2::new(284.0, 34.0), Sense::hover()).0;
+                ui.painter().rect_filled(
+                    dur_r,
+                    CornerRadius::same(17),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                );
+                let (dc, _) = crate::kit::liquid_sliding_pill_bar(
+                    ui,
+                    "feed_dur_slide",
+                    dur_r.shrink2(Vec2::new(3.0, 3.0)),
+                    &dur_labels,
+                    dur_cur,
+                    12.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                    Color32::WHITE,
+                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    true,
+                );
+                if let Some(i) = dc {
+                    hub.feed_dur_filter = durs[i];
                 }
             });
             ui.add_space(16.0);

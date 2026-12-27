@@ -947,14 +947,16 @@ impl LiquidGlassParams {
         Self {
             key,
             corner_radius,
-            blur_amount: 0.72,
-            tint: [0.09, 0.095, 0.125, tint_alpha.clamp(0.18, 0.44)],
+            blur_amount: 0.78,
+            // Cool smoked graphite crystal matching Apple HIG / liquidglassdesign.com
+            tint: [0.09, 0.10, 0.135, tint_alpha.clamp(0.38, 0.68)],
             accent,
-            refraction: 1.35,
-            dispersion: 0.92,
-            rim_intensity: 1.05,
-            bevel_px: 22.0,
-            saturation: 1.32,
+            refraction: 0.95,
+            dispersion: 0.35,
+            rim_intensity: 0.95,
+            bevel_px: 18.0,
+            // Repurposed in refined shader as crisp frosted center opacity floor (prevents text bleed-through!).
+            saturation: 0.86,
             hover_t: 0.0,
         }
     }

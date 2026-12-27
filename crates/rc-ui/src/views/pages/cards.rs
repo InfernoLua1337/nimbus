@@ -168,32 +168,41 @@ pub(super) fn draw_borderless_track_tile(
                 }
             }
 
-            ui.add_space(8.0);
-            let title_short: String = track.title.chars().take(21).collect();
-            if ui
+            ui.add_space(7.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let title_r = ui
                 .add(
-                    egui::Button::new(txt_semi(
-                        title_short,
-                        12.5,
+                    egui::Label::new(txt_semi(
+                        &track.title,
+                        13.0,
                         if is_this {
                             vis.wave_accent
                         } else {
                             vis.text_primary
                         },
                     ))
-                    .frame(false),
+                    .truncate()
+                    .sense(Sense::click()),
                 )
-                .on_hover_text(&track.title)
-                .clicked()
-            {
+                .on_hover_text(&track.title);
+            if title_r.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if title_r.clicked() {
                 handled = true;
                 hub.open_track_hero(track.clone());
             }
-            let artist_short: String = track.user.display_name().chars().take(20).collect();
-            if ui
-                .add(egui::Button::new(txt_reg(artist_short, 11.5, vis.text_secondary)).frame(false))
-                .clicked()
-            {
+            let artist_r = ui
+                .add(
+                    egui::Label::new(txt_reg(track.user.display_name(), 11.5, vis.text_secondary))
+                        .truncate()
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(track.user.display_name());
+            if artist_r.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if artist_r.clicked() {
                 handled = true;
                 hub.open_artist(track.user.id);
             }
@@ -292,17 +301,24 @@ pub(super) fn draw_borderless_playlist_tile(
                 SC_BG_DARK,
             );
         }
-        ui.add_space(8.0);
+        ui.add_space(7.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
         let clean_title = pl
             .title
             .strip_prefix("Related tracks: ")
             .or_else(|| pl.title.strip_prefix("Stations based on "))
             .unwrap_or(&pl.title);
-        let short: String = clean_title.chars().take(21).collect();
-        let lbl_click = ui
-            .add(egui::Button::new(txt_semi(short, 12.5, vis.text_primary)).frame(false))
-            .on_hover_text(clean_title)
-            .clicked();
+        let lbl_r = ui
+            .add(
+                egui::Label::new(txt_semi(clean_title, 13.0, vis.text_primary))
+                    .truncate()
+                    .sense(Sense::click()),
+            )
+            .on_hover_text(clean_title);
+        if lbl_r.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let lbl_click = lbl_r.clicked();
         let owner = pl.user.display_name();
         let count = pl.track_count.max(pl.tracks.len() as u64);
         let description = if count > 0 {
@@ -310,7 +326,7 @@ pub(super) fn draw_borderless_playlist_tile(
         } else {
             owner.to_owned()
         };
-        ui.label(txt_reg(description, 11.5, vis.text_secondary));
+        ui.add(egui::Label::new(txt_reg(description, 11.5, vis.text_secondary)).truncate());
         resp.clicked() || lbl_click
     });
     let card_rect = tile_resp.response.rect;

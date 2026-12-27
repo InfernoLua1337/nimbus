@@ -9,68 +9,141 @@ pub(super) fn render_library_page(
     images: &mut ImageStore,
     vis: &PageVisuals,
 ) {
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for tab in [
-            LibraryTab::Likes,
-            LibraryTab::Playlists,
-            LibraryTab::History,
-            LibraryTab::Offline,
-            LibraryTab::Local,
-        ] {
-            if sc_nav_tab(
-                ui,
-                tab.title(),
-                hub.library_tab == tab && !hub.archive_open,
-                38.0,
+    ui.add_space(6.0);
+    // Unified Apple / Yandex Music gliding pill tabs (zero harsh 1px line, zero raw selectable_label!).
+    let lib_labels = [
+        LibraryTab::Likes.title(),
+        LibraryTab::Playlists.title(),
+        LibraryTab::History.title(),
+        LibraryTab::Offline.title(),
+        LibraryTab::Local.title(),
+        loc("My reposts", "Мои репосты"),
+    ];
+    let lib_active = if hub.archive_open {
+        Some(5)
+    } else {
+        Some(match hub.library_tab {
+            LibraryTab::Likes => 0,
+            LibraryTab::Playlists => 1,
+            LibraryTab::History => 2,
+            LibraryTab::Offline => 3,
+            LibraryTab::Local => 4,
+        })
+    };
+    let bar_w = ui.available_width().min(620.0);
+    let bar_rect = ui.allocate_exact_size(Vec2::new(bar_w, 38.0), Sense::hover()).0;
+    ui.painter().rect_filled(
+        bar_rect,
+        CornerRadius::same(19),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+    );
+    ui.painter().rect_stroke(
+        bar_rect,
+        CornerRadius::same(19),
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        egui::StrokeKind::Inside,
+    );
+    let (lib_clicked, _) = crate::kit::liquid_sliding_pill_bar(
+        ui,
+        "lib_top_slide_tabs",
+        bar_rect.shrink2(Vec2::new(3.0, 3.0)),
+        &lib_labels,
+        lib_active,
+        12.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+        Color32::WHITE,
+        Color32::from_rgba_unmultiplied(212, 216, 226, 195),
+        true,
+    );
+    if let Some(ci) = lib_clicked {
+        if ci == 5 {
+            hub.archive_open = true;
+            hub.play_all_pending = None;
+            if hub.archive.is_none() {
+                hub.load_archive();
+            }
+        } else {
+            let tab = match ci {
+                0 => LibraryTab::Likes,
+                1 => LibraryTab::Playlists,
+                2 => LibraryTab::History,
+                3 => LibraryTab::Offline,
+                _ => LibraryTab::Local,
+            };
+            hub.archive_open = false;
+            hub.library_tab = tab;
+            match tab {
+                LibraryTab::History if hub.history.is_empty() => hub.load_history(),
+                LibraryTab::Offline => hub.reload_offline_list(),
+                LibraryTab::Local => hub.rescan_local_tracks(),
+                _ => {}
+            }
+        }
+    }
+    if hub.archive_open {
+        ui.add_space(14.0);
+        let list = hub.archive.clone().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(txt_bold(
+                format!("{} ({})", loc("Reposted tracks", "Репосты треков"), list.len()),
+                20.0,
                 vis.text_primary,
-                vis.text_secondary,
+            ));
+            if hub.archive_loading {
+                ui.spinner();
+            } else if pill_btn(
+                ui,
+                "arch_ref",
+                loc("Refresh", "Обновить"),
+                Some(Icon::Refresh),
+                Vec2::new(108.0, 30.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                vis.text_primary,
+                None,
+                15.0,
             )
             .clicked()
             {
-                hub.archive_open = false;
-                hub.library_tab = tab;
-                match tab {
-                    LibraryTab::History if hub.history.is_empty() => hub.load_history(),
-                    LibraryTab::Offline => hub.reload_offline_list(),
-                    LibraryTab::Local => hub.rescan_local_tracks(),
-                    _ => {}
-                }
+                hub.load_archive();
             }
-        }
-        if ui.selectable_label(hub.archive_open,loc("My reposts","Мои репосты")).clicked() {
-            hub.archive_open = true;
-            hub.play_all_pending = None;
-            if hub.archive.is_none() { hub.load_archive(); }
-        }
-    });
-    if hub.archive_open {
-        let list = hub.archive.clone().unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} · {}",loc("Reposted tracks","Репосты треков"),list.len()));
-            if hub.archive_loading { ui.spinner(); }
-            else if ui.button(loc("Refresh","Обновить")).clicked() { hub.load_archive(); }
-            if !list.is_empty() && ui.button(loc("Play all","Слушать всё")).clicked() {
-                audio.play_queue(list.as_ref().clone(),0);
+            if !list.is_empty()
+                && pill_btn(
+                    ui,
+                    "arch_play_all",
+                    loc("Play all", "Слушать всё"),
+                    Some(Icon::Play),
+                    Vec2::new(124.0, 30.0),
+                    Color32::from_rgb(245, 246, 250),
+                    Color32::from_rgb(228, 230, 236),
+                    Color32::from_rgb(13, 15, 20),
+                    None,
+                    15.0,
+                )
+                .clicked()
+            {
+                audio.play_queue(list.as_ref().clone(), 0);
             }
         });
-        ScrollArea::vertical().id_salt("my_reposts").show(ui,|ui| {
+        ui.add_space(12.0);
+        ScrollArea::vertical().id_salt("my_reposts").show(ui, |ui| {
             let sets = hub.archive_sets.clone();
             if !sets.is_empty() {
-                ui.collapsing(format!("{} · {}",loc("Playlists","Плейлисты"),sets.len()), |ui| {
-                    for pl in sets.iter() {
-                        if ui.link(&pl.title).clicked() { hub.open_playlist_ref(pl); }
-                    }
-                });
+                ui.label(txt_semi(
+                    format!("{} ({})", loc("Playlists", "Плейлисты"), sets.len()),
+                    16.0,
+                    vis.text_primary,
+                ));
+                ui.add_space(8.0);
+                draw_borderless_playlist_row(ui, 8801, &sets, hub, images, vis);
+                ui.add_space(18.0);
             }
-            draw_track_collection(ui,&list,hub,audio,snap,images,vis)
+            draw_track_collection(ui, &list, hub, audio, snap, images, vis);
+            ui.add_space(120.0);
         });
         return;
     }
-    let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-    ui.painter()
-        .rect_filled(sep_rect, CornerRadius::ZERO, vis.card_stroke);
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -79,55 +152,99 @@ pub(super) fn render_library_page(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(txt_bold(
                         format!("{} ({})", loc("Liked Tracks", "Лайкнутые треки"), hub.likes.len()),
-                        19.0,
+                        22.0,
                         vis.text_primary,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if hub.play_all_pending.is_some() {
-                            if ui.button(loc("Cancel", "Отмена")).clicked() {
+                            if pill_btn(
+                                ui,
+                                "likes_cancel_all",
+                                loc("Cancel", "Отмена"),
+                                Some(Icon::Close),
+                                Vec2::new(96.0, 32.0),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                                vis.text_primary,
+                                None,
+                                16.0,
+                            )
+                            .clicked()
+                            {
                                 hub.play_all_pending = None;
                             }
                             ui.spinner();
-                        } else if !hub.likes.is_empty() && ui.button(loc("Play all", "Слушать всё")).clicked() {
+                        } else if !hub.likes.is_empty()
+                            && pill_btn(
+                                ui,
+                                "likes_play_all",
+                                loc("Play all", "Слушать всё"),
+                                Some(Icon::Play),
+                                Vec2::new(132.0, 32.0),
+                                Color32::from_rgb(245, 246, 250),
+                                Color32::from_rgb(228, 230, 236),
+                                Color32::from_rgb(13, 15, 20),
+                                None,
+                                16.0,
+                            )
+                            .clicked()
+                        {
                             hub.play_all_pending = Some((audio.radio_generation(), hub.likes_filter_query.clone(), hub.likes_sort));
                             hub.tick_play_all(audio);
                         }
                     });
                 });
 
-                // Мгновенный поиск и сортировка ВНУТРИ своих лайков!
-                ui.add_space(10.0);
+                // Calm rounded filter bar + subtle smoked-glass sort pills (no blinding solid white box!)
+                ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut hub.likes_filter_query)
-                            .desired_width(240.0)
-                            .hint_text(loc("Filter in likes (title, artist, genre)...", "Поиск в лайках (трек, артист, жанр)...")),
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    sc_search_box(
+                        ui,
+                        &mut hub.likes_filter_query,
+                        loc("Filter in likes...", "Поиск в лайках..."),
+                        250.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                        vis.text_primary,
+                        vis.text_secondary,
+                        16.0,
                     );
-                    for (mode, lbl) in [
-                        (TrackSortMode::Newest, loc("Newest", "Новые")),
-                        (TrackSortMode::Oldest, loc("Oldest", "Старые")),
-                        (TrackSortMode::Title, loc("A–Z", "Название")),
-                        (TrackSortMode::Artist, loc("Artist", "Артист")),
-                        (TrackSortMode::Duration, loc("Length", "Длительность")),
-                    ] {
-                        let act = hub.likes_sort == mode;
-                        let bg = if act { Color32::WHITE } else { vis.surface_btn };
-                        if pill_btn(
-                            ui,
-                            ("lk_sort", mode as u8),
-                            lbl,
-                            None,
-                            Vec2::new(66.0, 26.0),
-                            bg,
-                            vis.surface_hover,
-                            if act { contrast_fg(bg) } else { vis.text_primary },
-                            None,
-                            13.0,
-                        )
-                        .clicked()
-                        {
-                            hub.likes_sort = mode;
-                        }
+                    let modes = [
+                        TrackSortMode::Newest,
+                        TrackSortMode::Oldest,
+                        TrackSortMode::Title,
+                        TrackSortMode::Artist,
+                        TrackSortMode::Duration,
+                    ];
+                    let labels = [
+                        loc("Newest", "Новые"),
+                        loc("Oldest", "Старые"),
+                        loc("A–Z", "Название"),
+                        loc("Artist", "Артист"),
+                        loc("Length", "Длительность"),
+                    ];
+                    let cur = modes.iter().position(|m| *m == hub.likes_sort);
+                    let sort_w = 408.0_f32.min(ui.available_width().max(260.0));
+                    let sort_rect = ui.allocate_exact_size(Vec2::new(sort_w, 32.0), Sense::hover()).0;
+                    ui.painter().rect_filled(
+                        sort_rect,
+                        CornerRadius::same(16),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                    );
+                    let (sc, _) = crate::kit::liquid_sliding_pill_bar(
+                        ui,
+                        "likes_sort_slide",
+                        sort_rect.shrink2(Vec2::new(3.0, 3.0)),
+                        &labels,
+                        cur,
+                        12.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                        Color32::WHITE,
+                        Color32::from_rgba_unmultiplied(208, 212, 224, 190),
+                        true,
+                    );
+                    if let Some(i) = sc {
+                        hub.likes_sort = modes[i];
                     }
                 });
 
@@ -577,22 +694,42 @@ pub(super) fn render_search_page(
                     .unwrap_or_default()
             });
             ui.horizontal_wrapped(|ui| {
-                for (idx, title) in [
+                let cats = [
                     loc("All", "Всё"),
                     loc("Tracks", "Треки"),
                     loc("Artists", "Исполнители"),
                     loc("Playlists", "Плейлисты"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    ui.selectable_value(&mut category, idx, title);
+                ];
+                let cat_w = 344.0_f32.min(ui.available_width().max(240.0));
+                let cat_r = ui.allocate_exact_size(Vec2::new(cat_w, 34.0), Sense::hover()).0;
+                ui.painter().rect_filled(
+                    cat_r,
+                    CornerRadius::same(17),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                );
+                let (cc, _) = crate::kit::liquid_sliding_pill_bar(
+                    ui,
+                    "srch_cat_slide",
+                    cat_r.shrink2(Vec2::new(3.0, 3.0)),
+                    &cats,
+                    Some(category),
+                    12.5,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                    Color32::WHITE,
+                    Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                    true,
+                );
+                if let Some(i) = cc {
+                    category = i;
                 }
                 if category <= 1 {
-                    ui.checkbox(
-                        &mut playable_only,
+                    ui.add_space(12.0);
+                    crate::kit::toggle_switch(ui, "srch_full_only", &mut playable_only, Color32::from_rgb(245, 246, 250));
+                    ui.label(txt_reg(
                         loc("Full tracks only", "Только полные треки"),
-                    );
+                        12.5,
+                        vis.text_secondary,
+                    ));
                 }
             });
             ui.ctx()

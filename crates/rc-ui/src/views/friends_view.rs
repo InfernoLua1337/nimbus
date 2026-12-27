@@ -5,7 +5,7 @@ use crate::images::ImageStore;
 use crate::kit::{contrast_fg, icon_btn, pill_btn};
 use crate::state::DataHub;
 use crate::widgets::{draw_artwork, format_time_ms};
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Ui, Vec2};
 use rc_audio::AudioEngine;
 use rc_core::UserProfile;
 use std::sync::Arc;
@@ -53,53 +53,50 @@ pub fn render_friends_page(
         }
     });
 
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        let tabs = [
-            format!(
-                "{} ({})",
-                loc("Mutual Friends", "Взаимные друзья"),
-                hub.social.mutual_friends.len()
-            ),
-            format!(
-                "{} ({})",
-                loc("Following", "Подписки"),
-                hub.social.followings.len()
-            ),
-            format!(
-                "{} ({})",
-                loc("Followers", "Подписчики"),
-                hub.social.followers.len()
-            ),
-        ];
-        for (i, lbl) in tabs.iter().enumerate() {
-            let act = tab_idx == i;
-            let bg = if act { Color32::WHITE } else { surface };
-            if pill_btn(
-                ui,
-                ("fr_tab", i),
-                lbl,
-                None,
-                Vec2::new(136.0, 30.0),
-                bg,
-                if act {
-                    Color32::from_rgb(232, 232, 238)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-                },
-                if act { contrast_fg(bg) } else { text_primary },
-                Some(border),
-                15.0,
-            )
-            .clicked()
-            {
-                tab_idx = i;
-                ui.data_mut(|d| d.insert_temp(tab_id, tab_idx));
-            }
-        }
-    });
+    ui.add_space(12.0);
+    let tabs = [
+        format!(
+            "{} ({})",
+            loc("Mutual", "Взаимные"),
+            hub.social.mutual_friends.len()
+        ),
+        format!(
+            "{} ({})",
+            loc("Following", "Подписки"),
+            hub.social.followings.len()
+        ),
+        format!(
+            "{} ({})",
+            loc("Followers", "Подписчики"),
+            hub.social.followers.len()
+        ),
+    ];
+    let tab_refs: Vec<&str> = tabs.iter().map(|s| s.as_str()).collect();
+    let tab_w = ui.available_width().min(440.0);
+    let tab_r = ui.allocate_exact_size(Vec2::new(tab_w, 36.0), egui::Sense::hover()).0;
+    ui.painter().rect_filled(
+        tab_r,
+        CornerRadius::same(18),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+    );
+    let (fr_clicked, _) = crate::kit::liquid_sliding_pill_bar(
+        ui,
+        "friends_top_slide",
+        tab_r.shrink2(Vec2::new(3.0, 3.0)),
+        &tab_refs,
+        Some(tab_idx),
+        12.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+        Color32::WHITE,
+        Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+        true,
+    );
+    if let Some(i) = fr_clicked {
+        tab_idx = i;
+        ui.data_mut(|d| d.insert_temp(tab_id, tab_idx));
+    }
 
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     if hub.loading_social {
         ui.horizontal(|ui| {
@@ -125,13 +122,13 @@ pub fn render_friends_page(
     let avail_w = ui.available_width().max(560.0);
     let left_w = (avail_w * 0.48).max(280.0);
     let right_w = (avail_w - left_w - 16.0).max(260.0);
+    let _ = (border, surface);
 
     ui.horizontal_top(|ui| {
-        // Левая колонка: список друзей / подписок
+        // Borderless calm translucent surface column (zero wireframe card cage!)
         Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(16))
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+            .corner_radius(CornerRadius::same(18))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -236,9 +233,8 @@ pub fn render_friends_page(
 
         // Правая колонка: «Что слушает друг» (последние лайки и релизы выбранного друга)
         Frame::new()
-            .fill(surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(16))
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+            .corner_radius(CornerRadius::same(18))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.vertical(|ui| {

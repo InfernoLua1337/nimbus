@@ -183,14 +183,14 @@ impl RustsoundApp {
                         0x00A1_7A0E_0008,
                         20.0,
                         accent,
-                        0.28,
+                        0.48,
                     );
-                    lp.blur_amount = 0.72;
-                    lp.refraction = 1.48;
-                    lp.dispersion = 1.02;
-                    lp.bevel_px = 20.0;
-                    lp.rim_intensity = 1.08;
-                    lp.saturation = 1.38;
+                    lp.blur_amount = 0.78;
+                    lp.refraction = 0.90;
+                    lp.dispersion = 0.25;
+                    lp.bevel_px = 16.0;
+                    lp.rim_intensity = 0.95;
+                    lp.saturation = 0.80;
                     lp.hover_t = pill_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, hdr_ui.painter(), pill_rect, lp);
 
@@ -236,12 +236,13 @@ impl RustsoundApp {
                         0x00A1_7A0E_000A,
                         16.0,
                         accent,
-                        0.30,
+                        0.48,
                     );
                     bf_lp.bevel_px = 14.0;
-                    bf_lp.refraction = 1.25;
-                    bf_lp.dispersion = 0.85;
-                    bf_lp.rim_intensity = 1.02;
+                    bf_lp.refraction = 0.85;
+                    bf_lp.dispersion = 0.22;
+                    bf_lp.rim_intensity = 0.92;
+                    bf_lp.saturation = 0.80;
                     bf_lp.hover_t = bf_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), bf_rect, bf_lp);
                     // Subtle center hairline divider inside Back/Forward capsule
@@ -554,14 +555,15 @@ impl RustsoundApp {
                                 0x00A1_7A0E_0010,
                                 bar_radius,
                                 accent,
-                                0.28,
+                                0.62,
                             );
-                            lp.blur_amount = 0.72;
-                            lp.refraction = 1.62;
-                            lp.dispersion = 1.12;
-                            lp.bevel_px = 26.0;
-                            lp.rim_intensity = 1.12;
-                            lp.saturation = 1.42;
+                            lp.blur_amount = 0.82;
+                            lp.refraction = 0.95;
+                            lp.dispersion = 0.28;
+                            lp.bevel_px = 20.0;
+                            lp.rim_intensity = 0.98;
+                            // High frosted interior opacity keeps scrolling text from colliding with player UI!
+                            lp.saturation = 0.90;
                             lp.hover_t = dock_hov;
                             crate::gpu_glass::paint_liquid_glass_rect(
                                 ctx,

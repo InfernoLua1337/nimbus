@@ -157,8 +157,19 @@ pub fn render_stats_page(
                 }
             });
 
-            if ui
-                .add_enabled(ready, egui::Button::new(loc("Export CSV", "Экспорт CSV")))
+            if ready
+                && pill_btn(
+                    ui,
+                    "stats_export_csv",
+                    loc("Export CSV", "Экспорт CSV"),
+                    None,
+                    Vec2::new(124.0, 32.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                    text_primary,
+                    None,
+                    16.0,
+                )
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("rustsound_stats.csv")
@@ -175,46 +186,38 @@ pub fn render_stats_page(
                 ui.label(txt_reg(msg, 12.0, brand_hi));
             }
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             let tabs = [
                 tr("stats.month"),
                 tr("stats.prev_month"),
                 tr("stats.year"),
                 tr("stats.all_time"),
-                loc("Last 7 days", "Последние 7 дней").to_string(),
+                loc("Last 7 days", "7 дней").to_string(),
             ];
-            ui.horizontal_wrapped(|ui| {
-                for (i, label) in tabs.iter().enumerate() {
-                    let active = st.period_idx == i;
-                    let bg = if active { Color32::WHITE } else { surface };
-                    let fg = if active {
-                        contrast_fg(bg)
-                    } else {
-                        text_primary
-                    };
-                    if pill_btn(
-                        ui,
-                        format!("stat_tab_{i}"),
-                        label,
-                        None,
-                        Vec2::new(124.0, 30.0),
-                        bg,
-                        if active {
-                            Color32::from_rgb(232, 232, 238)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-                        },
-                        fg,
-                        Some(border),
-                        15.0,
-                    )
-                    .clicked()
-                    {
-                        st.period_idx = i;
-                        st.refresh_if_needed(storage, true);
-                    }
-                }
-            });
+            let tab_refs: Vec<&str> = tabs.iter().map(|s| s.as_str()).collect();
+            let bar_w = ui.available_width().min(540.0);
+            let bar_r = ui.allocate_exact_size(Vec2::new(bar_w, 36.0), egui::Sense::hover()).0;
+            ui.painter().rect_filled(
+                bar_r,
+                CornerRadius::same(18),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            );
+            let (st_clicked, _) = crate::kit::liquid_sliding_pill_bar(
+                ui,
+                "stats_period_slide",
+                bar_r.shrink2(Vec2::new(3.0, 3.0)),
+                &tab_refs,
+                Some(st.period_idx),
+                12.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                Color32::WHITE,
+                Color32::from_rgba_unmultiplied(210, 214, 226, 195),
+                true,
+            );
+            if let Some(i) = st_clicked {
+                st.period_idx = i;
+                st.refresh_if_needed(storage, true);
+            }
             if st.cached_period != Some(st.active_period()) {
                 ui.spinner();
                 ui.label(loc(

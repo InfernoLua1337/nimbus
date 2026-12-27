@@ -451,9 +451,9 @@ pub fn liquid_sliding_pill_bar(
 
     let mut need_repaint = false;
     if animate {
-        // Underdamped spring physics (Apple fluid tab indicator feel!)
-        let k = 420.0_f32;
-        let damp = 28.0_f32;
+        // Critically damped buttery Apple spring (smooth crisp deceleration, ZERO jittery wobble/stretch!).
+        let k = 320.0_f32;
+        let damp = 35.8_f32; // ~ 2 * sqrt(320) -> true critical damping!
         let ax = (target.left() - st.x) * k - st.vx * damp;
         let aw = (target.width() - st.w) * k - st.vw * damp;
         st.vx += ax * dt;
@@ -462,10 +462,10 @@ pub fn liquid_sliding_pill_bar(
         st.w = (st.w + st.vw * dt).max(16.0);
 
         // Snap cleanly once settled so idle CPU stays at 0%!
-        if (target.left() - st.x).abs() < 0.25
-            && (target.width() - st.w).abs() < 0.25
-            && st.vx.abs() < 2.0
-            && st.vw.abs() < 2.0
+        if (target.left() - st.x).abs() < 0.2
+            && (target.width() - st.w).abs() < 0.2
+            && st.vx.abs() < 1.5
+            && st.vw.abs() < 1.5
         {
             st.x = target.left();
             st.w = target.width();
@@ -530,19 +530,19 @@ pub fn liquid_sliding_pill_bar(
         );
     }
 
-    // 2. Active Liquid Glass sliding droplet with subtle velocity stretch + top specular arc!
-    let stretch = (st.vx.abs() * 0.012).clamp(0.0, 14.0);
-    let draw_left = (st.x - stretch * 0.5).max(rect.left());
-    let draw_right = (st.x + st.w + stretch * 0.5).min(rect.right());
-    let drop_rect = Rect::from_min_max(Pos2::new(draw_left, rect.top()), Pos2::new(draw_right, rect.bottom()));
+    // 2. Active crisp gliding capsule (no unnatural stretching deformation!).
+    let drop_rect = Rect::from_min_size(
+        Pos2::new(st.x.clamp(rect.left(), (rect.right() - st.w).max(rect.left())), rect.top()),
+        Vec2::new(st.w.min(rect.width()), rect.height()),
+    );
     let drop_cr = CornerRadius::same((drop_rect.height() * 0.5) as u8);
     if safe_active.is_some() {
         p.rect_filled(drop_rect, drop_cr, active_fill);
-        // Crisp razor-thin crystal highlight along the top curve of the sliding droplet.
+        // Subtle 0.8px hairline rim highlight.
         p.rect_stroke(
             drop_rect,
             drop_cr,
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
             StrokeKind::Inside,
         );
     }
