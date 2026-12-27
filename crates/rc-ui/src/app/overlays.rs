@@ -50,13 +50,21 @@ impl RustsoundApp {
                     ui.set_opacity(lyrics_t.clamp(0.0, 1.0));
                     ui.set_width(w);
                     ui.set_max_height(h);
+                    let lyr_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(w, h));
+                    crate::gpu_glass::paint_liquid_glass_rect(
+                        ctx,
+                        ui.painter(),
+                        lyr_rect,
+                        crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_0030,
+                            18.0,
+                            accent,
+                            0.62,
+                        ),
+                    );
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(15, 16, 20, 250))
-                        .stroke(Stroke::new(
-                            1.0,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                        ))
-                        .corner_radius(CornerRadius::same(16))
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::symmetric(20, 14))
                         .show(ui, |ui| {
                             ui.set_min_height((h - 28.0).max(240.0));

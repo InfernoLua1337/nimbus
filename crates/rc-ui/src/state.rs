@@ -3443,6 +3443,12 @@ impl DataHub {
                 self.likes.insert(0, track.clone());
             }
             self.likes_revision = self.likes_revision.wrapping_add(1);
+            if let Some(ref ctx) = *self.repaint_ctx.read() {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique("rc_like_pulse_at"), Instant::now());
+                });
+                crate::anim::request_paced_repaint(ctx);
+            }
             None
         } else {
             let r = self

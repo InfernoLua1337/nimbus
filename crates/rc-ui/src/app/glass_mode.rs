@@ -62,8 +62,9 @@ impl RustsoundApp {
         }
 
         if !self.hub.prefs.transparent_window || self.glass_layout.background_mode != GlassBackgroundMode::TransparentDesktop {
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(body_rect,0.0,Color32::from_rgb(16,18,23));
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(body_rect,0.0,Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]));
         }
+        let mut drew_custom_wallpaper = false;
         if self.glass_layout.background_mode == GlassBackgroundMode::Wallpaper {
             let allow_wallpaper = self.hub.prefs.performance_profile != PerformanceProfile::UltraLite;
             let live_paused = gm_active || self.game_mode.is_battery_saver_active()
@@ -98,19 +99,19 @@ impl RustsoundApp {
                     let background = ctx.layer_painter(egui::LayerId::background());
                     background.image(texture.id(), body_rect, uv, Color32::from_gray(148));
                     background.rect_filled(body_rect, 0.0, Color32::from_black_alpha(54));
+                    drew_custom_wallpaper = true;
                 }
-            } else if !gm_active
-                && !self.hub.prefs.performance_profile.is_lite()
-                && s.widgets.show_ambient_glow
-            {
-                self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
-            } else if !floating_strip {
-                ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                    body_rect,
-                    0.0,
-                    Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]),
-                );
             }
+        }
+        // Always paint the Dual Kawase + Yandex Music ambient aura behind Glass Studio panels
+        // when no static/video wallpaper overrides it.
+        if !drew_custom_wallpaper
+            && self.glass_layout.background_mode != GlassBackgroundMode::TransparentDesktop
+            && !gm_active
+            && !self.hub.prefs.performance_profile.is_lite()
+            && s.widgets.show_ambient_glow
+        {
+            self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
         }
 
         // 2. Frosted 40px Glass Top Header
@@ -419,9 +420,22 @@ impl RustsoundApp {
                             };
 
                             ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
+                                if self.glass_gpu_enabled {
+                                    crate::gpu_glass::paint_liquid_glass_rect(
+                                        ctx,
+                                        ui.painter(),
+                                        cap_rect,
+                                        crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                                            0x00A1_7A0E_0010,
+                                            capsule_r as f32,
+                                            accent,
+                                            (cap_fill.a() as f32 / 255.0).clamp(0.28, 0.72),
+                                        ),
+                                    );
+                                }
                                 let frame_resp = Frame::new()
-                                    .fill(cap_fill)
-                                    .stroke(cap_stroke)
+                                    .fill(if self.glass_gpu_enabled { Color32::TRANSPARENT } else { cap_fill })
+                                    .stroke(if show_edit { cap_stroke } else if self.glass_gpu_enabled { Stroke::NONE } else { cap_stroke })
                                     .corner_radius(CornerRadius::same(capsule_r))
                                     .shadow(card_shadow)
                                     .inner_margin(Margin::symmetric(14, 6))
@@ -626,10 +640,29 @@ impl RustsoundApp {
                     .show_separator_line(false)
                     .frame(Frame::NONE)
                     .show(root_ui, |ui| {
+                        let dock_rect = Rect::from_min_max(
+                            Pos2::new(ui.max_rect().left() + sidebar_inset as f32, ui.max_rect().top() + 10.0),
+                            Pos2::new(ui.max_rect().right() - 8.0, ui.max_rect().bottom() - 10.0),
+                        );
+                        if self.glass_gpu_enabled {
+                            crate::gpu_glass::paint_liquid_glass_rect(
+                                ctx,
+                                ui.painter(),
+                                dock_rect,
+                                crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                                    0x00A1_7A0E_0020,
+                                    dock_radius as f32,
+                                    accent,
+                                    (dock_bg.a() as f32 / 255.0).clamp(0.28, 0.72),
+                                ),
+                            );
+                        }
                         let resp = Frame::new()
-                            .fill(dock_bg)
+                            .fill(if self.glass_gpu_enabled { Color32::TRANSPARENT } else { dock_bg })
                             .stroke(if show_edit {
                                 edit_stroke
+                            } else if self.glass_gpu_enabled {
+                                Stroke::NONE
                             } else {
                                 Stroke::new(1.0, card_stroke)
                             })
