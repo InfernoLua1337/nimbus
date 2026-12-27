@@ -174,15 +174,17 @@ impl QueueState {
     }
 
     pub fn trim_front(&mut self, count: usize) {
-        if count == 0 || count >= self.entries.len() {
+        // Never evict the currently playing track.
+        let safe_count = count.min(self.current_index);
+        if safe_count == 0 || safe_count >= self.entries.len() {
             return;
         }
         let removed: HashSet<u64> = self
             .entries
-            .drain(..count)
+            .drain(..safe_count)
             .map(|e| e.entry_id)
             .collect();
-        self.current_index = self.current_index.saturating_sub(count);
+        self.current_index = self.current_index.saturating_sub(safe_count);
         self.shuffle_played_entries.retain(|id| !removed.contains(id));
         self.shuffle_history.retain(|id| !removed.contains(id));
         self.priority_next.retain(|id| !removed.contains(id));

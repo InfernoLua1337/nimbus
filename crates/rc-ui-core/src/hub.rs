@@ -682,7 +682,7 @@ impl CoreHub {
                 }
             }
             CoreMsg::LiveSearchLoaded(seq, q, res) => {
-                if seq == self.live_search_seq || self.search_query.trim() == q {
+                if seq == self.live_search_seq && self.search_query.trim() == q {
                     self.live_search_loading = false;
                     if let Ok(sr) = res {
                         self.live_search_results = sr;
@@ -1097,6 +1097,10 @@ impl CoreHub {
         if let Some(t) = self.login_task.take() {
             t.abort();
         }
+        self.pending_session_reverify_at = None;
+        self.session_reverify_attempts = 0;
+        self.session_unauthorized_attempts = 0;
+        self.token_input.clear();
         let error = self
             .api
             .logout()
@@ -1111,17 +1115,56 @@ impl CoreHub {
         };
         self.inbox_rx = rx;
         self.home_shelves.clear();
+        self.home_error = None;
         self.stream_items.clear();
+        self.stream_next_href = None;
         self.likes.clear();
+        self.likes_next_href = None;
         self.likes_revision = self.likes_revision.wrapping_add(1);
         self.likes_filter_cache = None;
         self.playlists.clear();
         self.playlist_create_pending = false;
+        self.add_to_playlist_track = None;
+        self.history.clear();
+        self.history_arc = Arc::new(Vec::new());
         self.liked_ids.clear();
         self.followed_ids.clear();
         self.reposted_ids.clear();
         self.social_pending.clear();
         self.last_failed_like = None;
+        self.social = SocialOverview::default();
+        self.selected_friend = None;
+        self.friend_activity.clear();
+        self.reels_tracks.clear();
+        self.reels_index = 0;
+        self.waveforms.clear();
+        self.waveforms_pending.clear();
+        self.comments.clear();
+        self.comments_pending.clear();
+        self.comment_draft.clear();
+        self.lyrics_track_id = 0;
+        self.current_lyrics = None;
+        self.lyrics_loading = false;
+        self.search_results = SearchResults::default();
+        self.live_search_results = SearchResults::default();
+        self.recent_searches.clear();
+        self.import_running = false;
+        self.import_error = None;
+        self.import_review = None;
+        self.import_lookup = None;
+        self.import_retry_queue.clear();
+        self.toasts.clear();
+        self.loading_home = false;
+        self.loading_stream = false;
+        self.loading_likes = false;
+        self.loading_playlists = false;
+        self.loading_history = false;
+        self.loading_search = false;
+        self.loading_artist = false;
+        self.loading_playlist_detail = false;
+        self.loading_social = false;
+        self.loading_friend_activity = false;
+        self.loading_reels = false;
         self.nav_back.clear();
         self.nav_forward.clear();
         self.current_track_detail = None;
@@ -1166,7 +1209,7 @@ impl CoreHub {
         self.rt.spawn(async move {
             let cfg_db = cfg.clone();
             let res = tokio::task::spawn_blocking(move || {
-                storage.set_json("net_config", &cfg_db)?;
+                storage.set_protected_json("net_config", &cfg_db)?;
                 net.update_config(cfg_db);
                 Ok::<(), anyhow::Error>(())
             })
@@ -1594,7 +1637,13 @@ impl CoreHub {
         if q.is_empty() {
             return;
         }
-        if q.starts_with("http://") || q.starts_with("https://") || q.starts_with("soundcloud.com/") {
+        let low = q.to_ascii_lowercase();
+        if rc_core::ipc::is_soundcloud_url(&q)
+            || low.starts_with("soundcloud.com/")
+            || low.starts_with("www.soundcloud.com/")
+            || low.starts_with("m.soundcloud.com/")
+            || low.starts_with("on.soundcloud.com/")
+        {
             self.loading_search = true;
             let api = self.api.clone();
             let inbox = self.inbox.clone();

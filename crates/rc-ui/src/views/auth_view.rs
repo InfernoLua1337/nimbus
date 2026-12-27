@@ -284,13 +284,9 @@ fn subtle_action_pill(
     resp
 }
 
-/// Экран входа 1-в-1 к официальному окну SoundCloud + автоподхват с браузера, вход по куки и настройка обхода.
+/// Экран входа 1-в-1 к официальному окну SoundCloud + явный подхват с браузера, вход по куки и настройка обхода.
 pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
-    // Автоматический подхват аккаунта из браузера при первом показе экрана входа.
-    if matches!(hub.auth, AuthPhase::Required { error: None }) {
-        hub.maybe_auto_pickup_browser_account();
-    }
-
+    // Профили установленных браузеров не сканируются автоматически — только по явному нажатию кнопки ниже.
     let avail = ui.available_size();
     let card_inner_w = (avail.x - 84.0).clamp(280.0, 386.0);
     let muted = Color32::from_rgb(164, 166, 174);

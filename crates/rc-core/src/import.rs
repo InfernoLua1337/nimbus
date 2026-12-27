@@ -354,14 +354,7 @@ pub async fn match_playlist(
                 Ok(Ok(candidates)) => (candidates, false),
                 _ => (Vec::new(), true),
             };
-            let selected = pick_best_soundcloud_match(&stub, &candidates)
-                .filter(|track| {
-                    normalize_cmp(&track.title) == normalize_cmp(&stub.title)
-                        && (stub.artist.is_empty()
-                            || normalize_cmp(track.user.display_name())
-                                == normalize_cmp(&stub.artist))
-                })
-                .map(|track| track.id);
+            let selected = pick_best_soundcloud_match(&stub, &candidates).map(|track| track.id);
             PlaylistImportRow {
                 query,
                 candidates,
@@ -535,9 +528,10 @@ fn collect_yandex_json_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
             continue;
         };
         if !title.is_empty() && !artist.is_empty() {
+            // `serde_json::Deserializer` has already decoded JSON escape sequences.
             out.push(ImportedTrackStub {
-                artist: unescape_basic(artist),
-                title: unescape_basic(&title),
+                artist: artist.to_string(),
+                title,
                 duration_secs: None,
                 url: None,
             });
@@ -617,10 +611,6 @@ fn extract_meta_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
             }
         }
     }
-}
-
-fn unescape_basic(s: &str) -> String {
-    s.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
 #[cfg(test)]

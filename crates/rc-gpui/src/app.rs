@@ -518,7 +518,9 @@ impl gpui::Render for RustsoundGpuiApp {
             self.startup_confirmed = true;
             self.perf.mark_first_frame();
             self.perf.mark_interactive_ready();
-            if let Ok(exe) = std::env::current_exe()
+            if !self.safe_mode
+                && !self.warp_mode
+                && let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
             {
                 rc_core::mark_startup_ok(dir);

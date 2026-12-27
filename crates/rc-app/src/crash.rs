@@ -26,7 +26,8 @@ pub fn install_crash_hook() {
             bt
         );
         let _ = std::fs::write(&path, report);
-        eprintln!("Rustsound panic at {loc}; see local crash report.");
+        // Never write to stderr inside the panic hook: GUI launches can inherit a closed
+        // stderr pipe, which would trigger a double-panic abort and bypass `--safe` recovery.
     }));
 }
 
@@ -46,9 +47,9 @@ fn detect_crash_dir() -> PathBuf {
 }
 
 fn chrono_timestamp() -> String {
-    let secs = std::time::SystemTime::now()
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{secs}")
+    format!("{nanos}_{}", std::process::id())
 }

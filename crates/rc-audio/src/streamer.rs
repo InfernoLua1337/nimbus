@@ -223,7 +223,11 @@ impl TrackAudioBuffer {
         {
             let mut analyzer = self.loudness.lock();
             analyzer.feed_stereo_interleaved(pcm);
-            if let Some(lufs) = analyzer.integrated_lufs() {
+            // Amortize O(N) ITU-R BS.1770-4 gated pass instead of running on every 0.34s write.
+            if (self.highest_frame.load(Ordering::Relaxed) % (CHUNK_FRAMES * 16) < CHUNK_FRAMES
+                || self.measured_lufs_bits.load(Ordering::Relaxed) == 0)
+                && let Some(lufs) = analyzer.integrated_lufs()
+            {
                 self.measured_lufs_bits
                     .store(lufs.to_bits(), Ordering::Release);
                 self.measured_peak_bits
@@ -429,8 +433,9 @@ impl TrackAudioBuffer {
         let fully = self.fully_loaded.load(Ordering::Acquire);
         let total = self.total_frames();
         let frames = ((max_secs.max(1.0) * self.sample_rate as f64) as usize).min(total);
-        let mut spool = self.spool.lock();
-        let Some(file) = spool.file.as_mut() else {
+        // Open a separate read-only handle so we never hold `self.spool.lock()` across disk I/O.
+        let path = self.spool.lock().path.clone();
+        let Ok(mut file) = File::open(path) else {
             return (Vec::new(), false);
         };
         if file.seek(SeekFrom::Start(0)).is_err() {
@@ -615,13 +620,46 @@ pub struct ParsedHlsPlaylist {
     pub end_list: bool,
 }
 
+fn is_disallowed_hls_ip(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let clean = host.trim_matches(['[', ']']);
+    let Ok(ip) = clean.parse::<std::net::IpAddr>() else {
+        return clean.eq_ignore_ascii_case("localhost");
+    };
+    #[cfg(test)]
+    if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn hls_resource_url(base: &Url, raw: &str) -> Result<String> {
     let url = base
         .join(raw.trim().trim_matches('"'))
         .context("Invalid HLS resource URL")?;
     anyhow::ensure!(
-        is_allowed_hls_scheme(&url) && url.username().is_empty() && url.password().is_none(),
-        "HLS resource must use HTTPS"
+        is_allowed_hls_scheme(&url)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !is_disallowed_hls_ip(&url),
+        "HLS resource must use a public HTTPS endpoint"
     );
     Ok(url.into())
 }
@@ -659,6 +697,7 @@ fn hls_range(text: &str, previous_end: Option<u64>) -> Result<(u64, u64)> {
 }
 
 pub fn parse_m3u8_playlist(base_url: &str, m3u8_text: &str) -> Result<ParsedHlsPlaylist> {
+    let m3u8_text = m3u8_text.trim_start_matches('\u{feff}');
     let base = Url::parse(base_url).context("Invalid HLS playlist URL")?;
     anyhow::ensure!(
         m3u8_text
@@ -1319,6 +1358,7 @@ async fn load_hls_playlist(
             _ => {}
         }
         let text = r.text().map_err(|_| anyhow!("manifest: invalid UTF-8"))?;
+        let text = text.trim_start_matches('\u{feff}');
         anyhow::ensure!(
             text.trim_start().starts_with("#EXTM3U"),
             "manifest: invalid #EXTM3U header"
@@ -1676,10 +1716,10 @@ pub async fn download_track_offline(
                 Ok(initial) => initial,
                 Err(_) => {
                     let (fresh, hls, fresh_hint) = api
-                        .resolve_stream_candidates(&track, false)
+                        .resolve_fresh_stream_candidates(&track, false)
                         .await?
                         .into_iter()
-                        .next()
+                        .find(|(_, hls, hint)| *hls && hint == &ext_hint)
                         .ok_or_else(|| anyhow!("Нет доступного потока"))?;
                     anyhow::ensure!(hls && fresh_hint == ext_hint, "HLS stream format changed");
                     stream_url = fresh;
@@ -1715,7 +1755,7 @@ pub async fn download_track_offline(
                         Err(SegmentError::Expired(_)) if renewals < 3 => {
                             renewals += 1;
                             let (fresh_url, hls, fresh_hint) = api
-                                .resolve_stream_candidates(&track, false)
+                                .resolve_fresh_stream_candidates(&track, false)
                                 .await?
                                 .into_iter()
                                 .find(|(_, hls, hint)| *hls && hint == &ext_hint)
@@ -2030,49 +2070,125 @@ fn inject_mp4_metadata_atoms(raw: Vec<u8>, track: &Track, artwork: Option<&[u8]>
     out.extend_from_slice(&udta_box);
     out.extend_from_slice(&raw[m_off + m_size..]);
 
-    // If non-fragmented MP4 has `mdat` after `moov`, shift 32-bit `stco` offsets inside `moov` by `delta`
+    // If non-fragmented MP4 has `mdat` after `moov`, walk original `moov` container boxes ONLY
+    // (never scanning into appended `udta`/artwork bytes!) and shift `stco`/`co64` offsets by `delta`.
     if has_mdat_after_moov {
-        patch_mp4_stco_offsets(&mut out[m_off..m_off + new_m_size as usize], delta as u32);
+        patch_mp4_chunk_offsets_in_container(
+            &mut out[m_off + 8..m_off + m_size],
+            delta as u64,
+            0,
+        );
     }
     out
 }
 
-fn patch_mp4_stco_offsets(moov_slice: &mut [u8], delta: u32) {
-    let mut i = 8usize;
-    while i + 16 <= moov_slice.len() {
-        if &moov_slice[i + 4..i + 8] == b"stco" {
-            let size = u32::from_be_bytes([
-                moov_slice[i],
-                moov_slice[i + 1],
-                moov_slice[i + 2],
-                moov_slice[i + 3],
-            ]) as usize;
-            if size >= 16 && i + size <= moov_slice.len() {
-                let count = u32::from_be_bytes([
-                    moov_slice[i + 12],
-                    moov_slice[i + 13],
-                    moov_slice[i + 14],
-                    moov_slice[i + 15],
-                ]) as usize;
-                let mut pos = i + 16;
-                for _ in 0..count {
-                    if pos + 4 <= i + size {
-                        let old = u32::from_be_bytes([
-                            moov_slice[pos],
-                            moov_slice[pos + 1],
-                            moov_slice[pos + 2],
-                            moov_slice[pos + 3],
-                        ]);
-                        let updated = old.saturating_add(delta);
-                        moov_slice[pos..pos + 4].copy_from_slice(&updated.to_be_bytes());
-                        pos += 4;
-                    }
-                }
-                i += size;
-                continue;
+fn patch_mp4_chunk_offsets_in_container(slice: &mut [u8], delta: u64, depth: u8) {
+    if depth > 8 {
+        return;
+    }
+    let mut off = 0usize;
+    while off + 8 <= slice.len() {
+        let size32 = u32::from_be_bytes([
+            slice[off],
+            slice[off + 1],
+            slice[off + 2],
+            slice[off + 3],
+        ]) as usize;
+        let (hdr_len, box_size) = if size32 == 1 {
+            if off + 16 > slice.len() {
+                break;
             }
+            let sz64 = u64::from_be_bytes([
+                slice[off + 8],
+                slice[off + 9],
+                slice[off + 10],
+                slice[off + 11],
+                slice[off + 12],
+                slice[off + 13],
+                slice[off + 14],
+                slice[off + 15],
+            ]);
+            let Ok(sz) = usize::try_from(sz64) else {
+                break;
+            };
+            (16usize, sz)
+        } else if size32 == 0 {
+            (8usize, slice.len() - off)
+        } else {
+            (8usize, size32)
+        };
+        if box_size < hdr_len || off + box_size > slice.len() {
+            break;
         }
-        i += 1;
+        let kind: [u8; 4] = [
+            slice[off + 4],
+            slice[off + 5],
+            slice[off + 6],
+            slice[off + 7],
+        ];
+        match &kind {
+            b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                patch_mp4_chunk_offsets_in_container(
+                    &mut slice[off + hdr_len..off + box_size],
+                    delta,
+                    depth + 1,
+                );
+            }
+            b"stco" if box_size >= hdr_len + 8 => {
+                let count = u32::from_be_bytes([
+                    slice[off + hdr_len + 4],
+                    slice[off + hdr_len + 5],
+                    slice[off + hdr_len + 6],
+                    slice[off + hdr_len + 7],
+                ]) as usize;
+                let mut pos = off + hdr_len + 8;
+                let end = off + box_size;
+                for _ in 0..count {
+                    if pos + 4 > end {
+                        break;
+                    }
+                    let old = u32::from_be_bytes([
+                        slice[pos],
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                    ]);
+                    let updated = old.saturating_add(delta as u32);
+                    slice[pos..pos + 4].copy_from_slice(&updated.to_be_bytes());
+                    pos += 4;
+                }
+            }
+            b"co64" if box_size >= hdr_len + 8 => {
+                let count = u32::from_be_bytes([
+                    slice[off + hdr_len + 4],
+                    slice[off + hdr_len + 5],
+                    slice[off + hdr_len + 6],
+                    slice[off + hdr_len + 7],
+                ]) as usize;
+                let mut pos = off + hdr_len + 8;
+                let end = off + box_size;
+                for _ in 0..count {
+                    if pos + 8 > end {
+                        break;
+                    }
+                    let old = u64::from_be_bytes([
+                        slice[pos],
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                        slice[pos + 4],
+                        slice[pos + 5],
+                        slice[pos + 6],
+                        slice[pos + 7],
+                    ]);
+                    let updated = old.saturating_add(delta);
+                    slice[pos..pos + 8].copy_from_slice(&updated.to_be_bytes());
+                    pos += 8;
+                }
+            }
+            _ => {}
+        }
+        off += box_size;
     }
 }
 

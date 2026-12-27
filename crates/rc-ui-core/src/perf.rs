@@ -113,6 +113,7 @@ pub struct SupportReportContext {
 struct TelemetryInner {
     started_at: Instant,
     frame_times_ms: VecDeque<f32>,
+    total_frame_samples: u64,
     last_frame_instant: Option<Instant>,
     max_frame_ms: f32,
     hitches: VecDeque<HitchEvent>,
@@ -143,6 +144,7 @@ impl PerfTelemetry {
             inner: Arc::new(Mutex::new(TelemetryInner {
                 started_at: Instant::now(),
                 frame_times_ms: VecDeque::with_capacity(FRAME_HISTORY_CAP),
+                total_frame_samples: 0,
                 last_frame_instant: None,
                 max_frame_ms: 0.0,
                 hitches: VecDeque::with_capacity(HITCH_LOG_CAP),
@@ -237,10 +239,15 @@ impl PerfTelemetry {
         g.live.hitch_250_count = g.hitch_250_count;
         g.live.hitch_500_count = g.hitch_500_count;
 
-        let (p50, p95, p99) = compute_percentiles(&g.frame_times_ms);
-        g.live.p50_frame_ms = p50;
-        g.live.p95_frame_ms = p95;
-        g.live.p99_frame_ms = p99;
+        g.total_frame_samples = g.total_frame_samples.wrapping_add(1);
+        let should_recompute =
+            g.frame_times_ms.len() < 16 || g.total_frame_samples.is_multiple_of(8);
+        if should_recompute {
+            let (p50, p95, p99) = compute_percentiles(&g.frame_times_ms);
+            g.live.p50_frame_ms = p50;
+            g.live.p95_frame_ms = p95;
+            g.live.p99_frame_ms = p99;
+        }
     }
 
     pub fn record_sqlite_latency_ms(&self, ms: f32) {
@@ -460,20 +467,34 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
     for word in input.split_inclusive(|c: char| c.is_whitespace()) {
         let trimmed = word.trim_end();
         let trailing = &word[trimmed.len()..];
+        let lower_raw = trimmed.to_ascii_lowercase();
+        let lower_unquoted = lower_raw.trim_matches(['"', '\'', '{', '}', ',', '(', ')']);
         let scrubbed = if redact_next && !trimmed.is_empty() {
-            redact_next = false;
-            "<redacted>".to_string()
+            // `Authorization: Bearer <token>` and `Authorization: OAuth <token>` have two words after the header name.
+            if matches!(lower_unquoted, "bearer" | "oauth" | "basic") {
+                "<redacted>".to_string()
+            } else {
+                redact_next = false;
+                "<redacted>".to_string()
+            }
         } else {
-            let lower = trimmed.to_ascii_lowercase();
             if matches!(
-                lower.as_str(),
+                lower_unquoted,
                 "bearer"
                     | "oauth"
+                    | "basic"
                     | "cookie:"
                     | "set-cookie:"
                     | "authorization:"
+                    | "proxy-authorization:"
                     | "password:"
                     | "token:"
+                    | "oauth_token:"
+                    | "access_token:"
+                    | "refresh_token:"
+                    | "api_secret:"
+                    | "session_key:"
+                    | "client_secret:"
             ) {
                 redact_next = true;
             }
@@ -485,29 +506,8 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
     out
 }
 
-fn scrub_token_word(word: &str) -> String {
+fn scrub_user_path(word: &str) -> String {
     let lower = word.to_ascii_lowercase();
-
-    // Redact URLs with credentials or query strings (e.g., signed CDN links, proxy creds, oauth params)
-    if lower.contains("://") {
-        let mut s = word.to_string();
-        if let Some(scheme_end) = s.find("://") {
-            let rest = &s[scheme_end + 3..];
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            if let Some(at_pos) = rest[..authority_end].rfind('@') {
-                let prefix = &s[..scheme_end + 3];
-                let after_at = &rest[at_pos + 1..];
-                s = format!("{prefix}<redacted>@{after_at}");
-            }
-        }
-        if let Some(q) = s.find('?') {
-            s.truncate(q);
-            s.push_str("?<redacted>");
-        }
-        return s;
-    }
-
-    // Redact Windows / POSIX user profile paths (C:\Users\<name>\... or /Users/<name>/... or /home/<name>/...)
     if let Some(idx) = lower.find("\\users\\") {
         let start = idx + "\\users\\".len();
         let tail = &word[start..];
@@ -525,6 +525,38 @@ fn scrub_token_word(word: &str) -> String {
         let tail = &word[start..];
         let next_sep = tail.find('/').unwrap_or(tail.len());
         return format!("{}/home/<user>{}", &word[..idx], &tail[next_sep..]);
+    }
+    word.to_string()
+}
+
+fn scrub_token_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+
+    // Redact URLs with credentials, query strings, fragments, or local user paths
+    if lower.contains("://") {
+        let mut s = word.to_string();
+        if let Some(scheme_end) = s.find("://") {
+            let rest = &s[scheme_end + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if let Some(at_pos) = rest[..authority_end].rfind('@') {
+                let prefix = &s[..scheme_end + 3];
+                let after_at = &rest[at_pos + 1..];
+                s = format!("{prefix}<redacted>@{after_at}");
+            }
+        }
+        if let Some(q) = s.find('?') {
+            s.truncate(q);
+            s.push_str("?<redacted>");
+        } else if let Some(h) = s.find('#') {
+            s.truncate(h);
+            s.push_str("#<redacted>");
+        }
+        return scrub_user_path(&s);
+    }
+
+    let path_scrubbed = scrub_user_path(word);
+    if path_scrubbed != word {
+        return path_scrubbed;
     }
 
     // Redact key=value / key:value secret fields
@@ -554,8 +586,11 @@ fn scrub_token_word(word: &str) -> String {
         }
     }
 
-    // Redact SoundCloud OAuth-style tokens (e.g. `2-123456-78901234-abcdef...`)
-    if word.starts_with("2-") && word.len() > 20 && word.chars().filter(|&c| c == '-').count() >= 3
+    // Redact SoundCloud OAuth-style tokens (including quoted JSON strings like `"2-123456-..."`)
+    let stripped = word.trim_matches(['"', '\'', ',', ';', ')', ']', '}']);
+    if stripped.starts_with("2-")
+        && stripped.len() > 20
+        && stripped.chars().filter(|&c| c == '-').count() >= 3
     {
         return "<redacted-oauth>".to_string();
     }

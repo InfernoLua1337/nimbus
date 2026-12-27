@@ -55,8 +55,10 @@ pub fn classify_http_probe(
                 401 => ProbeEndpointState::Unauthorized,
                 // SoundCloud API root `/` returns 404 when reachable; CDN root `/` returns 403/404 for unsigned requests.
                 404 => ProbeEndpointState::Healthy,
-                403 if is_cdn_root => ProbeEndpointState::Forbidden,
-                403 => ProbeEndpointState::Forbidden,
+                403 => {
+                    let _ = is_cdn_root;
+                    ProbeEndpointState::Forbidden
+                }
                 429 => ProbeEndpointState::RateLimited,
                 500..=599 => ProbeEndpointState::ServerError(code),
                 _ => ProbeEndpointState::Unreachable,
@@ -147,12 +149,18 @@ pub async fn run_quick_selftest(net: &NetClient, auto_recover: bool) -> QuickSel
         )
     };
 
+    let doh_ok = net.config().use_doh
+        && transport_ok
+        && !snapshot.doh_provider.is_empty()
+        && !snapshot.doh_provider.contains("fallback")
+        && snapshot.doh_provider != "Cloudflare / AdGuard / Google DoH";
+
     QuickSelftestResult {
         ok,
         ping_ms,
         recovery_ms,
         active_strategy: snapshot.active_strategy,
-        doh_ok: !snapshot.doh_provider.is_empty(),
+        doh_ok,
         api_ok,
         transport_ok,
         api_state,

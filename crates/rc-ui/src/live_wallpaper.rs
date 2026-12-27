@@ -109,7 +109,7 @@ impl LiveWallpaperPlayer {
         self.worker = None;
         self.texture = None;
         self.uploaded_seq = 0;
-        self.checked_static_path = None;
+        // Keep `checked_static_path` cached so static `.webp` wallpapers are NOT re-opened every frame.
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -337,20 +337,51 @@ struct CachedAnimFrame {
     delay: Duration,
 }
 
+fn wallpaper_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
+fn is_safe_local_wallpaper_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.contains("://")
+    {
+        return false;
+    }
+    path.is_file()
+}
+
 fn run_gif_loop(path: &Path, shared: &SharedState, ctx: &Context) -> Result<(), String> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
+    if !is_safe_local_wallpaper_path(path) {
+        return Err("Допускаются только локальные файлы обоев".to_string());
+    }
     run_image_anim_loop(path, shared, ctx, |file| {
-        let dec = image::codecs::gif::GifDecoder::new(BufReader::new(file))
+        let mut dec = image::codecs::gif::GifDecoder::new(BufReader::new(file))
             .map_err(|e| format!("Не удалось открыть GIF: {e}"))?;
+        dec.set_limits(wallpaper_image_limits())
+            .map_err(|e| format!("GIF превышает допустимые пределы размера: {e}"))?;
         Ok(dec.into_frames())
     })
 }
 
 fn run_webp_loop(path: &Path, shared: &SharedState, ctx: &Context) -> Result<(), String> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
+    if !is_safe_local_wallpaper_path(path) {
+        return Err("Допускаются только локальные файлы обоев".to_string());
+    }
     run_image_anim_loop(path, shared, ctx, |file| {
-        let dec = image::codecs::webp::WebPDecoder::new(BufReader::new(file))
+        let mut dec = image::codecs::webp::WebPDecoder::new(BufReader::new(file))
             .map_err(|e| format!("Не удалось открыть WebP: {e}"))?;
+        dec.set_limits(wallpaper_image_limits())
+            .map_err(|e| format!("WebP превышает допустимые пределы размера: {e}"))?;
         Ok(dec.into_frames())
     })
 }
@@ -494,14 +525,19 @@ fn run_video_loop(path: &Path, shared: &SharedState, ctx: &Context) -> Result<()
         }
     }
 
+    if !is_safe_local_wallpaper_path(path) {
+        return Err("Видеообои поддерживаются только из локальных файлов".to_string());
+    }
+
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_ok = com_hr.is_ok();
+    let mut _guard = ComMfGuard {
+        com_ok,
+        mf_ok: false,
+    };
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
         .map_err(|e| format!("Windows Media Foundation недоступен: {e}"))?;
-    let _guard = ComMfGuard {
-        com_ok,
-        mf_ok: true,
-    };
+    _guard.mf_ok = true;
 
     let open_reader = || -> Result<(IMFSourceReader, u32, u32, i32), String> {
         let mut attrs_opt: Option<IMFAttributes> = None;
@@ -625,15 +661,18 @@ fn run_video_loop(path: &Path, shared: &SharedState, ctx: &Context) -> Result<()
         }
 
         let Some(sample) = sample_opt else {
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         };
 
         let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         };
         let mut ptr = std::ptr::null_mut();
         let mut cur_len: u32 = 0;
         if unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_err() || ptr.is_null() {
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         }
         let converted = {
@@ -645,6 +684,7 @@ fn run_video_loop(path: &Path, shared: &SharedState, ctx: &Context) -> Result<()
         }
 
         let Some((dst_w, dst_h, rgba)) = converted else {
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         };
 

@@ -46,3 +46,23 @@ pub use updater::{
     mark_startup_ok, release_manifest_url, updates_configured,
 };
 pub mod ipc;
+
+/// Generates a cryptographically strong random API token (`rs_<32 hex chars>`).
+pub fn generate_random_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        bytes.copy_from_slice(&stamp.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(3 + bytes.len() * 2);
+    hex.push_str("rs_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}

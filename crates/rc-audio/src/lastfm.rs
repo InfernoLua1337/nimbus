@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 const LASTFM_ENDPOINT: &str = "https://ws.audioscrobbler.com/2.0/";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct LastFmConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -15,6 +15,17 @@ pub struct LastFmConfig {
     pub api_secret: String,
     #[serde(default)]
     pub session_key: String,
+}
+
+impl std::fmt::Debug for LastFmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastFmConfig")
+            .field("enabled", &self.enabled)
+            .field("api_key_set", &!self.api_key.trim().is_empty())
+            .field("api_secret", &"<redacted>")
+            .field("session_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl LastFmConfig {
@@ -51,28 +62,43 @@ pub fn classify_lastfm_response(status: u16, body: &[u8]) -> LastFmOutcome {
             message: format!("Last.fm HTTP {status}"),
         };
     }
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
-        && let Some(err_code) = val.get("error").and_then(|v| v.as_u64()).map(|n| n as u32)
-    {
-        let msg = val
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Last.fm service error")
-            .to_string();
-        // Last.fm temporary error codes: 11 (Service Offline), 16 (Temporarily Unavailable), 29 (Rate limit exceeded)
-        return if matches!(err_code, 11 | 16 | 29) {
-            LastFmOutcome::TransientError {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(err_code) = val.get("error").and_then(|v| v.as_u64()).map(|n| n as u32) {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Last.fm service error")
+                .to_string();
+            // Last.fm temporary error codes: 11 (Service Offline), 16 (Temporarily Unavailable), 29 (Rate limit exceeded)
+            return if matches!(err_code, 11 | 16 | 29) {
+                LastFmOutcome::TransientError {
+                    status,
+                    code: Some(err_code),
+                    message: msg,
+                }
+            } else {
+                LastFmOutcome::PermanentRejected {
+                    status,
+                    code: Some(err_code),
+                    message: msg,
+                }
+            };
+        }
+        let ignored = val
+            .pointer("/scrobbles/@attr/ignored")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let accepted = val
+            .pointer("/scrobbles/@attr/accepted")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(1);
+        if ignored > 0 && accepted == 0 {
+            return LastFmOutcome::PermanentRejected {
                 status,
-                code: Some(err_code),
-                message: msg,
-            }
-        } else {
-            LastFmOutcome::PermanentRejected {
-                status,
-                code: Some(err_code),
-                message: msg,
-            }
-        };
+                code: None,
+                message: "Last.fm ignored scrobble".to_string(),
+            };
+        }
     }
     if !(200..300).contains(&status) {
         return LastFmOutcome::PermanentRejected {

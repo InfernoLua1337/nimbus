@@ -240,18 +240,24 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
 }
 
 fn connect(id: &str) -> io::Result<File> {
+    let mut last_err = None;
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
         if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) {
-            write_frame(&mut file, 0, &json!({"v": 1, "client_id": id}).to_string())?;
-            wait_for_reply(&mut file, |value| value["evt"] == "READY")?;
-            return Ok(file);
+            match write_frame(&mut file, 0, &json!({"v": 1, "client_id": id}).to_string())
+                .and_then(|()| wait_for_reply(&mut file, |value| value["evt"] == "READY"))
+            {
+                Ok(()) => return Ok(file),
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            }
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Discord IPC not present",
-    ))
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "Discord IPC not present")
+    }))
 }
 
 fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io::Result<()> {
@@ -270,9 +276,8 @@ fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io:
 fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        wait_for_bytes(file, 8, deadline)?;
-        let mut header = [0; 8];
-        file.read_exact(&mut header)?;
+        let mut header = [0u8; 8];
+        read_exact_with_deadline(file, &mut header, deadline)?;
         let opcode = u32::from_le_bytes(header[..4].try_into().unwrap());
         let length = u32::from_le_bytes(header[4..].try_into().unwrap());
         if length > 65_536 {
@@ -281,9 +286,8 @@ fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Res
                 "Discord IPC frame is too large",
             ));
         }
-        wait_for_bytes(file, length, deadline)?;
-        let mut data = vec![0; length as usize];
-        file.read_exact(&mut data)?;
+        let mut data = vec![0u8; length as usize];
+        read_exact_with_deadline(file, &mut data, deadline)?;
         if opcode == 3 {
             write_frame(file, 4, std::str::from_utf8(&data).unwrap_or("{}"))?;
             continue;
@@ -307,9 +311,17 @@ fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Res
     }
 }
 
-fn wait_for_bytes(file: &File, count: u32, deadline: Instant) -> io::Result<()> {
-    while Instant::now() < deadline {
-        let mut available = 0;
+/// Reads exact bytes progressively so large Discord IPC frames never deadlock the named pipe buffer.
+fn read_exact_with_deadline(file: &mut File, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord IPC reply timed out",
+            ));
+        }
+        let mut available = 0u32;
         if unsafe {
             PeekNamedPipe(
                 file.as_raw_handle(),
@@ -323,15 +335,21 @@ fn wait_for_bytes(file: &File, count: u32, deadline: Instant) -> io::Result<()> 
         {
             return Err(io::Error::last_os_error());
         }
-        if available >= count {
-            return Ok(());
+        if available == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(16));
+        let to_read = (buf.len() - filled).min(available as usize);
+        let n = file.read(&mut buf[filled..filled + to_read])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Discord IPC pipe closed",
+            ));
+        }
+        filled += n;
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Discord IPC reply timed out",
-    ))
+    Ok(())
 }
 
 fn write_frame(file: &mut File, opcode: u32, payload: &str) -> io::Result<()> {

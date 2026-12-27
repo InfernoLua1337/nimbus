@@ -262,14 +262,22 @@ struct WtaOptions {
 type SetWindowThemeAttrFn =
     unsafe extern "system" fn(*mut c_void, u32, *const WtaOptions, u32) -> i32;
 
-/// Resolves `uxtheme.dll!SetWindowThemeAttribute` once per process (zero repeated `LoadLibraryW` leaks).
+/// Resolves `uxtheme.dll!SetWindowThemeAttribute` once per process (zero repeated `LoadLibraryExW` leaks).
 fn cached_set_window_theme_attribute() -> Option<SetWindowThemeAttrFn> {
     static PROC: OnceLock<Option<SetWindowThemeAttrFn>> = OnceLock::new();
     *PROC.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
         let dll: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
-        // Loaded once for process lifetime so the resolved function pointer stays valid.
-        let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+        // Loaded once from System32 for process lifetime so the resolved function pointer stays valid.
+        let hmod = unsafe {
+            LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if hmod.is_null() {
             return None;
         }
@@ -1212,6 +1220,7 @@ fn update_win32_taskbar_progress(
 /// Copies an RGBA image (`image::RgbaImage`) straight to the Windows Clipboard (`CF_DIB`)
 /// so users can immediately press `Ctrl+V` in Telegram / Discord!
 pub fn copy_rgba_image_to_clipboard(img: &image::RgbaImage) -> anyhow::Result<()> {
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
@@ -1265,13 +1274,17 @@ pub fn copy_rgba_image_to_clipboard(img: &image::RgbaImage) -> anyhow::Result<()
             anyhow::bail!("GlobalAlloc failed");
         }
         let dst = GlobalLock(hmem) as *mut u8;
-        if !dst.is_null() {
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
-            let _ = GlobalUnlock(hmem);
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            anyhow::bail!("GlobalLock failed");
         }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
+        let _ = GlobalUnlock(hmem);
         let res = SetClipboardData(CF_DIB, hmem);
         let _ = CloseClipboard();
         if res.is_null() {
+            let _ = GlobalFree(hmem);
             anyhow::bail!("SetClipboardData failed");
         }
     }
@@ -1332,7 +1345,7 @@ pub fn apply_desktop_widget_style(
         if click_through {
             ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
         } else {
-            ex &= !WS_EX_TRANSPARENT;
+            ex &= !(WS_EX_TRANSPARENT | WS_EX_LAYERED);
         }
         let style_changed = ex != orig_ex;
         if style_changed {

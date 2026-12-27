@@ -334,7 +334,7 @@ impl SoundCloudApi {
 
     pub async fn login_official(&self) -> Result<UserProfile> {
         let generation = self.session_generation();
-        let (token, refresh) = crate::oauth::sign_in().await?;
+        let (token, refresh) = crate::oauth::sign_in(&self.net).await?;
         let profile = crate::oauth::profile(&self.net, &token).await?;
         let mut epoch = self.session_epoch.lock();
         anyhow::ensure!(*epoch == generation, "Вход отменён");
@@ -371,7 +371,7 @@ impl SoundCloudApi {
                     .ok_or_else(|| anyhow!("OAuth: нет сохранённого профиля"))?,
             )
         };
-        let (token, next) = crate::oauth::refresh(&refresh).await?;
+        let (token, next) = crate::oauth::refresh(&self.net, &refresh).await?;
         let epoch = self.session_epoch.lock();
         anyhow::ensure!(*epoch == generation, "Аккаунт изменился");
         // Refresh tokens are single-use: commit access and replacement refresh token together.
@@ -1048,8 +1048,14 @@ impl SoundCloudApi {
         if !seed_ids.is_empty() {
             let mut taste_mix = Vec::new();
             let mut taste_seen = HashSet::new();
-            for (idx, (sid, label)) in seed_ids.iter().enumerate() {
-                if let Ok(rel) = self.get_related_tracks(*sid, 14).await {
+            let related_batches = futures_util::future::join_all(
+                seed_ids.iter().map(|(sid, _)| self.get_related_tracks(*sid, 14)),
+            )
+            .await;
+            for (idx, ((_, label), rel_res)) in
+                seed_ids.iter().zip(related_batches.into_iter()).enumerate()
+            {
+                if let Ok(rel) = rel_res {
                     if idx == 0 && !rel.is_empty() && !label.is_empty() {
                         shelves.insert(
                             0,
@@ -1098,7 +1104,13 @@ impl SoundCloudApi {
         let mut tracks = Vec::new();
         let mut playlists = Vec::new();
         let mut sets = std::collections::HashSet::new();
+        let mut page_count = 0usize;
+        const MAX_REPOST_PAGES: usize = 50;
         while let Some(url) = next {
+            if page_count >= MAX_REPOST_PAGES || tracks.len() >= 5_000 {
+                break;
+            }
+            page_count += 1;
             self.require_account(user)?;
             anyhow::ensure!(seen.insert(url.clone()),"Повтор страницы репостов");
             let page = self.get_api_value(&url).await?;
@@ -1843,6 +1855,10 @@ impl SoundCloudApi {
             return Ok(peaks);
         }
 
+        anyhow::ensure!(
+            is_public_https_media_url(waveform_url),
+            "Недопустимый URL звуковой волны"
+        );
         #[derive(Deserialize)]
         struct RawWave {
             samples: Vec<f32>,
@@ -1937,6 +1953,10 @@ impl SoundCloudApi {
             return Ok(Bytes::from(bytes));
         }
 
+        anyhow::ensure!(
+            is_public_https_media_url(url),
+            "Недопустимый URL изображения"
+        );
         let resp = self.net.get_bytes(url, &[]).await?;
         if !resp.status.is_success() {
             return Err(anyhow!("Ошибка загрузки картинки HTTP {}", resp.status));
@@ -1976,9 +1996,13 @@ impl SoundCloudApi {
         if !target.starts_with("http://") && !target.starts_with("https://") {
             target = format!("https://{target}");
         }
-        // Unshorten `on.soundcloud.com` mobile share links by following the redirect first
-        if target.contains("on.soundcloud.com")
-            && let Ok(resp) = self.net.get_bytes(&target, &[]).await
+        // Unshorten `on.soundcloud.com` mobile share links strictly by parsed host (never substring match).
+        if Url::parse(&target).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str() == Some("on.soundcloud.com")
+        }) && let Ok(resp) = self.net.get_bytes(&target, &[]).await
         {
             if let Some(loc) = resp.headers.get("location").and_then(|v| v.to_str().ok()) {
                 target = loc.to_string();
@@ -2518,6 +2542,41 @@ fn complete_playlist_track_ids(playlist: &Value, id: u64) -> Result<Vec<u64>> {
                 .ok_or_else(incomplete)
         })
         .collect()
+}
+
+fn is_public_https_media_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host.trim_matches(['[', ']']);
+    if clean.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast())
+            }
+            std::net::IpAddr::V6(v6) => {
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        };
+    }
+    true
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {

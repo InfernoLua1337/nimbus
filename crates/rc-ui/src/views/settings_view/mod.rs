@@ -1323,9 +1323,9 @@ pub fn render_settings_view(
                                 loc("Show Welcome Wizard again", "Показать экран приветствия снова"),
                                 None,
                                 Vec2::new(220.0, 28.0),
-                                text_secondary,
                                 seg_bg,
                                 seg_act,
+                                text_primary,
                                 Some(card_stroke),
                                 8.0,
                             )
@@ -2290,15 +2290,7 @@ pub fn render_settings_view(
                                     )
                                     .clicked()
                                     {
-                                        let nanos = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_nanos())
-                                            .unwrap_or(1);
-                                        let generated = format!(
-                                            "rs_{:016x}",
-                                            (nanos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                                ^ (std::process::id() as u64)
-                                        );
+                                        let generated = rc_core::generate_random_token();
                                         tok_str = generated.clone();
                                         obs_cfg.api_token = Some(generated.clone());
                                         obs_changed = true;
@@ -2461,13 +2453,18 @@ pub fn render_settings_view(
                                     .pick_file()
                                     && let Ok(raw) = std::fs::read_to_string(&path) {
                                         if let Ok(list) = rc_core::import_tracks_json(&raw) {
-                                            let n = list.len();
+                                            let mut added = 0usize;
                                             for tr in list {
                                                 if !hub.likes.iter().any(|x| x.id == tr.id) {
+                                                    hub.liked_ids.insert(tr.id);
                                                     hub.likes.push(tr);
+                                                    added += 1;
                                                 }
                                             }
-                                            hub.push_toast(format!("Импортировано {n} треков из JSON"));
+                                            if added > 0 {
+                                                hub.likes_revision = hub.likes_revision.wrapping_add(1);
+                                            }
+                                            hub.push_toast(format!("Импортировано {added} новых треков из JSON"));
                                         } else {
                                             hub.push_toast("Файл не похож на экспорт RustSound в JSON".to_string());
                                         }

@@ -388,14 +388,14 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         return FramePacing::Immediate;
     }
 
-    // Active animations or direct user interaction: respect FPS limit if set, otherwise immediate/VSync.
+    // Active animations or direct user interaction: respect FPS limit if set, otherwise honor Lite/UltraLite targets.
     let target_hz = match input.fps_limit {
         Some(cap) if cap > 0 => cap.clamp(15, 240),
         _ => {
             if input.battery_or_game_mode || input.ultra_lite {
-                30
+                20
             } else if input.lite {
-                60
+                30
             } else {
                 input.monitor_hz.clamp(60, 240)
             }
@@ -412,8 +412,8 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
 
     if input.playing_audio {
         if input.focused {
-            // Smooth scrubber/time updates even without spectrum visualizer.
-            let hz = target_hz.min(if input.ultra_lite { 20 } else { 60 });
+            // Smooth scrubber/time updates while respecting Lite/UltraLite/Battery FPS caps.
+            let hz = target_hz.min(60);
             let ms = (1000.0 / hz as f32).round().max(16.0) as u64;
             return FramePacing::AfterMs(ms);
         }

@@ -10,9 +10,9 @@ $l = [IO.File]::ReadAllText($lock)
 $rx = [regex]'(?m)^version\s*=\s*"([^"\r\n]+)"'
 $old = $rx.Match($m).Groups[1].Value
 if (-not $old) { throw 'Workspace version not found' }
-$local = [regex]'(?m)(^name = "rc-(?:app|asr|audio|core|installer|net|ui)"\r?\nversion = ")([^"\r\n]+)(")'
+$local = [regex]'(?m)(^name = "rc-(?:app|asr|audio|core|gpui|installer|net|ui|ui-core)"\r?\nversion = ")([^"\r\n]+)(")'
 $localMatches = $local.Matches($l)
-if ($localMatches.Count -ne 7 -or @($localMatches | Where-Object { $_.Groups[2].Value -ne $old }).Count -ne 0) { throw 'Local lockfile versions are inconsistent' }
+if ($localMatches.Count -ne 9 -or @($localMatches | Where-Object { $_.Groups[2].Value -ne $old }).Count -ne 0) { throw 'Local lockfile versions are inconsistent' }
 $newM = $rx.Replace($m, ('version = "' + $Version + '"'), 1)
 $newL = $local.Replace($l, { param($match) $match.Groups[1].Value + $Version + $match.Groups[3].Value })
 $utf8 = [Text.UTF8Encoding]::new($false)

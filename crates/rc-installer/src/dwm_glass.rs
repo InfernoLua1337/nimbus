@@ -1,8 +1,11 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowPos,
@@ -50,7 +53,7 @@ pub fn centered_window_pos(width: f32, height: f32) -> Option<[f32; 2]> {
     None
 }
 
-/// Applies real Windows 10/11 Acrylic frosted glass blur, rounded corners,
+/// Applies Windows 10/11 dark titlebar & rounded corners,
 /// strips thick resize borders, and locks the window against resizing/maximizing.
 pub fn init_locked_glass_window(cc: &eframe::CreationContext<'_>) {
     let hwnd = if let Ok(handle) = cc.window_handle() {
@@ -126,29 +129,37 @@ unsafe fn suppress_native_nonclient_caption(hwnd: *mut c_void) {
     const WTNCA_VALIDBITS: u32 = 0x0000_000F;
 
     let dll: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
-    let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+    let hmod = unsafe {
+        LoadLibraryExW(
+            dll.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if hmod.is_null() {
         return;
     }
-    let Some(proc) = (unsafe { GetProcAddress(hmod, c"SetWindowThemeAttribute".as_ptr().cast()) })
-    else {
-        return;
-    };
-    type SetWindowThemeAttrFn =
-        unsafe extern "system" fn(*mut c_void, u32, *const WtaOptions, u32) -> i32;
-    let set_wta: SetWindowThemeAttrFn = unsafe { std::mem::transmute(proc) };
-    let opts = WtaOptions {
-        dw_flags: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU,
-        dw_mask: WTNCA_VALIDBITS,
-    };
-    let _ = unsafe {
-        set_wta(
-            hwnd,
-            WTA_NONCLIENT,
-            &opts,
-            std::mem::size_of::<WtaOptions>() as u32,
-        )
-    };
+    let proc = unsafe { GetProcAddress(hmod, c"SetWindowThemeAttribute".as_ptr().cast()) };
+    if let Some(proc) = proc {
+        type SetWindowThemeAttrFn =
+            unsafe extern "system" fn(*mut c_void, u32, *const WtaOptions, u32) -> i32;
+        let set_wta: SetWindowThemeAttrFn = unsafe { std::mem::transmute(proc) };
+        let opts = WtaOptions {
+            dw_flags: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU,
+            dw_mask: WTNCA_VALIDBITS,
+        };
+        let _ = unsafe {
+            set_wta(
+                hwnd,
+                WTA_NONCLIENT,
+                &opts,
+                std::mem::size_of::<WtaOptions>() as u32,
+            )
+        };
+    }
+    unsafe {
+        let _ = FreeLibrary(hmod);
+    }
 }
 
 unsafe extern "system" fn locked_glass_wndproc(
@@ -157,6 +168,7 @@ unsafe extern "system" fn locked_glass_wndproc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_NCPAINT: u32 = 0x0085;
     const WM_NCACTIVATE: u32 = 0x0086;
@@ -169,6 +181,16 @@ unsafe extern "system" fn locked_glass_wndproc(
     const SC_MOVE_CAPTION: usize = 0xF012;
 
     match msg {
+        WM_NCDESTROY => {
+            let prev = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
+            if prev != 0 {
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+                    return CallWindowProcW(prev as *const c_void, hwnd, msg, wparam, lparam);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         // Force client hit-test everywhere so edge-drag resize is impossible
         WM_NCHITTEST => return HTCLIENT,
         WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
@@ -181,12 +203,12 @@ unsafe extern "system" fn locked_glass_wndproc(
         _ => {}
     }
 
-    let prev = ORIG_WNDPROC.load(Ordering::Relaxed);
+    let prev = ORIG_WNDPROC.load(Ordering::Acquire);
     if prev != 0 {
         let forwarded_lparam = if msg == WM_NCACTIVATE { -1 } else { lparam };
         return unsafe {
             CallWindowProcW(prev as *const c_void, hwnd, msg, wparam, forwarded_lparam)
         };
     }
-    0
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

@@ -312,6 +312,9 @@ impl AtomicAudioParams {
 
     #[inline]
     fn set_volume(&self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         self.volume_bits
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
@@ -350,7 +353,7 @@ struct SharedBuffers {
     buffer: Option<Arc<TrackAudioBuffer>>,
     buffer_track_id: Option<u64>,
     retired_buffer: Option<Arc<TrackAudioBuffer>>,
-    retired_pages: Option<crate::streamer::PcmPageSnapshot>,
+    retired_pages: [Option<crate::streamer::PcmPageSnapshot>; 4],
     mix_next: Option<(u64, Arc<TrackAudioBuffer>)>,
     retired_mix: Option<(u64, Arc<TrackAudioBuffer>)>,
     dsp_cfg: DspConfig,
@@ -489,7 +492,7 @@ impl AudioEngine {
             buffer: None,
             buffer_track_id: None,
             retired_buffer: None,
-            retired_pages: None,
+            retired_pages: [None, None, None, None],
             mix_next: None,
             retired_mix: None,
             dsp_cfg: initial_dsp,
@@ -1257,6 +1260,7 @@ impl AudioEngine {
                     && m.last_saved_lufs_track_id != cur_tid
                 {
                     m.last_saved_lufs_track_id = cur_tid;
+                    self.loudness_cache.write().insert(cur_tid, Some(lufs));
                     let st = self.api.storage();
                     self.rt.spawn_blocking(move || {
                         let _ = st.set_track_loudness(
@@ -1419,7 +1423,7 @@ impl AudioEngine {
                         self.wake_ui();
                     } else if let Some(seed_track) = radio_seed {
                         if seed_track.is_local() {
-                            self.meta.write().state = PlayState::Paused;
+                            self.meta.write().state = PlayState::Finished;
                             self.smtc.lock().set_status(false);
                             self.wake_ui();
                             return;
@@ -1785,6 +1789,7 @@ impl AudioEngine {
             let Some(track) = m.queue_state.jump_to(idx) else {
                 return;
             };
+            m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
             m.error = None;
             m.consecutive_failures = 0;
@@ -2195,6 +2200,7 @@ impl AudioEngine {
             let Some(track) = m.queue_state.advance_next(personal_wave, seed) else {
                 return;
             };
+            m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
             m.pending_restore_pos_secs = None;
             track
@@ -2217,6 +2223,7 @@ impl AudioEngine {
             let Some(track) = m.queue_state.step_prev() else {
                 return;
             };
+            m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
             m.pending_restore_pos_secs = None;
             track
@@ -2226,6 +2233,9 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, vol: f32) {
+        if !vol.is_finite() {
+            return;
+        }
         let clamped = vol.clamp(0.0, 1.0);
         self.atomics.set_volume(clamped);
         if clamped > 0.01 {
@@ -2235,7 +2245,12 @@ impl AudioEngine {
     }
 
     pub fn adjust_volume(&self, delta: f32) -> f32 {
-        let next = (self.atomics.volume() + delta).clamp(0.0, 1.0);
+        let cur = self.atomics.volume();
+        let base = if cur.is_finite() { cur } else { 0.8 };
+        if !delta.is_finite() {
+            return base;
+        }
+        let next = (base + delta).clamp(0.0, 1.0);
         self.set_volume(next);
         next
     }
@@ -2550,6 +2565,20 @@ fn spawn_cpal_output_thread(
 
                 let out_channels = supported.channels() as usize;
                 let out_sr = supported.sample_rate().0;
+                if out_channels == 0 || out_sr == 0 {
+                    let _ = device_watch_tx.send(AudioDeviceStatus {
+                        actual_device: active_dev_name,
+                        desired_device: desired,
+                        is_fallback,
+                        health: AudioDeviceHealth::StreamError(
+                            "Аудиоустройство сообщило некорректные параметры (0 каналов / 0 Гц)"
+                                .into(),
+                        ),
+                        disconnected_event_seq: disconnect_seq,
+                    });
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
                 let device_key = active_dev_name.clone().unwrap_or_default();
                 let fixed_buffer = default_buffer_device.as_deref() != Some(device_key.as_str());
                 let initial_cfg = shared.lock().dsp_cfg.clone();
@@ -2692,21 +2721,24 @@ fn spawn_cpal_output_thread(
                                 let pos_s = pos / in_sr;
                                 if pos_s < 12.0 {
                                     pos += step * 4.0;
+                                    // Mute fast-forwarded leading silence instead of playing quiet intros at 4x pitch.
+                                    (0.0, 0.0)
+                                } else if fully_loaded
+                                    && known_total > 0
+                                    && ((known_total as f64 - pos) / in_sr) < 10.0
+                                    && silent_frames > (out_sr as usize / 2)
+                                {
+                                    finished_now = true;
+                                    (0.0, 0.0)
                                 } else {
                                     pos += step;
-                                    if fully_loaded
-                                        && known_total > 0
-                                        && ((known_total as f64 - pos) / in_sr) < 10.0
-                                        && silent_frames > (out_sr as usize / 2)
-                                    {
-                                        finished_now = true;
-                                    }
+                                    (l, r)
                                 }
                             } else {
                                 silent_frames = 0;
                                 pos += step;
+                                (l, r)
                             }
-                            (l, r)
                         } else if fully_loaded && known_total > 0 && idx + 1 >= known_total {
                             finished_now = true;
                             (0.0, 0.0)
@@ -2772,13 +2804,32 @@ fn spawn_cpal_output_thread(
                         }
                     }
 
-                    // Retire the Arc snapshot off the realtime thread if we happen to hold the last reference.
-                    if let Some(snap) = page_snap
-                        && Arc::strong_count(&snap) == 1
+                    // Retire both Arc page snapshots off the realtime thread without allocating.
+                    let retire_snap = |snap: crate::streamer::PcmPageSnapshot,
+                                       st: &mut SharedBuffers| {
+                        if let Some(slot) = st.retired_pages.iter_mut().find(|s| s.is_none()) {
+                            *slot = Some(snap);
+                        }
+                    };
+                    let need_retire_cur = page_snap
+                        .as_ref()
+                        .is_some_and(|s| Arc::strong_count(s) == 1);
+                    let need_retire_next = next_page_snap
+                        .as_ref()
+                        .is_some_and(|s| Arc::strong_count(s) == 1);
+                    if (need_retire_cur || need_retire_next)
                         && let Some(mut st) = shared_cb.try_lock()
-                        && st.retired_pages.is_none()
                     {
-                        st.retired_pages = Some(snap);
+                        if let Some(snap) = page_snap
+                            && Arc::strong_count(&snap) == 1
+                        {
+                            retire_snap(snap, &mut st);
+                        }
+                        if let Some(snap) = next_page_snap
+                            && Arc::strong_count(&snap) == 1
+                        {
+                            retire_snap(snap, &mut st);
+                        }
                     }
 
                     if rendered_frames == 0 && !finished_now && !fully_loaded {
@@ -2913,10 +2964,14 @@ fn spawn_cpal_output_thread(
                 while alive.load(Ordering::Relaxed) {
                     let retired = {
                         let mut buffers = shared.lock();
+                        let retired_pages = std::mem::replace(
+                            &mut buffers.retired_pages,
+                            [None, None, None, None],
+                        );
                         (
                             buffers.retired_buffer.take(),
                             buffers.retired_mix.take(),
-                            buffers.retired_pages.take(),
+                            retired_pages,
                         )
                     };
                     drop(retired);

@@ -236,6 +236,8 @@ impl ImageStore {
         self.raw_thumbs.clear();
         self.raw_thumb_last_used.clear();
         self.active_backdrop_key.clear();
+        self.last_current_cover = None;
+        self.accents.clear();
         self.prev_visible.clear();
         self.curr_visible.clear();
         self.ever_loaded.clear();
@@ -245,6 +247,10 @@ impl ImageStore {
             in_flight.remove(&item.key);
         }
         self.retry_after.lock().clear();
+    }
+
+    pub fn invalidate_gpu_backdrop(&mut self) {
+        self.active_backdrop_key.clear();
     }
 
     pub fn trim_ram_cache_if_needed(&mut self) {
@@ -564,12 +570,21 @@ impl ImageStore {
                     return;
                 }
 
-                // 2. Network or local file fetch
+                // 2. Network or local file fetch (reject UNC / network paths for `file://`)
                 let bytes_res = if let Some(local_path) = key.strip_prefix("file://") {
-                    read_small_image(std::path::Path::new(local_path))
-                        .await
-                        .map(bytes::Bytes::from)
-                        .map_err(Into::into)
+                    let trimmed = local_path.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with(r"\\")
+                        || trimmed.starts_with("//")
+                        || trimmed.contains("://")
+                    {
+                        Err(anyhow::anyhow!("Недопустимый локальный путь изображения"))
+                    } else {
+                        read_small_image(std::path::Path::new(trimmed))
+                            .await
+                            .map(bytes::Bytes::from)
+                            .map_err(Into::into)
+                    }
                 } else {
                     api.fetch_image_bytes(&key).await
                 };

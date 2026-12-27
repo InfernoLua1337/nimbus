@@ -1,11 +1,23 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const EN_TOML: &str = include_str!("../assets/lang/en.toml");
 const RU_TOML: &str = include_str!("../assets/lang/ru.toml");
+const MAX_LANG_FILE_BYTES: u64 = 512 * 1024;
+static IS_RUSSIAN_FAST: AtomicBool = AtomicBool::new(false);
+
+fn is_valid_lang_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LanguageSetting {
@@ -69,6 +81,7 @@ fn state_lock() -> &'static RwLock<I18nState> {
     I18N.get_or_init(|| {
         let en = parse_simple_toml(EN_TOML);
         let code = detect_system_locale_code().to_string();
+        IS_RUSSIAN_FAST.store(code == "ru", Ordering::Relaxed);
         let active = if code == "ru" {
             parse_simple_toml(RU_TOML)
         } else {
@@ -106,14 +119,26 @@ pub fn init_language(setting: LanguageSetting, custom_lang_dir: Option<&Path>) {
             st.active = parse_simple_toml(RU_TOML);
         }
         LanguageSetting::Custom(ref name) => {
-            st.resolved_code = name.clone();
-            let loaded = custom_lang_dir
-                .map(|dir| dir.join(format!("{name}.toml")))
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|txt| parse_simple_toml(&txt));
-            st.active = loaded.unwrap_or_else(|| st.fallback_en.clone());
+            if is_valid_lang_name(name) {
+                st.resolved_code = name.clone();
+                let loaded = custom_lang_dir
+                    .map(|dir| dir.join(format!("{name}.toml")))
+                    .and_then(|p| {
+                        let file = std::fs::File::open(p).ok()?;
+                        let mut txt = String::new();
+                        file.take(MAX_LANG_FILE_BYTES + 1)
+                            .read_to_string(&mut txt)
+                            .ok()?;
+                        (txt.len() as u64 <= MAX_LANG_FILE_BYTES).then(|| parse_simple_toml(&txt))
+                    });
+                st.active = loaded.unwrap_or_else(|| st.fallback_en.clone());
+            } else {
+                st.resolved_code = "en".to_string();
+                st.active = st.fallback_en.clone();
+            }
         }
     }
+    IS_RUSSIAN_FAST.store(st.resolved_code == "ru", Ordering::Relaxed);
 }
 
 pub fn list_custom_languages(lang_dir: &Path) -> Vec<String> {
@@ -139,7 +164,8 @@ pub fn active_lang_code() -> String {
 }
 
 pub fn is_russian() -> bool {
-    state_lock().read().resolved_code == "ru"
+    let _ = state_lock();
+    IS_RUSSIAN_FAST.load(Ordering::Relaxed)
 }
 
 /// Translates a key into the active language (falls back to English, then key name).

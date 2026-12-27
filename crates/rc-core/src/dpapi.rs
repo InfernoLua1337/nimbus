@@ -14,8 +14,10 @@ pub fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>> {
     if plain.is_empty() {
         return Ok(Vec::new());
     }
+    let cb_data = u32::try_from(plain.len())
+        .map_err(|_| anyhow!("DPAPI input exceeds maximum length"))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
+        cbData: cb_data,
         pbData: plain.as_ptr() as *mut u8,
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -61,8 +63,10 @@ pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn unprotect_with_entropy(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    let cb_data = u32::try_from(cipher.len())
+        .map_err(|_| anyhow!("DPAPI ciphertext exceeds maximum length"))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
+        cbData: cb_data,
         pbData: cipher.as_ptr() as *mut u8,
     };
     let entropy_blob = CRYPT_INTEGER_BLOB {
@@ -90,8 +94,13 @@ fn unprotect_with_entropy(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
     }
 
     let plain = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let len = out_blob.cbData as usize;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, len);
         let vec = slice.to_vec();
+        for i in 0..len {
+            std::ptr::write_volatile(out_blob.pbData.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         LocalFree(out_blob.pbData as _);
         vec
     };

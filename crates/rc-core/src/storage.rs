@@ -116,7 +116,10 @@ impl AppPaths {
         let legacy_db = root.join("rustcloud.db");
         if !db_path.try_exists()? && legacy_db.try_exists()? {
             migrate_legacy_database(&legacy_db, &db_path)?;
-        } else if !legacy_db.try_exists()? && root.join("rustcloud.db-wal").try_exists()? {
+        } else if !db_path.try_exists()?
+            && !legacy_db.try_exists()?
+            && root.join("rustcloud.db-wal").try_exists()?
+        {
             anyhow::bail!(
                 "В {} остался журнал старой базы. Создай копию папки перед восстановлением.",
                 root.display()
@@ -350,8 +353,8 @@ impl Storage {
         match serde_json::from_slice::<T>(&bytes) {
             Ok(val) => Ok(Some(val)),
             Err(err) => {
-                let ts = chrono::Utc::now().timestamp();
-                let backup_key = format!("{key}_corrupt_backup_{ts}");
+                // Keep a single backup slot per key so repeated reads never cause unbounded DB growth.
+                let backup_key = format!("{key}_corrupt_backup");
                 let saved = self.set_kv_bytes(&backup_key, &bytes).is_ok();
                 Err(StorageError::CorruptJson {
                     key: key.to_string(),

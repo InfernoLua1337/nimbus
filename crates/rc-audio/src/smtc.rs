@@ -120,3 +120,12 @@ impl WindowsSmtc {
         }
     }
 }
+
+impl Drop for WindowsSmtc {
+    fn drop(&mut self) {
+        if let Some(ref smtc) = self.controls {
+            let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            let _ = smtc.SetIsEnabled(false);
+        }
+    }
+}

@@ -90,19 +90,30 @@ def upstream(form, opener=None):
 
 
 class RateLimit:
-    def __init__(self, maximum, seconds):
-        self.maximum, self.seconds = maximum, seconds
-        self.events = deque()
+    def __init__(self, maximum, seconds, max_keys=4096):
+        self.maximum, self.seconds, self.max_keys = maximum, seconds, max_keys
+        self.buckets = {}
         self.lock = threading.Lock()
 
-    def allow(self):
+    def allow(self, key="default"):
         with self.lock:
             now = time.monotonic()
-            while self.events and self.events[0] <= now - self.seconds:
-                self.events.popleft()
-            if len(self.events) >= self.maximum:
+            cutoff = now - self.seconds
+            events = self.buckets.get(key)
+            if events is None:
+                if len(self.buckets) >= self.max_keys:
+                    stale = [k for k, dq in self.buckets.items() if not dq or dq[-1] <= cutoff]
+                    for k in stale:
+                        del self.buckets[k]
+                    if len(self.buckets) >= self.max_keys:
+                        self.buckets.pop(next(iter(self.buckets)))
+                events = deque()
+                self.buckets[key] = events
+            while events and events[0] <= cutoff:
+                events.popleft()
+            if len(events) >= self.maximum:
                 return False
-            self.events.append(now)
+            events.append(now)
             return True
 
 
@@ -143,7 +154,8 @@ def handler_factory(client_id, secret, redirect, exchange=upstream):
                 return self.reply(400, {"error": "invalid_request"})
             if self.headers.get_content_type() != "application/json":
                 return self.reply(415, {"error": "invalid_request"})
-            if not limit.allow():
+            client_key = self.client_address[0] if self.client_address else "unknown"
+            if not limit.allow(client_key):
                 return self.reply(429, {"error": "rate_limited"})
             try:
                 length = int(self.headers.get("Content-Length", "0"))

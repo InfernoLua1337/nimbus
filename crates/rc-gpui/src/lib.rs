@@ -35,20 +35,7 @@ pub struct GpuiLaunchOptions {
 }
 
 pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
-    // Configure GPUI Windows graphics flags BEFORE platform initialization.
-    if opts.safe_mode || opts.warp_mode {
-        // SAFETY: Called once on the main thread before any GPUI threads spawn.
-        unsafe {
-            std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-        }
-    }
-    if opts.warp_mode {
-        // SAFETY: Called once on the main thread before any GPUI threads spawn.
-        unsafe {
-            std::env::set_var("RUSTSOUND_GPUI_WARP", "1");
-        }
-    }
-
+    // GPUI graphics env vars are configured in `rc-app/src/main.rs` before any threads spawn.
     let perf = PerfTelemetry::new();
     let t_db = std::time::Instant::now();
     let storage = Storage::open()?;
@@ -59,12 +46,18 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
         .unwrap_or([1320.0, 820.0]);
     let saved_prefs: AppPrefs = storage.get_json("app_prefs_v1").unwrap_or_default();
     let saved_theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
-    let saved_lang: LanguageSetting = storage.get_json("app_language_v1").unwrap_or_default();
+    let saved_lang: LanguageSetting = storage
+        .get_json("ui_language_v1")
+        .or_else(|| storage.get_json("app_language_v1"))
+        .unwrap_or_default();
     init_language(saved_lang.clone(), None);
 
-    let net_cfg: NetConfig = storage.get_json("net_config").unwrap_or_default();
+    let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
     let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
-    let discord_enabled: bool = storage.get_json("discord_rpc_enabled").unwrap_or(true);
+    let discord_enabled: bool = storage
+        .get_json("discord_rpc")
+        .or_else(|| storage.get_json("discord_rpc_enabled"))
+        .unwrap_or(true);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

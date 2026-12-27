@@ -468,9 +468,10 @@ impl RustsoundApp {
                         } else {
                             let show_sidebar = inner_w > 860.0 && !snap.queue.is_empty();
                             let width_id = Id::unique("classic_queue_width");
+                            let max_queue_w = (inner_w * 0.4).min(460.0).max(200.0);
                             let queue_width = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(width_id, || {
                                 self.hub.api.storage().get_json::<f32>("classic_queue_width").unwrap_or(inner_w * 0.23)
-                            })).clamp(200.0, (inner_w * 0.4).min(460.0));
+                            })).clamp(200.0, max_queue_w);
                             let main_w = if show_sidebar {
                                 inner_w - queue_width - 20.0
                             } else {

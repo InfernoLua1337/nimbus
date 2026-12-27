@@ -462,7 +462,7 @@ pub fn render_overlays(
                     .rposition(|l| snap.position_secs + lyr.offset_secs >= l.time_secs)
                     .unwrap_or(0);
                 for (i, line) in lyr.synced.iter().enumerate() {
-                    let t = line.time_secs;
+                    let t = (line.time_secs - lyr.offset_secs).max(0.0);
                     let cur_ln = i == active_idx;
                     lbox = lbox.child(
                         div()
@@ -765,7 +765,7 @@ pub fn render_overlays(
 
     // 6. Command Palette (Ctrl+K)
     if app.command_palette_open {
-        let q = app.command_palette_query.trim().to_ascii_lowercase();
+        let q = app.command_palette_query.trim().to_lowercase();
         let commands: &[(&str, &str)] = &[
             ("play_pause", "Воспроизведение / Пауза (Space)"),
             ("next", "Следующий трек"),
@@ -786,7 +786,7 @@ pub fn render_overlays(
         for (idx, (id, title)) in commands
             .iter()
             .enumerate()
-            .filter(|(_, (_, t))| q.is_empty() || t.to_ascii_lowercase().contains(&q))
+            .filter(|(_, (_, t))| q.is_empty() || t.to_lowercase().contains(&q))
         {
             let cmd = *id;
             list = list.child(

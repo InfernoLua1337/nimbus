@@ -1,7 +1,7 @@
 //! Official OAuth 2.1 / PKCE. The confidential client secret lives on the broker.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rc_net::{NetClient, NetConfig, NetMode};
+use rc_net::NetClient;
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -35,18 +35,19 @@ struct Config {
 impl Config {
     fn load() -> Result<Self> {
         let get = |key| {
-            std::env::var(key).or_else(|_| match key {
-                "RUSTSOUND_SC_CLIENT_ID" => option_env!("RUSTSOUND_SC_CLIENT_ID")
-                    .map(str::to_owned)
-                    .ok_or(std::env::VarError::NotPresent),
-                "RUSTSOUND_OAUTH_BROKER" => option_env!("RUSTSOUND_OAUTH_BROKER")
-                    .map(str::to_owned)
-                    .ok_or(std::env::VarError::NotPresent),
-                "RUSTSOUND_OAUTH_REDIRECT" => option_env!("RUSTSOUND_OAUTH_REDIRECT")
-                    .map(str::to_owned)
-                    .ok_or(std::env::VarError::NotPresent),
-                _ => Err(std::env::VarError::NotPresent),
-            })
+            // Prefer baked-in release compile-time constants over ambient environment variables
+            // so untrusted launchers cannot redirect OAuth tokens to a third-party broker.
+            let compiled = match key {
+                "RUSTSOUND_SC_CLIENT_ID" => option_env!("RUSTSOUND_SC_CLIENT_ID"),
+                "RUSTSOUND_OAUTH_BROKER" => option_env!("RUSTSOUND_OAUTH_BROKER"),
+                "RUSTSOUND_OAUTH_REDIRECT" => option_env!("RUSTSOUND_OAUTH_REDIRECT"),
+                _ => None,
+            };
+            compiled
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+                .or_else(|_| std::env::var(key))
         };
         let client_id = get("RUSTSOUND_SC_CLIENT_ID").context("OAuth: не настроен Client ID")?;
         let broker = Url::parse(
@@ -75,7 +76,7 @@ impl Config {
         ensure!(
             redirect.scheme() == "http"
                 && redirect.host_str() == Some("127.0.0.1")
-                && redirect.port().is_some()
+                && redirect.port().is_some_and(|p| p != 0)
                 && redirect.path() == "/oauth/callback"
                 && redirect.query().is_none()
                 && redirect.fragment().is_none()
@@ -193,17 +194,11 @@ async fn wait_callback(listener: TcpListener, redirect: &Url, state: &str) -> Re
         }
     }
 }
-fn direct_net() -> std::sync::Arc<NetClient> {
-    NetClient::new(NetConfig {
-        mode: NetMode::Direct,
-        use_doh: false,
-        use_cf_edge_pool: false,
-        auto_refresh_routes: false,
-        ..Default::default()
-    })
-}
-async fn exchange(config: &Config, payload: serde_json::Value) -> Result<(String, RefreshSession)> {
-    let net = direct_net();
+async fn exchange(
+    net: &NetClient,
+    config: &Config,
+    payload: serde_json::Value,
+) -> Result<(String, RefreshSession)> {
     let resp = net
         .request(
             http::Method::POST,
@@ -261,9 +256,14 @@ async fn exchange(config: &Config, payload: serde_json::Value) -> Result<(String
         },
     ))
 }
-pub(crate) async fn sign_in() -> Result<(String, RefreshSession)> {
+pub(crate) async fn sign_in(net: &NetClient) -> Result<(String, RefreshSession)> {
     let config = Config::load()?;
-    let listener = TcpListener::bind(("127.0.0.1", config.redirect.port().unwrap()))
+    let port = config
+        .redirect
+        .port()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| anyhow!("OAuth: некорректный порт callback"))?;
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .context("OAuth: порт callback занят")?;
     let state = random_value()?;
@@ -287,15 +287,19 @@ pub(crate) async fn sign_in() -> Result<(String, RefreshSession)> {
     )
     .await
     .context("OAuth: время входа истекло")??;
-    exchange(&config, serde_json::json!({"grant_type":"authorization_code", "code":code, "code_verifier":verifier, "redirect_uri":config.redirect.as_str()})).await
+    exchange(net, &config, serde_json::json!({"grant_type":"authorization_code", "code":code, "code_verifier":verifier, "redirect_uri":config.redirect.as_str()})).await
 }
-pub(crate) async fn refresh(session: &RefreshSession) -> Result<(String, RefreshSession)> {
+pub(crate) async fn refresh(
+    net: &NetClient,
+    session: &RefreshSession,
+) -> Result<(String, RefreshSession)> {
     let config = Config::load()?;
     ensure!(
         config.client_id == session.client_id && config.broker.as_str() == session.broker,
         "OAuth: конфигурация изменилась; войдите заново"
     );
     exchange(
+        net,
         &config,
         serde_json::json!({"grant_type":"refresh_token", "refresh_token":session.refresh_token}),
     )

@@ -18,7 +18,8 @@ pub fn is_cloudfront_soundcloud_host(host: &str) -> bool {
     h == "api-v2.soundcloud.com"
         || h == "i1.sndcdn.com"
         || h == "wis.sndcdn.com"
-        || h.starts_with("cf-")
+        || (h.starts_with("cf-")
+            && (h.ends_with(".sndcdn.com") || h.ends_with(".soundcloud.com")))
 }
 
 /// Diverse Anycast nodes across distinct Amazon CloudFront IPv4 prefixes.
@@ -213,8 +214,15 @@ impl CloudFrontEdgePool {
                         tls_stream.write_all(probe_req.as_bytes()).await?;
                         tls_stream.flush().await?;
                         let mut head = [0u8; 16];
-                        let n = tls_stream.read(&mut head).await?;
-                        if n >= 7 && head.starts_with(b"HTTP/1.") {
+                        let mut filled = 0usize;
+                        while filled < 7 {
+                            let n = tls_stream.read(&mut head[filled..]).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        if filled >= 7 && head.starts_with(b"HTTP/1.") {
                             Ok::<(), std::io::Error>(())
                         } else {
                             Err(std::io::Error::new(

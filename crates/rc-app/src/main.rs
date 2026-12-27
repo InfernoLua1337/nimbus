@@ -80,6 +80,24 @@ fn main() {
         }
     }
 
+    #[cfg(feature = "gpui-ui")]
+    {
+        // Configure GPUI graphics flags BEFORE spawning the system tray worker thread so
+        // `std::env::set_var` executes strictly while the process is single-threaded.
+        if safe_mode || warp_mode {
+            // SAFETY: No background threads have been spawned yet in `main()`.
+            unsafe {
+                std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+            }
+        }
+        if warp_mode {
+            // SAFETY: No background threads have been spawned yet in `main()`.
+            unsafe {
+                std::env::set_var("RUSTSOUND_GPUI_WARP", "1");
+            }
+        }
+    }
+
     tray_menu::enable_win_dark_menus();
 
     let wake_slot = new_wake_slot();

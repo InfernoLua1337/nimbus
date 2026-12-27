@@ -81,7 +81,20 @@ fn build_font_definitions(preset: FontPreset, custom_path: Option<&str>) -> Font
         FontPreset::Calibri => windows_font_weights("calibri.ttf", "calibrib.ttf", "calibrib.ttf"),
         FontPreset::Consolas => windows_font_weights("consola.ttf", "consolab.ttf", "consolab.ttf"),
         FontPreset::CustomTtf => custom_path
-            .and_then(|p| std::fs::read(p).ok())
+            .filter(|p| {
+                let t = p.trim();
+                !t.is_empty() && !t.starts_with(r"\\") && !t.starts_with("//") && !t.contains("://")
+            })
+            .and_then(|p| {
+                use std::io::Read;
+                let file = std::fs::File::open(p).ok()?;
+                if file.metadata().ok()?.len() > 32 * 1024 * 1024 {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                file.take(32 * 1024 * 1024 + 1).read_to_end(&mut buf).ok()?;
+                Some(buf)
+            })
             .filter(|b| is_valid_font_bytes(b))
             .map(|b| {
                 let f = Arc::new(FontData::from_owned(b));

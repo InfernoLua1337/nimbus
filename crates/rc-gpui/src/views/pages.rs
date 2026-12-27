@@ -1069,15 +1069,15 @@ fn render_playlist_detail(
     let Some(pl) = app.hub.current_playlist.clone() else {
         return div().p(px(24.0)).text_sm().text_color(pal.text_secondary).child("Плейлист не выбран").into_any_element();
     };
-    let q_norm = app.hub.playlist_filter_query.trim().to_ascii_lowercase();
+    let q_norm = app.hub.playlist_filter_query.trim().to_lowercase();
     let filtered: Vec<Track> = if q_norm.is_empty() {
         pl.tracks.clone()
     } else {
         pl.tracks
             .iter()
             .filter(|t| {
-                t.title.to_ascii_lowercase().contains(&q_norm)
-                    || t.user.display_name().to_ascii_lowercase().contains(&q_norm)
+                t.title.to_lowercase().contains(&q_norm)
+                    || t.user.display_name().to_lowercase().contains(&q_norm)
             })
             .cloned()
             .collect()

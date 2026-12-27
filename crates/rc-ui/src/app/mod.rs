@@ -314,7 +314,7 @@ impl RustsoundApp {
         };
         perf.mark_storage_open_ms(t_storage.elapsed().as_secs_f32() * 1000.0);
 
-        let net_cfg: NetConfig = storage.get_json("net_config").unwrap_or_default();
+        let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
         let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
         let mut theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
         theme.studio.sanitize();
@@ -1223,8 +1223,10 @@ impl eframe::App for RustsoundApp {
         {
             if use_glass_gpu {
                 GlassGpuResources::register(render_state, self.glass_gpu_slot.clone());
+                self.images.invalidate_gpu_backdrop();
             } else {
                 self.glass_gpu_slot.lock().take();
+                self.images.invalidate_gpu_backdrop();
                 render_state.renderer.write().callback_resources.remove::<GlassGpuResources>();
             }
             self.glass_gpu_enabled = use_glass_gpu;
@@ -1247,9 +1249,10 @@ impl eframe::App for RustsoundApp {
         trace_boot("poll");
         let has_more_inbox = self.hub.poll();
         self.hub.tick_play_all(&self.audio);
-        if self
-            .startup_confirm_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
+        if !self.safe_mode
+            && self
+                .startup_confirm_at
+                .is_some_and(|at| std::time::Instant::now() >= at)
         {
             self.startup_confirm_at = None;
             if let Ok(exe) = std::env::current_exe()

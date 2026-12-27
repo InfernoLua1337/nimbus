@@ -706,20 +706,6 @@ pub fn render_dsp_drawer(
                                     ) {
                                         changed = true;
                                     }
-                                    if toggle_row_with_help(
-                                        ui,
-                                        "dsp_wasapi",
-                                        "WASAPI Exclusive",
-                                        loc(
-                                            "Prefer low-latency exclusive audio output when available.",
-                                            "Предпочитать эксклюзивный вывод WASAPI с минимальной задержкой (с авто-откатом).",
-                                        ),
-                                        &mut cfg.wasapi_exclusive,
-                                        accent,
-                                        text_p,
-                                    ) {
-                                        changed = true;
-                                    }
 
                                     ui.add_space(6.0);
                                     let (la, lb) = audio.ab_loop();

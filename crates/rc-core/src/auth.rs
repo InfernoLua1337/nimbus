@@ -410,10 +410,14 @@ impl Drop for BrowserLoginGuard {
             self.job = std::ptr::null_mut();
         }
         let _ = self.child.kill();
+        let _ = self.child.wait();
         let dir = self.profile_dir.clone();
+        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            return;
+        }
         // Browser subprocesses may take a fraction of a second to release lock files.
         std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..12 {
                 if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
                     break;
                 }
@@ -513,6 +517,10 @@ async fn browser_socket_request(
     SystemRandom::new()
         .fill(&mut mask)
         .map_err(|_| anyhow!("WebSocket RNG failed"))?;
+    anyhow::ensure!(
+        payload.len() <= u16::MAX as usize,
+        "WebSocket payload too large"
+    );
     let mut frame = Vec::with_capacity(14 + payload.len());
     frame.push(0x81); // FIN + text
     if payload.len() < 126 {
@@ -530,7 +538,8 @@ async fn browser_socket_request(
     // A cold Firefox startup can take several seconds to answer session.new.
     // Once connected, routine cookie polling can use a short timeout.
     let response_timeout = Duration::from_secs(if id == 1 { 15 } else { 2 });
-    for _ in 0..8 {
+    let frame_io_timeout = Duration::from_secs(2);
+    for _ in 0..32 {
         let mut h2 = [0u8; 2];
         tokio::time::timeout(response_timeout, sock.read_exact(&mut h2)).await??;
         let opcode = h2[0] & 0x0F;
@@ -538,11 +547,11 @@ async fn browser_socket_request(
         let mut len = (h2[1] & 0x7F) as usize;
         if len == 126 {
             let mut ext = [0u8; 2];
-            sock.read_exact(&mut ext).await?;
+            tokio::time::timeout(frame_io_timeout, sock.read_exact(&mut ext)).await??;
             len = u16::from_be_bytes(ext) as usize;
         } else if len == 127 {
             let mut ext = [0u8; 8];
-            sock.read_exact(&mut ext).await?;
+            tokio::time::timeout(frame_io_timeout, sock.read_exact(&mut ext)).await??;
             len = u64::from_be_bytes(ext) as usize;
         }
         if len > 2 * 1024 * 1024 {
@@ -550,10 +559,10 @@ async fn browser_socket_request(
         }
         let mut mask_key = [0u8; 4];
         if masked {
-            sock.read_exact(&mut mask_key).await?;
+            tokio::time::timeout(frame_io_timeout, sock.read_exact(&mut mask_key)).await??;
         }
         let mut data = vec![0u8; len];
-        tokio::time::timeout(Duration::from_secs(2), sock.read_exact(&mut data)).await??;
+        tokio::time::timeout(frame_io_timeout, sock.read_exact(&mut data)).await??;
         if masked {
             for (i, byte) in data.iter_mut().enumerate() {
                 *byte ^= mask_key[i % 4];
@@ -795,7 +804,7 @@ where
             .unwrap_or(0);
         let profile_dir =
             std::env::temp_dir().join(format!("rustsound-signin-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&profile_dir)
+        std::fs::create_dir(&profile_dir)
             .context("Не удалось создать временный профиль входа")?;
 
         let mut command = std::process::Command::new(&browser_exe);
@@ -820,7 +829,6 @@ where
                 .arg(format!("--proxy-pac-url={pac_url}"))
                 .arg(format!("--remote-debugging-port={cdp_port}"))
                 .arg("--remote-debugging-address=127.0.0.1")
-                .arg("--remote-allow-origins=*")
                 .arg("--no-first-run")
                 .arg("--no-default-browser-check")
                 .arg("--disable-features=Translate");
@@ -1074,8 +1082,13 @@ fn dpapi_unprotect_no_entropy(cipher: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let plain = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let len = out_blob.cbData as usize;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, len);
         let vec = slice.to_vec();
+        for i in 0..len {
+            std::ptr::write_volatile(out_blob.pbData.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         LocalFree(out_blob.pbData as _);
         vec
     };
@@ -1112,17 +1125,20 @@ fn decrypt_chromium_v10_cookie(
         .ok()?;
 
     // Chromium >= 130 (cookie DB meta version >= 24) prepends SHA256(host_key) (32 bytes).
+    // Check exact host_key hash first, then full plaintext (for pre-v130 cookies still living
+    // in upgraded DBs without a 32-byte prefix), and only fall back to stripping 32 bytes if
+    // the full plaintext is not a valid token.
     let expected_hash = ring::digest::digest(&ring::digest::SHA256, host_key.as_bytes());
     let payload = if plain.len() >= 32 && &plain[..32] == expected_hash.as_ref() {
         &plain[32..]
+    } else if std::str::from_utf8(plain)
+        .ok()
+        .and_then(parse_oauth_token_input)
+        .is_some()
+    {
+        plain
     } else if meta_version >= 24 && plain.len() > 32 {
-        if let Ok(s) = std::str::from_utf8(&plain[32..])
-            && parse_oauth_token_input(s).is_some()
-        {
-            &plain[32..]
-        } else {
-            plain
-        }
+        &plain[32..]
     } else {
         plain
     };
@@ -1378,16 +1394,16 @@ pub fn scan_browser_soundcloud_cookies() -> BrowserPickupScan {
         }
         for key in key_cache.values_mut().flatten() {
             for b in key.iter_mut() {
-                *b = 0;
+                unsafe {
+                    std::ptr::write_volatile(b, 0);
+                }
             }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
 
         scan
     }
 }
-
-#[allow(dead_code)]
-fn _keep_path_import(_: &Path) {}
 
 #[cfg(test)]
 mod tests {

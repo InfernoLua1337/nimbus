@@ -522,7 +522,11 @@ impl CustomStudioConfig {
     }
 
     pub fn export_share_code(&self) -> Result<String> {
-        let json = serde_json::to_vec(self)?;
+        // Never leak the author's local filesystem paths (C:\Users\<name>\...) in exported theme codes.
+        let mut portable = self.clone();
+        portable.custom_wallpaper = None;
+        portable.custom_font_path = None;
+        let json = serde_json::to_vec(&portable)?;
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
         enc.write_all(&json)?;
         let compressed = enc.finish()?;
@@ -530,20 +534,42 @@ impl CustomStudioConfig {
     }
 
     pub fn import_share_code(raw: &str) -> Result<Self> {
+        const MAX_THEME_BYTES: usize = 256 * 1024;
         let trimmed = raw.trim();
+        anyhow::ensure!(
+            trimmed.len() <= MAX_THEME_BYTES * 2,
+            "Код темы слишком большой"
+        );
         let mut cfg: Self = if let Some(b64) = trimmed.strip_prefix("RC1:") {
+            let b64_clean = b64.trim();
+            anyhow::ensure!(
+                b64_clean.len() <= MAX_THEME_BYTES,
+                "Код темы RC1 превышает допустимый размер"
+            );
             let compressed = URL_SAFE_NO_PAD
-                .decode(b64.trim())
+                .decode(b64_clean)
                 .context("Некорректный формат кода темы RC1")?;
-            let mut dec = ZlibDecoder::new(&compressed[..]);
+            let dec = ZlibDecoder::new(&compressed[..]);
             let mut json = Vec::new();
-            dec.read_to_end(&mut json)
+            dec.take((MAX_THEME_BYTES + 1) as u64)
+                .read_to_end(&mut json)
                 .context("Не удалось распаковать код темы RC1")?;
+            anyhow::ensure!(
+                json.len() <= MAX_THEME_BYTES,
+                "Распакованная тема RC1 превышает допустимый размер"
+            );
             serde_json::from_slice(&json).context("Повреждённая структура темы RC1")?
         } else {
+            anyhow::ensure!(
+                trimmed.len() <= MAX_THEME_BYTES,
+                "JSON темы превышает допустимый размер"
+            );
             serde_json::from_str(trimmed)
                 .map_err(|e| anyhow!("Ожидался код RC1:... или JSON темы ({e})"))?
         };
+        // Strip external filesystem / UNC / URL paths from untrusted imported themes.
+        cfg.custom_wallpaper = None;
+        cfg.custom_font_path = None;
         cfg.sanitize();
         Ok(cfg)
     }
@@ -562,6 +588,9 @@ impl CustomStudioConfig {
         self.panel_gap = finite_or(self.panel_gap, 14.0, 4.0, 26.0);
         self.animation_speed = finite_or(self.animation_speed, 1.0, 0.3, 2.5);
         self.font_scale = finite_or(self.font_scale, 1.0, 0.88, 1.22);
+        self.sidebar_width = finite_or(self.sidebar_width, 210.0, 150.0, 340.0);
+        self.sidebar_inset = finite_or(self.sidebar_inset, 12.0, 0.0, 32.0);
+        self.sidebar_row_height = finite_or(self.sidebar_row_height, 36.0, 26.0, 56.0);
     }
 }
 

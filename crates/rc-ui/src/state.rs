@@ -1928,9 +1928,17 @@ impl DataHub {
     }
 
     pub fn logout(&mut self) {
+        self.login_attempt_id = self.login_attempt_id.wrapping_add(1);
         if let Some(task) = self.login_task.take() {
             task.abort();
         }
+        if let Some(task) = self.live_search_task.take() {
+            task.abort();
+        }
+        self.cancel_whisper();
+        self.lyrics_loading = false;
+        self.current_lyrics = None;
+        self.lyrics_track_id = 0;
         self.pending_session_reverify_at = None;
         self.session_reverify_attempts = 0;
         self.session_unauthorized_attempts = 0;
@@ -1999,7 +2007,11 @@ impl DataHub {
         self.reels_index = 0;
         self.comments.clear();
         self.comments_pending.clear();
+        self.comments_retry_after.clear();
+        self.waveforms.clear();
         self.waveforms_pending.clear();
+        self.waveforms_retry_after.clear();
+        self.recent_searches.clear();
         self.search_results = SearchResults::default();
         self.live_search_results = SearchResults::default();
         self.live_search_sent_query.clear();
@@ -2098,7 +2110,7 @@ impl DataHub {
         self.rt.spawn(async move {
             let cfg_for_db = cfg.clone();
             let res = tokio::task::spawn_blocking(move || {
-                storage.set_json("net_config", &cfg_for_db)?;
+                storage.set_protected_json("net_config", &cfg_for_db)?;
                 let _ = storage.set_json("net_strategy_cache_v1", &serde_json::Value::Null);
                 net.update_config(cfg_for_db);
                 Ok::<(), anyhow::Error>(())
@@ -2606,9 +2618,14 @@ impl DataHub {
         if q.is_empty() {
             return;
         }
-        // Smart URL detection: pasting any SoundCloud link opens it directly via `/resolve`!
+        // Smart URL detection: pasting a real SoundCloud link opens it directly via `/resolve`.
         let low = q.to_ascii_lowercase();
-        if low.contains("soundcloud.com/") || low.contains("on.soundcloud.com/") {
+        if rc_core::ipc::is_soundcloud_url(&q)
+            || low.starts_with("soundcloud.com/")
+            || low.starts_with("www.soundcloud.com/")
+            || low.starts_with("m.soundcloud.com/")
+            || low.starts_with("on.soundcloud.com/")
+        {
             self.resolve_and_open_url(&q);
             return;
         }
@@ -3567,9 +3584,16 @@ impl DataHub {
             return;
         };
         self.ensure_lyrics_for_track(track, false);
+        // Wait for online lyrics fetch to finish before starting heavy local Whisper downloads/ASR.
+        if self.lyrics_loading {
+            return;
+        }
         #[cfg(feature = "local-asr")]
         if !self.lyrics_whisper_attempted {
-            let ready = self.current_lyrics.as_ref().is_some_and(|l| l.alignment_revision > 0);
+            let ready = self
+                .current_lyrics
+                .as_ref()
+                .is_some_and(|l| l.alignment_revision > 0 || !l.synced.is_empty());
             self.lyrics_whisper_attempted = true;
             if !ready {
                 self.generate_local_whisper_lyrics(track.clone(), audio);
@@ -3913,7 +3937,7 @@ mod net_config_and_local_playlist_tests {
             hub.api.net().config().api_relay_base.as_deref(),
             Some("https://relay.example.com")
         );
-        let reloaded: rc_net::NetConfig = hub.api.storage().get_json("net_config").unwrap();
+        let reloaded: rc_net::NetConfig = hub.api.storage().get_protected_json("net_config").unwrap().unwrap();
         assert_eq!(reloaded.upstream_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
 
         // 5. Local offline playlist persists in SQLite across restarts & deduplicates honestly

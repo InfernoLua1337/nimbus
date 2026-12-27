@@ -215,7 +215,16 @@ fn reg_query_value(key: &str, value_name: &str) -> Option<String> {
 }
 
 fn hidden_cmd(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let resolved = if program.eq_ignore_ascii_case("reg") || program.eq_ignore_ascii_case("reg.exe")
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        sys_root.join("System32").join("reg.exe")
+    } else {
+        PathBuf::from(program)
+    };
+    let mut cmd = Command::new(resolved);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -533,7 +542,7 @@ pub fn run_install(
         .with_context(|| format!("[stage:prepare] Не удалось создать папку {}", opts.install_dir.display()))?;
     let install_dir = checked_install_dir(&opts.install_dir)?;
 
-    let target_exe = opts.install_dir.join("rustsound.exe");
+    let target_exe = install_dir.join("rustsound.exe");
     for name in [
         "rustsound.exe",
         "rustcloud.exe",
@@ -547,9 +556,7 @@ pub fn run_install(
             name
         );
     }
-    let tmp_exe = opts
-        .install_dir
-        .join(format!(".rustsound-{}.tmp", std::process::id()));
+    let tmp_exe = install_dir.join(format!(".rustsound-{}.tmp", std::process::id()));
     struct RemoveOnDrop(PathBuf);
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
@@ -954,7 +961,12 @@ pub fn run_uninstall(
     let start_menu = dirs::config_dir()
         .map(|dir| dir.join(r"Microsoft\Windows\Start Menu\Programs\Rustsound\Rustsound.lnk"));
     for link in [desktop, start_menu].into_iter().flatten() {
-        remove_shortcut_for_install(&link, &install_dir)?;
+        if let Err(err) = remove_shortcut_for_install(&link, &install_dir) {
+            setup_log(&format!(
+                "[stage:uninstall] Non-fatal shortcut cleanup error for {}: {err:#}",
+                link.display()
+            ));
+        }
     }
     for key in registered_here {
         reg_delete(key, None)?;
@@ -986,12 +998,31 @@ fn schedule_uninstaller_cleanup(uninstaller: &Path) -> Result<()> {
     let expected_hash = compute_file_sha256(uninstaller)
         .context("[stage:self_cleanup] Не удалось проверить деинсталлятор")?;
     let helper_dir = std::env::temp_dir().join(CLEANUP_HELPER_DIR);
-    std::fs::create_dir_all(&helper_dir)
-        .context("[stage:self_cleanup] Не удалось создать временную папку помощника")?;
+    if let Some(meta) = file_metadata(&helper_dir)? {
+        anyhow::ensure!(
+            meta.is_dir(),
+            "[stage:self_cleanup] Временная папка помощника не является обычным каталогом"
+        );
+    } else {
+        std::fs::create_dir(&helper_dir)
+            .context("[stage:self_cleanup] Не удалось создать временную папку помощника")?;
+    }
     let pid = std::process::id();
-    let helper_exe = helper_dir.join(format!("cleanup-{pid}.exe"));
-    std::fs::copy(uninstaller, &helper_exe)
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let helper_exe = helper_dir.join(format!("cleanup-{pid}-{stamp}.exe"));
+    let mut src = std::fs::File::open(uninstaller)
+        .context("[stage:self_cleanup] Не удалось открыть деинсталлятор")?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&helper_exe)
+        .context("[stage:self_cleanup] Не удалось создать нативный помощник удаления")?;
+    std::io::copy(&mut src, &mut dst)
         .context("[stage:self_cleanup] Не удалось подготовить нативный помощник удаления")?;
+    drop(dst);
     hidden_cmd(&helper_exe.to_string_lossy())
         .args([
             "--cleanup-uninstaller".to_string(),

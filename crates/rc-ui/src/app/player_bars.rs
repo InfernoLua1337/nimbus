@@ -993,7 +993,6 @@ impl RustsoundApp {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(root_ui, |ui| {
-                let hovered_pill = ui.rect_contains_pointer(ui.max_rect());
                 let Some(ref tr) = snap.current_track else {
                     ui.centered_and_justified(|ui| {
                         ui.label(txt_reg(
@@ -1093,33 +1092,40 @@ impl RustsoundApp {
                                 self.audio.next_track();
                             }
                             ui.add_space(6.0);
-                            if hovered_pill {
+                            let avail = ui.available_width();
+                            let show_vol = avail >= 118.0;
+                            let scr_w = if show_vol {
+                                (avail - 64.0).max(52.0)
+                            } else {
+                                avail.max(64.0)
+                            };
+                            let prog = if snap.duration_secs > 0.1 {
+                                (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                            if let Some(sf) = sc_scrubber(
+                                ui,
+                                "mp_scr",
+                                prog,
+                                snap.buffered_fraction,
+                                scr_w,
+                                accent,
+                            ) {
+                                self.audio.seek_fraction(sf);
+                            }
+                            if show_vol {
+                                ui.add_space(6.0);
                                 let mut vol = snap.volume;
                                 if sleek_slider(
                                     ui,
-                                    "mp_vol_hov",
+                                    "mp_vol",
                                     &mut vol,
                                     0.0..=1.0,
-                                    56.0,
+                                    52.0,
                                     Color32::WHITE,
                                 ) {
                                     self.audio.set_volume(vol);
-                                }
-                            } else {
-                                let prog = if snap.duration_secs > 0.1 {
-                                    (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
-                                } else {
-                                    0.0
-                                };
-                                if let Some(sf) = sc_scrubber(
-                                    ui,
-                                    "mp_scr",
-                                    prog,
-                                    snap.buffered_fraction,
-                                    ui.available_width().max(64.0),
-                                    accent,
-                                ) {
-                                    self.audio.seek_fraction(sf);
                                 }
                             }
                         });

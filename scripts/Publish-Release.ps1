@@ -14,13 +14,13 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
 if ($KeyPath.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Private key must be outside project.' }
 $config = Get-Content -LiteralPath 'release-config.json' -Raw | ConvertFrom-Json
-if ($config.repository -notmatch '^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$' -or [Convert]::FromBase64String($config.public_key).Length -ne 32) { throw 'Invalid release configuration' }
+if ($config.repository -notmatch '^(?!\.\.?/)[A-Za-z0-9_.-]{1,100}/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$' -or [Convert]::FromBase64String($config.public_key).Length -ne 32) { throw 'Invalid release configuration' }
 $manifest = Get-Content -LiteralPath 'Cargo.toml' -Raw
 $version = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"\r\n]+)"').Groups[1].Value
 if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$') { throw 'Unsupported release version' }
 if ($manifest -match 'GPL-3\.0' -and -not $SourceArchive) { throw 'GPL release requires a corresponding source archive.' }
 if ($SourceArchive -and ([IO.Path]::GetExtension($SourceArchive) -ne '.zip' -or (Get-Item -LiteralPath $SourceArchive).Length -eq 0)) { throw 'Provide a nonempty corresponding-source ZIP.' }
-& (Join-Path $root 'build-v020.ps1') -Profile $Profile
+& (Join-Path $root 'build-v110.ps1') -Profile $Profile
 $setup = Join-Path $root "target\$Profile\Rustsound-Setup.exe"
 $app = Join-Path $root "target\$Profile\rustsound.exe"
 $out = Join-Path $root "target\$Profile\latest.json"

@@ -752,7 +752,9 @@ pub struct GameModeController {
     last_check: Instant,
     last_battery_check: Instant,
     applied_low_prio: bool,
-    probe: Option<mpsc::Receiver<(Option<bool>, Option<bool>)>>,
+    probe_req_tx: Option<mpsc::Sender<(bool, bool)>>,
+    probe_res_rx: Option<mpsc::Receiver<(Option<bool>, Option<bool>)>>,
+    probe_in_flight: bool,
 }
 
 impl GameModeController {
@@ -764,7 +766,33 @@ impl GameModeController {
             last_check: Instant::now() - Duration::from_secs(10),
             last_battery_check: Instant::now() - Duration::from_secs(20),
             applied_low_prio: false,
-            probe: None,
+            probe_req_tx: None,
+            probe_res_rx: None,
+            probe_in_flight: false,
+        }
+    }
+
+    fn ensure_probe_worker(&mut self) {
+        if self.probe_req_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<(bool, bool)>();
+        let (res_tx, res_rx) = mpsc::channel::<(Option<bool>, Option<bool>)>();
+        if std::thread::Builder::new()
+            .name("rc-gamemode-probe".to_string())
+            .spawn(move || {
+                while let Ok((check_fullscreen, check_battery)) = req_rx.recv() {
+                    let battery = check_battery.then(crate::win_dwm::is_on_battery);
+                    let fullscreen = check_fullscreen.then(detect_fullscreen_game_active);
+                    if res_tx.send((fullscreen, battery)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.probe_req_tx = Some(req_tx);
+            self.probe_res_rx = Some(res_rx);
         }
     }
 
@@ -783,8 +811,8 @@ impl GameModeController {
 
     /// Call once per frame: throttles OS fullscreen check to every 2s, battery check to 10s, and syncs CPU priority.
     pub fn tick(&mut self, our_app_focused: bool) -> bool {
-        if let Some(probe) = &self.probe {
-            match probe.try_recv() {
+        if let Some(rx) = &self.probe_res_rx {
+            match rx.try_recv() {
                 Ok((fullscreen, battery)) => {
                     if let Some(fullscreen) = fullscreen {
                         self.auto_fullscreen_detected = fullscreen && !our_app_focused;
@@ -792,9 +820,13 @@ impl GameModeController {
                     if let Some(battery) = battery {
                         self.on_battery_detected = battery;
                     }
-                    self.probe = None;
+                    self.probe_in_flight = false;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.probe = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.probe_req_tx = None;
+                    self.probe_res_rx = None;
+                    self.probe_in_flight = false;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -807,20 +839,22 @@ impl GameModeController {
             && self.last_check.elapsed() >= Duration::from_secs(2);
         let check_battery = self.config.auto_battery_lite
             && self.last_battery_check.elapsed() >= Duration::from_secs(10);
-        if self.probe.is_none() && (check_fullscreen || check_battery) {
+        if !self.probe_in_flight && (check_fullscreen || check_battery) {
             if check_fullscreen {
                 self.last_check = Instant::now();
             }
             if check_battery {
                 self.last_battery_check = Instant::now();
             }
-            let (send, receive) = mpsc::channel();
-            self.probe = Some(receive);
-            std::thread::spawn(move || {
-                let battery = check_battery.then(crate::win_dwm::is_on_battery);
-                let fullscreen = check_fullscreen.then(detect_fullscreen_game_active);
-                let _ = send.send((fullscreen, battery));
-            });
+            self.ensure_probe_worker();
+            if let Some(tx) = &self.probe_req_tx {
+                if tx.send((check_fullscreen, check_battery)).is_ok() {
+                    self.probe_in_flight = true;
+                } else {
+                    self.probe_req_tx = None;
+                    self.probe_res_rx = None;
+                }
+            }
         }
 
         let active = self.is_active();
@@ -1010,6 +1044,23 @@ impl GlobalHotkeysHandle {
     /// Actions whose Windows `RegisterHotKey` call failed (usually already taken by another app).
     pub fn failed_actions(&self) -> Vec<GlobalHotkeyAction> {
         self.failed_actions.lock().clone()
+    }
+}
+
+impl Drop for GlobalHotkeysHandle {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            const WM_QUIT: u32 = 0x0012;
+            let tid = self.thread_id.swap(0, Ordering::AcqRel);
+            if tid != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid, WM_QUIT, 0, 0,
+                    );
+                }
+            }
+        }
     }
 }
 

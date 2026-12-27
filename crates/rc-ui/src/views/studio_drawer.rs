@@ -1049,9 +1049,16 @@ fn draw_presets_tab(
                     ui.add_space(4.0);
                     ui.label(txt_med(&preset.preset_name, 13.0, text_p));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_builtin = CustomStudioConfig::all_builtin_presets()
-                            .iter()
-                            .any(|b| b.preset_name == preset.preset_name);
+                        const BUILTIN_NAMES: &[&str] = &[
+                            "Obsidian Glass",
+                            "Carbon Matte",
+                            "Solar Ember",
+                            "Liquid Quartz",
+                            "Stealth Minimal",
+                            "Cyber Slate",
+                            "Midnight Frost",
+                        ];
+                        let is_builtin = BUILTIN_NAMES.contains(&preset.preset_name.as_str());
                         if !is_builtin
                             && icon_btn(
                                 ui,

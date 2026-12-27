@@ -4,13 +4,37 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 const MAX_BRIDGE_CLIENTS: usize = 32;
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_SESSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MAX_BRIDGE_HEADER_BYTES: usize = 8192;
+
+fn is_allowed_bridge_target(host: &str, port: u16) -> bool {
+    if !matches!(port, 80 | 443) {
+        return false;
+    }
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 253
+        || clean.parse::<IpAddr>().is_ok()
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    matches!(
+        clean.as_str(),
+        "soundcloud.com" | "sndcdn.com" | "soundcloud.cloud"
+    ) || clean.ends_with(".soundcloud.com")
+        || clean.ends_with(".sndcdn.com")
+        || clean.ends_with(".soundcloud.cloud")
+}
 
 /// Запущенный локальный мост (поддерживает HTTP CONNECT, SOCKS5 и раздачу `/proxy.pac` на одном порту).
 /// Использует `NetClient::connect_transport_tcp` (DoH + CloudFront + SNI Desync) без MITM и сертификатов.
@@ -112,7 +136,7 @@ async fn handle_client(client: TcpStream, bridge_port: u16, net: Arc<NetClient>)
     };
     if let Some(mut upstream) = tokio::time::timeout(BRIDGE_HANDSHAKE_TIMEOUT, handshake).await?? {
         tokio::time::timeout(
-            Duration::from_secs(8 * 60 * 60),
+            BRIDGE_SESSION_TIMEOUT,
             tokio::io::copy_bidirectional(&mut client, &mut upstream),
         )
         .await??;
@@ -168,6 +192,13 @@ async fn handle_socks5(
     client.read_exact(&mut port_bytes).await?;
     let port = u16::from_be_bytes(port_bytes);
 
+    if !is_allowed_bridge_target(&host, port) {
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(anyhow!("Локальный мост разрешает только домены SoundCloud/CDN"));
+    }
+
     if port == 443 {
         net.ensure_strategy_for_host(&host, port).await;
     }
@@ -198,20 +229,24 @@ async fn handle_http_connect(
     bridge_port: u16,
     net: Arc<NetClient>,
 ) -> Result<Option<TransportStream>> {
-    let mut header_buf = Vec::with_capacity(256);
+    let mut header_buf = Vec::with_capacity(512);
     header_buf.push(first_byte);
-    while header_buf.len() < 8192 {
-        let n = client.read_until(b'\n', &mut header_buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
+    let mut byte = [0u8; 1];
+    while header_buf.len() <= MAX_BRIDGE_HEADER_BYTES {
         if header_buf.ends_with(b"\r\n\r\n") || header_buf.ends_with(b"\n\n") {
             break;
         }
+        if header_buf.len() == MAX_BRIDGE_HEADER_BYTES {
+            client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            return Ok(None);
+        }
+        let n = client.read(&mut byte).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        header_buf.push(byte[0]);
     }
-    if header_buf.len() > 8192
-        || !(header_buf.ends_with(b"\r\n\r\n") || header_buf.ends_with(b"\n\n"))
-    {
+    if !(header_buf.ends_with(b"\r\n\r\n") || header_buf.ends_with(b"\n\n")) {
         client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
         return Ok(None);
     }
@@ -223,15 +258,13 @@ async fn handle_http_connect(
     let target = parts.next().unwrap_or("");
 
     // Раздача PAC-скрипта для обычного браузера: проксируем ТОЛЬКО домены SoundCloud/CDN!
-    if method.eq_ignore_ascii_case("GET")
-        && (target == "/proxy.pac" || target.ends_with("/proxy.pac"))
-    {
+    if method.eq_ignore_ascii_case("GET") && target == "/proxy.pac" {
         let pac = format!(
             "function FindProxyForURL(url, host) {{\n\
                host = host.toLowerCase();\n\
-               if (dnsDomainIs(host, \"soundcloud.com\") || shExpMatch(host, \"*.soundcloud.com\") ||\n\
-                   dnsDomainIs(host, \"sndcdn.com\") || shExpMatch(host, \"*.sndcdn.com\") ||\n\
-                   dnsDomainIs(host, \"soundcloud.cloud\") || shExpMatch(host, \"*.soundcloud.cloud\")) {{\n\
+               if (host === \"soundcloud.com\" || dnsDomainIs(host, \".soundcloud.com\") ||\n\
+                   host === \"sndcdn.com\" || dnsDomainIs(host, \".sndcdn.com\") ||\n\
+                   host === \"soundcloud.cloud\" || dnsDomainIs(host, \".soundcloud.cloud\")) {{\n\
                  return \"PROXY 127.0.0.1:{bridge_port}; DIRECT\";\n\
                }}\n\
                return \"DIRECT\";\n\
@@ -248,6 +281,12 @@ async fn handle_http_connect(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443)?;
+        if !is_allowed_bridge_target(&host, port) {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(None);
+        }
         if port == 443 {
             net.ensure_strategy_for_host(&host, port).await;
         }
@@ -266,23 +305,61 @@ async fn handle_http_connect(
             }
         }
     } else {
-        // Обычный не-HTTPS HTTP-запрос через прокси
+        // Обычный не-HTTPS HTTP-запрос через прокси: разрешаем только http:// на домены SoundCloud/CDN.
         let url = url::Url::parse(target)?;
+        if url.scheme() != "http" {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(None);
+        }
         let host = url
             .host_str()
             .ok_or_else(|| anyhow!("HTTP proxy request missing host"))?
             .to_string();
         let port = url.port().unwrap_or(80);
+        if !is_allowed_bridge_target(&host, port) {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(None);
+        }
         let mut upstream = net.connect_transport_tcp(&host, port).await?;
-        upstream.write_all(&header_buf).await?;
+        let mut filtered = String::with_capacity(req_text.len());
+        for line in req_text.split_inclusive('\n') {
+            if line
+                .to_ascii_lowercase()
+                .starts_with("proxy-authorization:")
+            {
+                continue;
+            }
+            filtered.push_str(line);
+        }
+        upstream.write_all(filtered.as_bytes()).await?;
         Ok(Some(upstream))
     }
 }
 
 fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
+    let target = target.trim();
+    if let Some(rest) = target.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("Некорректный IPv6-адрес CONNECT"))?;
+        if after.is_empty() {
+            return Ok((host.to_string(), default_port));
+        }
+        let port_str = after
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("Некорректный порт CONNECT"))?;
+        let port = port_str.parse::<u16>()?;
+        anyhow::ensure!(port != 0, "Нулевой порт CONNECT недопустим");
+        return Ok((host.to_string(), port));
+    }
     if let Some((h, p)) = target.rsplit_once(':') {
-        let port = p.parse::<u16>().unwrap_or(default_port);
-        Ok((h.trim_matches(&['[', ']'][..]).to_string(), port))
+        let port = p.parse::<u16>()?;
+        anyhow::ensure!(port != 0, "Нулевой порт CONNECT недопустим");
+        Ok((h.to_string(), port))
     } else {
         Ok((target.to_string(), default_port))
     }

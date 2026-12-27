@@ -1,11 +1,11 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 fn default_true() -> bool {
     true
@@ -71,29 +71,36 @@ pub struct ObsNowPlaying {
     pub loudness_lufs: Option<f32>,
 }
 
+#[derive(Debug, Clone)]
+struct ObsRuntimeConfig {
+    control_enabled: bool,
+    token: Option<String>,
+}
+
 /// Lightweight local HTTP server (`127.0.0.1:<port>`) for OBS Studio Browser Source (`/overlay`, `/now.json`)
-/// and optional JSON player control API (`/api/*`, strictly bound to localhost with optional token auth).
+/// and optional JSON player control API (`/api/*`, strictly bound to localhost with token auth & POST-only mutations).
 pub struct ObsOverlayServer {
     state: Arc<RwLock<ObsNowPlaying>>,
-    cmd_tx: mpsc::Sender<ObsControlCommand>,
+    runtime_cfg: Arc<RwLock<ObsRuntimeConfig>>,
+    cmd_tx: mpsc::SyncSender<ObsControlCommand>,
     cmd_rx: mpsc::Receiver<ObsControlCommand>,
-    stop_flag: Option<Arc<AtomicBool>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
     active_port: u16,
-    active_control_api: bool,
-    active_token: Option<String>,
 }
 
 impl ObsOverlayServer {
     pub fn new() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(64);
         Self {
             state: Arc::new(RwLock::new(ObsNowPlaying::default())),
+            runtime_cfg: Arc::new(RwLock::new(ObsRuntimeConfig {
+                control_enabled: true,
+                token: None,
+            })),
             cmd_tx,
             cmd_rx,
-            stop_flag: None,
+            shutdown_tx: None,
             active_port: 0,
-            active_control_api: true,
-            active_token: None,
         }
     }
 
@@ -117,36 +124,52 @@ impl ObsOverlayServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        if self.stop_flag.is_some()
-            && self.active_port == port
-            && self.active_control_api == cfg.enable_control_api
-            && self.active_token == clean_token
+
+        // Update token/control flag live without closing/rebinding the listening socket on the same port.
         {
+            let mut rcfg = self.runtime_cfg.write();
+            rcfg.control_enabled = cfg.enable_control_api;
+            rcfg.token = clean_token;
+        }
+
+        if self.shutdown_tx.is_some() && self.active_port == port {
             return;
         }
         self.stop();
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_cl = stop.clone();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_cl = self.state.clone();
+        let rcfg_cl = self.runtime_cfg.clone();
         let cmd_tx = self.cmd_tx.clone();
-        let control_enabled = cfg.enable_control_api;
-        let token_cl = clean_token.clone();
 
-        self.stop_flag = Some(stop);
+        self.shutdown_tx = Some(shutdown_tx);
         self.active_port = port;
-        self.active_control_api = control_enabled;
-        self.active_token = clean_token;
 
         rt.spawn(async move {
-            let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+            let mut listener_opt = None;
+            for attempt in 0..5 {
+                match TcpListener::bind(("127.0.0.1", port)).await {
+                    Ok(l) => {
+                        listener_opt = Some(l);
+                        break;
+                    }
+                    Err(_) if attempt < 4 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some(listener) = listener_opt else {
                 tracing::warn!("OBS overlay failed to bind 127.0.0.1:{port}");
                 return;
             };
             let conn_limit = Arc::new(tokio::sync::Semaphore::new(32));
             let io_timeout = std::time::Duration::from_secs(3);
-            while !stop_cl.load(Ordering::Relaxed) {
+            loop {
                 tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
                     acc = listener.accept() => {
                         let Ok((mut sock, _)) = acc else { continue; };
                         let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
@@ -154,67 +177,162 @@ impl ObsOverlayServer {
                             continue;
                         };
                         let st = state_cl.clone();
+                        let rcfg = rcfg_cl.clone();
                         let tx = cmd_tx.clone();
-                        let expected_token = token_cl.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let mut buf = [0u8; 4096];
-                            let n = match tokio::time::timeout(io_timeout, sock.read(&mut buf)).await {
-                                Ok(Ok(n)) if n > 0 => n,
-                                _ => return,
+                            let Ok(req_bytes) = read_http_request(&mut sock, io_timeout).await else {
+                                return;
                             };
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req_bytes.is_empty() {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&req_bytes);
+                            let snap_cfg = rcfg.read().clone();
                             let resp = handle_local_http_request(
                                 &req,
                                 &st,
                                 &tx,
-                                control_enabled,
-                                expected_token.as_deref(),
+                                snap_cfg.control_enabled,
+                                snap_cfg.token.as_deref(),
                             );
                             let _ = tokio::time::timeout(io_timeout, sock.write_all(resp.as_bytes())).await;
                         });
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                 }
             }
         });
     }
 
     pub fn stop(&mut self) {
-        if let Some(f) = self.stop_flag.take() {
-            f.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
         }
         self.active_port = 0;
     }
 }
 
-fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+async fn read_http_request(
+    sock: &mut tokio::net::TcpStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    const MAX_REQ: usize = 4096;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let mut expected_total: Option<usize> = None;
+
+    let res = tokio::time::timeout(timeout, async {
+        while buf.len() < MAX_REQ {
+            let to_read = (MAX_REQ - buf.len()).min(chunk.len());
+            let n = sock.read(&mut chunk[..to_read]).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if expected_total.is_none()
+                && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let body_start = hdr_end + 4;
+                let hdr_text = String::from_utf8_lossy(&buf[..hdr_end]);
+                let content_len = hdr_text
+                    .lines()
+                    .skip(1)
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some((body_start + content_len).min(MAX_REQ));
+            }
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => Ok(buf),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Ok(buf),
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return Some(v);
+            return Some(percent_decode(v));
         }
     }
     None
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_authorized(req_headers: &str, query: &str, expected: Option<&str>) -> bool {
     let Some(secret) = expected else {
         return true;
     };
-    if parse_query_param(query, "token") == Some(secret) {
+    if let Some(tok) = parse_query_param(query, "token")
+        && constant_time_eq(&tok, secret)
+    {
         return true;
     }
     for line in req_headers.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             let val = val.trim();
-            if name.eq_ignore_ascii_case("x-api-token") && val == secret {
+            if name.eq_ignore_ascii_case("x-api-token") && constant_time_eq(val, secret) {
                 return true;
             }
             if name.eq_ignore_ascii_case("authorization")
-                && let Some(bearer) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer "))
-                && bearer.trim() == secret
+                && let Some(bearer) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                && constant_time_eq(bearer.trim(), secret)
             {
                 return true;
             }
@@ -223,9 +341,14 @@ fn is_authorized(req_headers: &str, query: &str, expected: Option<&str>) -> bool
     false
 }
 
-fn format_http_response(status: &str, content_type: &str, body: &str) -> String {
+fn format_http_response(status: &str, content_type: &str, body: &str, allow_cors: bool) -> String {
+    let cors_headers = if allow_cors {
+        "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n"
+    } else {
+        ""
+    };
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Token\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cors_headers}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -233,7 +356,7 @@ fn format_http_response(status: &str, content_type: &str, body: &str) -> String 
 fn handle_local_http_request(
     raw_req: &str,
     state: &RwLock<ObsNowPlaying>,
-    tx: &mpsc::Sender<ObsControlCommand>,
+    tx: &mpsc::SyncSender<ObsControlCommand>,
     control_enabled: bool,
     expected_token: Option<&str>,
 ) -> String {
@@ -245,25 +368,27 @@ fn handle_local_http_request(
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
     if method.eq_ignore_ascii_case("OPTIONS") {
-        return format_http_response("204 No Content", "text/plain", "");
+        let is_public_obs = matches!(path, "/" | "/overlay" | "/now.json");
+        return format_http_response("204 No Content", "text/plain", "", is_public_obs);
     }
 
     // OBS Overlay HTML & read-only now-playing JSON
     if path == "/" || path == "/overlay" {
-        return format_http_response("200 OK", "text/html; charset=utf-8", OBS_OVERLAY_HTML);
+        return format_http_response("200 OK", "text/html; charset=utf-8", OBS_OVERLAY_HTML, true);
     }
     if path == "/now.json" {
         let json = serde_json::to_string(&*state.read()).unwrap_or_else(|_| "{}".to_string());
-        return format_http_response("200 OK", "application/json; charset=utf-8", &json);
+        return format_http_response("200 OK", "application/json; charset=utf-8", &json, true);
     }
 
-    // Extended Local Control API (`/api/*`)
+    // Extended Local Control API (`/api/*`) — no wildcard CORS, POST-only mutations!
     if path.starts_with("/api/") {
         if !control_enabled {
             return format_http_response(
                 "403 Forbidden",
                 "application/json; charset=utf-8",
                 r#"{"ok":false,"error":"control_api_disabled"}"#,
+                false,
             );
         }
         if !is_authorized(headers_part, query, expected_token) {
@@ -271,11 +396,22 @@ fn handle_local_http_request(
                 "401 Unauthorized",
                 "application/json; charset=utf-8",
                 r#"{"ok":false,"error":"unauthorized"}"#,
+                false,
             );
         }
         if path == "/api/status" {
             let json = serde_json::to_string(&*state.read()).unwrap_or_else(|_| "{}".to_string());
-            return format_http_response("200 OK", "application/json; charset=utf-8", &json);
+            return format_http_response("200 OK", "application/json; charset=utf-8", &json, false);
+        }
+
+        // Prevent cross-site GET CSRF against playback/volume/EQ control endpoints.
+        if !method.eq_ignore_ascii_case("POST") {
+            return format_http_response(
+                "405 Method Not Allowed",
+                "application/json; charset=utf-8",
+                r#"{"ok":false,"error":"method_not_allowed"}"#,
+                false,
+            );
         }
 
         let json_body: Option<serde_json::Value> =
@@ -295,7 +431,8 @@ fn handle_local_http_request(
                             .as_ref()
                             .and_then(|j| j.get("volume").and_then(|v| v.as_f64()))
                             .map(|v| v as f32)
-                    });
+                    })
+                    .filter(|val| val.is_finite());
                 v.map(|val| ObsControlCommand::SetVolume(val.clamp(0.0, 1.0)))
             }
             "/api/seek" => {
@@ -305,12 +442,12 @@ fn handle_local_http_request(
                         json_body
                             .as_ref()
                             .and_then(|j| j.get("seconds").and_then(|v| v.as_f64()))
-                    });
+                    })
+                    .filter(|sec| sec.is_finite());
                 s.map(|sec| ObsControlCommand::Seek(sec.max(0.0)))
             }
             "/api/eq" => {
                 let preset = parse_query_param(query, "preset")
-                    .map(ToString::to_string)
                     .or_else(|| {
                         json_body
                             .as_ref()
@@ -324,17 +461,19 @@ fn handle_local_http_request(
 
         return match cmd {
             Some(c) => {
-                let _ = tx.send(c);
+                let _ = tx.try_send(c);
                 format_http_response(
                     "200 OK",
                     "application/json; charset=utf-8",
                     r#"{"ok":true}"#,
+                    false,
                 )
             }
             None => format_http_response(
                 "400 Bad Request",
                 "application/json; charset=utf-8",
                 r#"{"ok":false,"error":"invalid_endpoint_or_params"}"#,
+                false,
             ),
         };
     }
@@ -343,6 +482,7 @@ fn handle_local_http_request(
         "404 Not Found",
         "application/json; charset=utf-8",
         r#"{"ok":false,"error":"not_found"}"#,
+        false,
     )
 }
 
@@ -384,7 +524,8 @@ async function tick(){
     card.classList.remove('hidden');
     document.getElementById('title').textContent=d.title;
     document.getElementById('artist').textContent=d.artist;
-    if(d.artwork_url) document.getElementById('art').src=d.artwork_url;
+    const art=document.getElementById('art');
+    if(d.artwork_url && /^https:\/\//i.test(d.artwork_url)){ art.src=d.artwork_url; } else { art.removeAttribute('src'); }
     document.getElementById('fill').style.width=(Math.max(0,Math.min(1,d.progress||0))*100).toFixed(1)+'%';
   }catch(_){}
 }
@@ -416,7 +557,29 @@ mod tests {
             eq_preset: "Flat".into(),
             ..Default::default()
         });
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
+
+        // Mutating GET requests must be rejected with 405 Method Not Allowed (CSRF protection)
+        let r_get = handle_local_http_request(
+            "GET /api/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-123\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            Some("secret-123"),
+        );
+        assert!(r_get.starts_with("HTTP/1.1 405 Method Not Allowed"));
+        assert!(rx.try_recv().is_err());
+
+        // Non-finite volume (NaN) must be rejected with 400 Bad Request
+        let r_nan = handle_local_http_request(
+            "POST /api/volume?value=NaN HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-123\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            Some("secret-123"),
+        );
+        assert!(r_nan.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
 
         // Unauthorized when token is configured
         let r_unauth = handle_local_http_request(

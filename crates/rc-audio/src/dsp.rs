@@ -357,10 +357,26 @@ impl Default for Biquad {
     }
 }
 
+#[inline(always)]
+fn finite_clamp(v: f32, def: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { def }
+}
+
+#[inline(always)]
+fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
 impl Biquad {
     fn set_peaking(&mut self, sample_rate: f32, freq: f32, q: f32, gain_db: f32) {
-        let clamped_f = freq.clamp(20.0, sample_rate * 0.45);
-        if gain_db.abs() < 0.05 {
+        let clamped_f = finite_clamp(freq, 1000.0, 20.0, sample_rate * 0.45);
+        let safe_q = finite_clamp(q, 1.0, 0.3, 8.0);
+        let safe_gain = finite_clamp(gain_db, 0.0, -12.0, 12.0);
+        if safe_gain.abs() < 0.05 {
             self.b0 = 1.0;
             self.b1 = 0.0;
             self.b2 = 0.0;
@@ -368,10 +384,10 @@ impl Biquad {
             self.a2 = 0.0;
             return;
         }
-        let a = 10.0_f32.powf(gain_db / 40.0);
+        let a = 10.0_f32.powf(safe_gain / 40.0);
         let w0 = 2.0 * PI * clamped_f / sample_rate;
         let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
+        let alpha = w0.sin() / (2.0 * safe_q);
 
         let b0 = 1.0 + alpha * a;
         let b1 = -2.0 * cos_w0;
@@ -388,7 +404,8 @@ impl Biquad {
     }
 
     fn set_low_shelf(&mut self, sample_rate: f32, freq: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 {
+        let safe_gain = finite_clamp(gain_db, 0.0, -12.0, 12.0);
+        if safe_gain.abs() < 0.05 {
             self.b0 = 1.0;
             self.b1 = 0.0;
             self.b2 = 0.0;
@@ -483,9 +500,10 @@ impl Biquad {
 
     #[inline(always)]
     fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let x = flush_denormal(x);
+        let y = flush_denormal(self.b0 * x + self.z1);
+        self.z1 = flush_denormal(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = flush_denormal(self.b2 * x - self.a2 * y);
         y
     }
 
@@ -513,8 +531,8 @@ impl CombFilter {
     #[inline(always)]
     fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
         let out = self.buf[self.idx];
-        self.filter_store = out * (1.0 - damp) + self.filter_store * damp;
-        self.buf[self.idx] = input + self.filter_store * feedback;
+        self.filter_store = flush_denormal(out * (1.0 - damp) + self.filter_store * damp);
+        self.buf[self.idx] = flush_denormal(input + self.filter_store * feedback);
         self.idx += 1;
         if self.idx >= self.buf.len() {
             self.idx = 0;
@@ -544,8 +562,8 @@ impl AllpassFilter {
     #[inline(always)]
     fn process(&mut self, input: f32) -> f32 {
         let buf_out = self.buf[self.idx];
-        let out = -input + buf_out;
-        self.buf[self.idx] = input + buf_out * 0.5;
+        let out = flush_denormal(-input + buf_out);
+        self.buf[self.idx] = flush_denormal(input + buf_out * 0.5);
         self.idx += 1;
         if self.idx >= self.buf.len() {
             self.idx = 0;
@@ -593,9 +611,9 @@ impl StereoReverb {
 
     #[inline(always)]
     fn process(&mut self, l: f32, r: f32, room: f32, damp: f32, wet: f32) -> (f32, f32) {
-        let input = (l + r) * 0.14;
-        let fb = room.clamp(0.2, 0.94);
-        let d = damp.clamp(0.05, 0.85);
+        let input = flush_denormal((l + r) * 0.14);
+        let fb = finite_clamp(room, 0.55, 0.2, 0.94);
+        let d = finite_clamp(damp, 0.45, 0.05, 0.85);
 
         let mut out_l = 0.0_f32;
         let mut out_r = 0.0_f32;
@@ -612,7 +630,7 @@ impl StereoReverb {
             out_r = ap.process(out_r);
         }
 
-        let w = wet.clamp(0.0, 0.85);
+        let w = finite_clamp(wet, 0.0, 0.0, 0.85);
         let dry = 1.0 - w * 0.45;
         (l * dry + out_l * w, r * dry + out_r * w)
     }
@@ -767,12 +785,17 @@ pub struct DspProcessor {
     lofi_l: Biquad,
     lofi_r: Biquad,
     preamp_lin: f32,
+    lofi_drive: f32,
+    lofi_inv_tanh: f32,
+    target_rms_cached: f32,
+    track_norm_gain_cached: Option<f32>,
     reverb: StereoReverb,
     fft: Arc<dyn Fft<f32>>,
     fft_ring: [f32; 1024],
     fft_cursor: usize,
     fft_samples_since_compute: usize,
     fft_scratch: Vec<Complex<f32>>,
+    fft_inplace_scratch: Vec<Complex<f32>>,
     hann: [f32; 1024],
     rms_env: f32,
     norm_gain: f32,
@@ -787,6 +810,7 @@ impl DspProcessor {
         let sr = (sample_rate.max(22050)) as f32;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(1024);
+        let scratch_len = fft.get_inplace_scratch_len();
         let mut hann = [0.0_f32; 1024];
         for (i, h) in hann.iter_mut().enumerate() {
             *h = 0.5 * (1.0 - (2.0 * PI * i as f32 / 1023.0).cos());
@@ -804,12 +828,17 @@ impl DspProcessor {
             lofi_l: Biquad::default(),
             lofi_r: Biquad::default(),
             preamp_lin: 1.0,
+            lofi_drive: 1.0,
+            lofi_inv_tanh: 1.0 / 1.0_f32.tanh(),
+            target_rms_cached: 0.2,
+            track_norm_gain_cached: None,
             reverb: StereoReverb::new(sr),
             fft,
             fft_ring: [0.0; 1024],
             fft_cursor: 0,
             fft_samples_since_compute: 0,
             fft_scratch: vec![Complex::new(0.0, 0.0); 1024],
+            fft_inplace_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             hann,
             rms_env: 0.18,
             norm_gain: 1.0,
@@ -822,14 +851,27 @@ impl DspProcessor {
         proc
     }
 
+    fn refresh_norm_cache(&mut self) {
+        let target_lufs = finite_clamp(self.config.target_lufs, -14.0, -23.0, -9.0);
+        self.target_rms_cached = 10.0_f32
+            .powf((target_lufs + 0.691) / 20.0)
+            .clamp(0.06, 0.35);
+        self.track_norm_gain_cached = self.track_lufs.map(|track_lufs| {
+            let delta_db = (target_lufs - track_lufs).clamp(-12.0, 12.0);
+            10.0_f32.powf(delta_db / 20.0)
+        });
+    }
+
     pub fn apply_config(&mut self, cfg: DspConfig) {
         self.config = cfg;
-        self.preamp_lin = 10.0_f32.powf((self.config.preamp_db.clamp(-12.0, 12.0) - self.config.headroom_db()) / 20.0);
+        let preamp = finite_clamp(self.config.preamp_db, 0.0, -12.0, 12.0);
+        let headroom = finite_clamp(self.config.headroom_db(), 0.0, 0.0, 24.0);
+        self.preamp_lin = 10.0_f32.powf((preamp - headroom) / 20.0);
         for (i, &center) in self.config.eq_centers.iter().enumerate() {
-            let freq = center.clamp(20.0,(self.sample_rate*0.45).min(20000.0));
-            let q = self.config.eq_q[i].clamp(0.3,8.0);
+            let freq = finite_clamp(center, 1000.0, 20.0, (self.sample_rate * 0.45).min(20000.0));
+            let q = finite_clamp(self.config.eq_q[i], 1.0, 0.3, 8.0);
             let g = if self.config.eq_enabled {
-                self.config.eq_gains_db[i].clamp(-12.0, 12.0)
+                finite_clamp(self.config.eq_gains_db[i], 0.0, -12.0, 12.0)
             } else {
                 0.0
             };
@@ -837,23 +879,33 @@ impl DspProcessor {
             self.eq_r[i].set_peaking(self.sample_rate, freq, q, g);
         }
         self.config.extra_count = self.config.extra_count.min(21);
-        for (i,&[hz,gain,q]) in self.config.extra_eq.iter().take(self.config.extra_count).enumerate() {
-            let hz = hz.clamp(20.0, (self.sample_rate*0.45).min(20000.0));
-            for filter in [&mut self.eq_l[10+i], &mut self.eq_r[10+i]] {
-                filter.set_peaking(self.sample_rate,hz,q.clamp(0.3,8.0),gain.clamp(-12.0,12.0));
+        for (i, &[hz, gain, q]) in self
+            .config
+            .extra_eq
+            .iter()
+            .take(self.config.extra_count)
+            .enumerate()
+        {
+            let hz = finite_clamp(hz, 1000.0, 20.0, (self.sample_rate * 0.45).min(20000.0));
+            let safe_q = finite_clamp(q, 1.0, 0.3, 8.0);
+            let safe_gain = finite_clamp(gain, 0.0, -12.0, 12.0);
+            for filter in [&mut self.eq_l[10 + i], &mut self.eq_r[10 + i]] {
+                filter.set_peaking(self.sample_rate, hz, safe_q, safe_gain);
             }
         }
-        let bass = self.config.bass_boost_db.clamp(0.0, 12.0);
+        let bass = finite_clamp(self.config.bass_boost_db, 0.0, 0.0, 12.0);
         self.bass_l.set_low_shelf(self.sample_rate, 78.0, bass);
         self.bass_r.set_low_shelf(self.sample_rate, 78.0, bass);
 
-        let treble = self.config.treble_boost_db.clamp(-6.0, 10.0);
+        let treble = finite_clamp(self.config.treble_boost_db, 0.0, -6.0, 10.0);
         self.treble_l
             .set_high_shelf(self.sample_rate, 8500.0, treble);
         self.treble_r
             .set_high_shelf(self.sample_rate, 8500.0, treble);
 
-        let lofi = self.config.lofi_warmth.clamp(0.0, 1.0);
+        let lofi = finite_clamp(self.config.lofi_warmth, 0.0, 0.0, 1.0);
+        self.lofi_drive = 1.0 + lofi * 0.55;
+        self.lofi_inv_tanh = 1.0 / self.lofi_drive.tanh().max(1e-4);
         if lofi > 0.02 {
             // Smooth analog roll-off from 14 kHz down to 2.2 kHz
             let cutoff = 14_000.0 * (2200.0_f32 / 14_000.0).powf(lofi);
@@ -863,10 +915,15 @@ impl DspProcessor {
         if !self.config.reverb_enabled {
             self.reverb.clear();
         }
+        self.refresh_norm_cache();
     }
 
     pub fn set_track_loudness(&mut self, lufs: Option<f32>) {
-        self.track_lufs = lufs.filter(|v| v.is_finite() && *v > -65.0 && *v <= 3.0);
+        let next = lufs.filter(|v| v.is_finite() && *v > -65.0 && *v <= 3.0);
+        if self.track_lufs != next {
+            self.track_lufs = next;
+            self.refresh_norm_cache();
+        }
     }
 
     pub fn reset_state(&mut self) {
@@ -884,6 +941,11 @@ impl DspProcessor {
         self.lofi_r.reset();
         self.reverb.clear();
         self.comp_env = 0.0;
+        self.rms_env = 0.18;
+        self.norm_gain = 1.0;
+        self.fft_ring.fill(0.0);
+        self.fft_cursor = 0;
+        self.fft_samples_since_compute = 0;
         self.spectrum.fill(0.0);
     }
 
@@ -894,51 +956,57 @@ impl DspProcessor {
     }
 
     pub(crate) fn process_with_gain(&mut self, mut l: f32, mut r: f32, gain: f32) -> (f32, f32) {
+        l = flush_denormal(l);
+        r = flush_denormal(r);
+        let gain = finite_clamp(gain, 0.0, 0.0, 4.0);
         if (self.preamp_lin - 1.0).abs() > 0.005 {
             l *= self.preamp_lin;
             r *= self.preamp_lin;
         }
         if self.config.eq_enabled {
-            for i in 0..10+self.config.extra_count {
+            let bands = (10 + self.config.extra_count).min(31);
+            for i in 0..bands {
                 l = self.eq_l[i].process(l);
                 r = self.eq_r[i].process(r);
             }
         }
-        if self.config.bass_boost_db > 0.05 {
+        if self.config.bass_boost_db.is_finite() && self.config.bass_boost_db > 0.05 {
             l = self.bass_l.process(l);
             r = self.bass_r.process(r);
         }
-        if self.config.treble_boost_db.abs() > 0.05 {
+        if self.config.treble_boost_db.is_finite() && self.config.treble_boost_db.abs() > 0.05 {
             l = self.treble_l.process(l);
             r = self.treble_r.process(r);
         }
-        if self.config.lofi_warmth > 0.02 {
+        if self.config.lofi_warmth.is_finite() && self.config.lofi_warmth > 0.02 {
             l = self.lofi_l.process(l);
             r = self.lofi_r.process(r);
-            let drive = 1.0 + self.config.lofi_warmth * 0.55;
-            l = (l * drive).tanh() / drive.tanh();
-            r = (r * drive).tanh() / drive.tanh();
+            l = (l * self.lofi_drive).tanh() * self.lofi_inv_tanh;
+            r = (r * self.lofi_drive).tanh() * self.lofi_inv_tanh;
         }
         if self.config.mono_mode {
             let m = 0.5 * (l + r);
             l = m;
             r = m;
-        } else if (self.config.stereo_width - 1.0).abs() > 0.01 {
-            let w = self.config.stereo_width.clamp(0.0, 2.0);
+        } else if self.config.stereo_width.is_finite() && (self.config.stereo_width - 1.0).abs() > 0.01 {
+            let w = finite_clamp(self.config.stereo_width, 1.0, 0.0, 2.0);
             let mid = 0.5 * (l + r);
             let side = 0.5 * (l - r) * w;
             l = mid + side;
             r = mid - side;
         }
-        if self.config.balance.abs() > 0.01 {
-            let b = self.config.balance.clamp(-1.0, 1.0);
+        if self.config.balance.is_finite() && self.config.balance.abs() > 0.01 {
+            let b = finite_clamp(self.config.balance, 0.0, -1.0, 1.0);
             if b > 0.0 {
                 l *= 1.0 - b;
             } else {
                 r *= 1.0 + b;
             }
         }
-        if self.config.reverb_enabled && self.config.reverb_wet > 0.01 {
+        if self.config.reverb_enabled
+            && self.config.reverb_wet.is_finite()
+            && self.config.reverb_wet > 0.01
+        {
             let (rl, rr) = self.reverb.process(
                 l,
                 r,
@@ -950,9 +1018,9 @@ impl DspProcessor {
             r = rr;
         }
         if self.config.compressor_enabled {
-            let peak = l.abs().max(r.abs());
+            let peak = flush_denormal(l.abs().max(r.abs()));
             let coeff = if peak > self.comp_env { 0.015 } else { 0.0005 };
-            self.comp_env += (peak - self.comp_env) * coeff;
+            self.comp_env = flush_denormal(self.comp_env + (peak - self.comp_env) * coeff);
             let thresh = 0.45_f32;
             if self.comp_env > thresh {
                 let over = self.comp_env / thresh;
@@ -968,23 +1036,20 @@ impl DspProcessor {
         // EBU R128 / ReplayGain Loudness Normalization (exact integrated LUFS gain when known,
         // seamlessly falling back to target-calibrated smooth RMS leveling while streaming initial frames).
         if self.config.normalize_loudness {
-            let target_lufs = self.config.target_lufs.clamp(-23.0, -9.0);
-            let desired = if let Some(track_lufs) = self.track_lufs {
-                let delta_db = (target_lufs - track_lufs).clamp(-12.0, 12.0);
-                10.0_f32.powf(delta_db / 20.0)
+            let desired = if let Some(cached_gain) = self.track_norm_gain_cached {
+                cached_gain
             } else {
-                let energy = 0.5 * (l * l + r * r);
-                self.rms_env = self.rms_env * 0.9994 + energy * 0.0006;
+                let energy = flush_denormal(0.5 * (l * l + r * r));
+                self.rms_env = flush_denormal(self.rms_env * 0.9994 + energy * 0.0006);
                 let rms = self.rms_env.sqrt().max(0.015);
-                let target_rms = 10.0_f32.powf((target_lufs + 0.691) / 20.0).clamp(0.06, 0.35);
-                (target_rms / rms).clamp(0.45, 2.25)
+                (self.target_rms_cached / rms).clamp(0.45, 2.25)
             };
             // Smooth attack/release to prevent pops or pumping on track switches
-            self.norm_gain = self.norm_gain * 0.9992 + desired * 0.0008;
+            self.norm_gain = finite_clamp(self.norm_gain * 0.9992 + desired * 0.0008, 1.0, 0.1, 4.0);
             l *= self.norm_gain;
             r *= self.norm_gain;
         } else {
-            self.norm_gain = self.norm_gain * 0.998 + 0.002;
+            self.norm_gain = finite_clamp(self.norm_gain * 0.998 + 0.002, 1.0, 0.1, 4.0);
         }
 
         // Мягкий сатуратор/лимитер, исключающий цифровой клиппинг при высоком Bass Boost
@@ -1010,10 +1075,12 @@ impl DspProcessor {
             let sample = self.fft_ring[(self.fft_cursor + i) & 1023] * self.hann[i];
             self.fft_scratch[i] = Complex::new(sample, 0.0);
         }
-        self.fft.process(&mut self.fft_scratch);
+        // Zero-allocation real-time FFT using pre-allocated scratch buffer.
+        self.fft
+            .process_with_scratch(&mut self.fft_scratch, &mut self.fft_inplace_scratch);
 
-        // Логарифмическое разбиение бинов 1..512 на SPECTRUM_BARS полос (25 Гц .. ~16 кГц)
-        let max_bin = 460.0_f32;
+        // Логарифмическое разбиение бинов 1..512 на SPECTRUM_BARS полос (25 Гц .. ~16 кГц с учётом sample_rate)
+        let max_bin = (16_000.0 * 1024.0 / self.sample_rate.max(22050.0)).clamp(64.0, 510.0);
         for bar in 0..SPECTRUM_BARS {
             let t0 = bar as f32 / SPECTRUM_BARS as f32;
             let t1 = (bar + 1) as f32 / SPECTRUM_BARS as f32;

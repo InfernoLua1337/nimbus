@@ -22,6 +22,25 @@ use tokio_rustls::TlsConnector;
 const STALE_FALLBACK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_RETRY_GRACE: Duration = Duration::from_secs(30);
 const STAGGER_BACKUP_DELAY: Duration = Duration::from_millis(300);
+const MAX_DNS_CACHE_ENTRIES: usize = 512;
+const MAX_DOH_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn is_valid_dns_domain(domain: &str) -> bool {
+    let d = domain.trim_end_matches('.');
+    !d.is_empty()
+        && d.len() <= 253
+        && !d.starts_with('.')
+        && !d.contains("..")
+        && d.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
 
 type InFlightTx = Arc<watch::Sender<Option<Result<Vec<IpAddr>, String>>>>;
 
@@ -138,6 +157,23 @@ impl DohResolver {
 
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+    }
+
+    fn insert_cache(&self, key: String, entry: CachedDns) {
+        let mut cache = self.cache.write();
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&key) {
+            let now = Instant::now();
+            cache.retain(|_, v| v.stale_until > now);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, entry);
     }
 
     fn fresh_cached(&self, key: &str) -> Option<Vec<IpAddr>> {
@@ -291,7 +327,7 @@ impl DohResolver {
                     self.last_provider_idx.store(ep_idx, Ordering::Relaxed);
                     *self.last_provider.write() = provider_name.to_string();
                     let now = Instant::now();
-                    self.cache.write().insert(
+                    self.insert_cache(
                         key.to_string(),
                         CachedDns {
                             ips: ips.clone(),
@@ -313,7 +349,7 @@ impl DohResolver {
             if !addrs.is_empty() {
                 *self.last_provider.write() = "System DNS (fallback)".to_string();
                 let now = Instant::now();
-                self.cache.write().insert(
+                self.insert_cache(
                     key.to_string(),
                     CachedDns {
                         ips: addrs.clone(),
@@ -325,16 +361,22 @@ impl DohResolver {
             }
         }
 
-        // Stale-while-revalidate fallback during temporary DNS outages
+        // Stale-while-revalidate fallback during temporary DNS outages (preserve original stale_until!)
         if let Some(stale_ips) = stale_fallback {
             tracing::warn!("DNS lookup failed for {host}; serving stale cached IPs");
             let now = Instant::now();
-            self.cache.write().insert(
+            let existing_stale_until = self
+                .cache
+                .read()
+                .get(key)
+                .map(|c| c.stale_until)
+                .unwrap_or(now + STALE_RETRY_GRACE);
+            self.insert_cache(
                 key.to_string(),
                 CachedDns {
                     ips: stale_ips.clone(),
                     expires_at: now + STALE_RETRY_GRACE,
-                    stale_until: now + STALE_FALLBACK_TTL,
+                    stale_until: existing_stale_until,
                 },
             );
             return Ok(stale_ips);
@@ -350,6 +392,7 @@ async fn query_endpoint(
     domain: &str,
     desync: DesyncStrategy,
 ) -> Result<(Vec<IpAddr>, u64)> {
+    anyhow::ensure!(is_valid_dns_domain(domain), "Invalid DNS domain for DoH");
     let addr = SocketAddr::new(ep.ip, 443);
     let tcp = TcpStream::connect(addr).await?;
     let wrapped = DesyncTcpStream::new(tcp, desync);
@@ -371,7 +414,23 @@ async fn query_endpoint(
         .body(Empty::<Bytes>::new())?;
 
     let resp = sender.send_request(req).await?;
-    let body = resp.into_body().collect().await?.to_bytes();
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "DoH endpoint returned HTTP {}",
+        resp.status()
+    );
+    let mut body_stream = resp.into_body();
+    let mut body = Vec::new();
+    while let Some(frame) = body_stream.frame().await {
+        let frame = frame?;
+        if let Some(data) = frame.data_ref() {
+            anyhow::ensure!(
+                data.len() <= MAX_DOH_RESPONSE_BYTES.saturating_sub(body.len()),
+                "DoH response exceeds safety limit"
+            );
+            body.extend_from_slice(data);
+        }
+    }
     let parsed: DohJsonResp = serde_json::from_slice(&body)?;
 
     let mut ips = Vec::new();

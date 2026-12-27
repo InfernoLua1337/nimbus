@@ -1881,10 +1881,23 @@ impl NetClient {
                             format!("{host}:{port}")
                         },
                     )
-                    .header("User-Agent", DEFAULT_USER_AGENT)
-                    .header("Accept", "*/*")
-                    .header("Accept-Encoding", "gzip, deflate")
-                    .header("Connection", "keep-alive");
+                let has_extra = |name: &str| {
+                    extra_headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+                };
+                if !has_extra("user-agent") {
+                    req_builder = req_builder.header("User-Agent", DEFAULT_USER_AGENT);
+                }
+                if !has_extra("accept") {
+                    req_builder = req_builder.header("Accept", "*/*");
+                }
+                if !has_extra("accept-encoding") {
+                    req_builder = req_builder.header("Accept-Encoding", "gzip, deflate");
+                }
+                if !has_extra("connection") {
+                    req_builder = req_builder.header("Connection", "keep-alive");
+                }
 
                 for (k, v) in extra_headers {
                     if k.eq_ignore_ascii_case("proxy-authorization")
@@ -1969,7 +1982,8 @@ impl NetClient {
                     }
                     Err(e) => {
                         self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
-                        if let Some(edge) = self.cf_pool.cached_edge()
+                        if proxy_route.is_none()
+                            && let Some(edge) = self.cf_pool.cached_edge()
                             && is_cloudfront_soundcloud_host(&host)
                         {
                             self.cf_pool.mark_bad(edge.ip);
@@ -2384,6 +2398,45 @@ fn decode_content_encoding(headers: &HeaderMap, raw: Bytes) -> Result<Bytes> {
     }
 }
 
+fn percent_decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn validate_connect_host(host: &str) -> Result<String> {
+    let clean = host.trim();
+    if clean.is_empty()
+        || clean.len() > 255
+        || clean
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return Err(anyhow!("Invalid proxy CONNECT target host"));
+    }
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        Ok(format!("[{clean}]"))
+    } else {
+        Ok(clean.to_string())
+    }
+}
+
 async fn http_connect_handshake<S>(
     stream: &mut S,
     parsed: &Url,
@@ -2393,15 +2446,18 @@ async fn http_connect_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let auth_header = if !parsed.username().is_empty() {
-        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
+    let safe_host = validate_connect_host(target_host)?;
+    let auth_header = if !parsed.username().is_empty() || parsed.password().is_some() {
+        let user = percent_decode_component(parsed.username());
+        let pass = percent_decode_component(parsed.password().unwrap_or(""));
+        let creds = format!("{user}:{pass}");
         let enc = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
         format!("Proxy-Authorization: Basic {enc}\r\n")
     } else {
         String::new()
     };
     let connect_req = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n{auth_header}Proxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {safe_host}:{target_port} HTTP/1.1\r\nHost: {safe_host}:{target_port}\r\n{auth_header}Proxy-Connection: Keep-Alive\r\n\r\n"
     );
     stream.write_all(connect_req.as_bytes()).await?;
     stream.flush().await?;
@@ -2422,7 +2478,10 @@ where
     }
     let status_line = String::from_utf8_lossy(&resp_buf);
     let first = status_line.lines().next().unwrap_or("");
-    if !first.contains(" 200") {
+    let mut parts = first.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/1.") || code != "200" {
         return Err(anyhow!("HTTP proxy rejected CONNECT: {first}"));
     }
     Ok(())
@@ -2453,7 +2512,7 @@ async fn connect_via_upstream_proxy(
 
     match parsed.scheme() {
         "socks5" | "socks5h" => {
-            let has_auth = !parsed.username().is_empty();
+            let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
             if has_auth {
                 tcp.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
             } else {
@@ -2465,8 +2524,13 @@ async fn connect_via_upstream_proxy(
                 return Err(anyhow!("Server is not a SOCKS5 proxy"));
             }
             if greeting[1] == 0x02 {
-                let user = parsed.username().as_bytes();
-                let pass = parsed.password().unwrap_or("").as_bytes();
+                if !has_auth {
+                    return Err(anyhow!("SOCKS5 proxy requested credentials that were not offered"));
+                }
+                let user_decoded = percent_decode_component(parsed.username());
+                let pass_decoded = percent_decode_component(parsed.password().unwrap_or(""));
+                let user = user_decoded.as_bytes();
+                let pass = pass_decoded.as_bytes();
                 if user.len() > 255 || pass.len() > 255 {
                     return Err(anyhow!("SOCKS5 credentials exceed 255 bytes"));
                 }
@@ -2500,6 +2564,7 @@ async fn connect_via_upstream_proxy(
                     }
                 }
             } else {
+                let _ = validate_connect_host(target_host)?;
                 if target_host.len() > 255 {
                     return Err(anyhow!("SOCKS5 hostname exceeds 255 bytes"));
                 }
@@ -2512,6 +2577,9 @@ async fn connect_via_upstream_proxy(
 
             let mut head = [0u8; 4];
             tcp.read_exact(&mut head).await?;
+            if head[0] != 0x05 {
+                return Err(anyhow!("Malformed SOCKS5 CONNECT reply version"));
+            }
             if head[1] != 0x00 {
                 return Err(anyhow!("SOCKS5 CONNECT rejected (code {})", head[1]));
             }
@@ -2530,7 +2598,9 @@ async fn connect_via_upstream_proxy(
                     let mut skip = [0u8; 18];
                     tcp.read_exact(&mut skip).await?;
                 }
-                _ => {}
+                other => {
+                    return Err(anyhow!("Unsupported SOCKS5 reply ATYP {other}"));
+                }
             }
             Ok(TransportStream::Direct(DesyncTcpStream::new(
                 tcp,

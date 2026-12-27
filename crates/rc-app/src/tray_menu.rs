@@ -55,21 +55,61 @@ struct PopupState {
 
 static POPUP_STATE: Mutex<Option<PopupState>> = Mutex::new(None);
 
-/// Enables Windows 10/11 dark mode for system menus via uxtheme.dll ordinals 135 & 136 (cached once).
+/// Enables Windows 10 (1809+) / 11 dark mode for system menus via uxtheme.dll ordinals 135 & 136 (cached once).
 pub fn enable_win_dark_menus() {
     static APPLIED: OnceLock<()> = OnceLock::new();
     APPLIED.get_or_init(|| {
         use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
         unsafe {
+            // Verify OS build >= 17763 (Win10 1809) before calling undocumented uxtheme ordinals 135/136.
+            let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            let h_nt = LoadLibraryExW(
+                ntdll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            let mut build = 0u32;
+            if !h_nt.is_null() {
+                if let Some(f) = GetProcAddress(h_nt, c"RtlGetVersion".as_ptr().cast()) {
+                    let rtl_get: unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32 =
+                        std::mem::transmute(f);
+                    let mut info: RtlOsVersionInfoW = std::mem::zeroed();
+                    info.dw_os_version_info_size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
+                    if rtl_get(&mut info) == 0 && info.dw_major_version >= 10 {
+                        build = info.dw_build_number;
+                    }
+                }
+                let _ = FreeLibrary(h_nt);
+            }
+            if build < 17763 {
+                return;
+            }
             let dll: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
-            let hmod = LoadLibraryW(dll.as_ptr());
+            let hmod = LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if hmod.is_null() {
                 return;
             }
             if let Some(f) = GetProcAddress(hmod, 135usize as *const u8) {
                 let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-                let _ = set_mode(1);
+                // 1903+ (build >= 18362): 2 = ForceDark; 1809: 1 = AllowDarkModeForApp(TRUE)
+                let mode = if build >= 18362 { 2 } else { 1 };
+                let _ = set_mode(mode);
             }
             if let Some(f) = GetProcAddress(hmod, 136usize as *const u8) {
                 let flush: unsafe extern "system" fn() = std::mem::transmute(f);
@@ -385,10 +425,21 @@ unsafe extern "system" fn tray_popup_wnd_proc(
 
     const WA_INACTIVE: usize = 0;
     const VK_ESCAPE: usize = 0x1B;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_DESTROY: u32 = 0x0002;
     const WM_MOUSELEAVE: u32 = 0x02A3;
 
     unsafe {
         match msg {
+            WM_CLOSE | WM_DESTROY => {
+                if let Some(ref mut st) = *POPUP_STATE.lock()
+                    && !st.closed
+                {
+                    st.closed = true;
+                    PostQuitMessage(0);
+                }
+                0
+            }
             0x0113 if wparam == 1 => { // WM_TIMER
                 let frame = POPUP_STATE.lock().as_mut().and_then(|state| {
                     let alpha = tray_alpha(state.opened_at);
