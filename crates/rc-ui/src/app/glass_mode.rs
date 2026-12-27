@@ -150,19 +150,19 @@ impl RustsoundApp {
                     top_screen.min,
                     Vec2::new(top_screen.width(), 60.0),
                 );
-                // Delicate top-down scrim so bright scrolled art never clashes with header icons.
+                // Stronger top-down opaque-fade scrim so scrolled 52px "Моя волна" NEVER bleeds behind tabs!
                 let mut scrim = egui::Mesh::default();
                 let top_col = if is_light {
-                    Color32::from_rgba_unmultiplied(238, 242, 249, 175)
+                    Color32::from_rgba_unmultiplied(238, 242, 249, 232)
                 } else {
-                    Color32::from_rgba_unmultiplied(10, 13, 20, 148)
+                    Color32::from_rgba_unmultiplied(10, 13, 20, 224)
                 };
                 let bot_col = if is_light {
                     Color32::from_rgba_unmultiplied(238, 242, 249, 0)
                 } else {
                     Color32::from_rgba_unmultiplied(10, 13, 20, 0)
                 };
-                let s_rect = Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.right(), bar_rect.bottom() + 14.0));
+                let s_rect = Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.right(), bar_rect.bottom() + 26.0));
                 scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.left_top(), uv: Pos2::ZERO, color: top_col });
                 scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.right_top(), uv: Pos2::ZERO, color: top_col });
                 scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.right_bottom(), uv: Pos2::ZERO, color: bot_col });
@@ -201,24 +201,25 @@ impl RustsoundApp {
                         Id::unique("gl_top_nav_hov"),
                         hdr_ui.rect_contains_pointer(pill_rect),
                     );
-                    // Soft ambient levitation shadow beneath the floating crystal pill.
-                    hdr_ui.painter().rect_filled(
-                        pill_rect.translate(Vec2::new(0.0, 7.0)).expand(2.0),
-                        CornerRadius::same(22),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 82),
-                    );
+                    // Real feathered GPU Gaussian drop shadow (zero hard double-rect!).
+                    hdr_ui.painter().add(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light { 34 } else { 96 }),
+                    }.as_shape(pill_rect, CornerRadius::same(20)));
                     let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                         0x00A1_7A0E_0008,
                         20.0,
                         accent,
-                        0.48,
+                        0.62,
                     );
-                    lp.blur_amount = 0.78;
-                    lp.refraction = 0.90;
-                    lp.dispersion = 0.25;
-                    lp.bevel_px = 16.0;
-                    lp.rim_intensity = 0.95;
-                    lp.saturation = 0.80;
+                    lp.blur_amount = 0.85;
+                    lp.refraction = 1.05;
+                    lp.dispersion = 0.35;
+                    lp.bevel_px = 18.0;
+                    lp.rim_intensity = 1.05;
+                    lp.saturation = 0.92;
                     lp.hover_t = pill_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, hdr_ui.painter(), pill_rect, lp);
 
@@ -259,22 +260,23 @@ impl RustsoundApp {
                         Id::unique("gl_bf_hov"),
                         ui.rect_contains_pointer(bf_rect),
                     );
-                    ui.painter().rect_filled(
-                        bf_rect.translate(Vec2::new(0.0, 4.0)),
-                        CornerRadius::same(16),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 56),
-                    );
+                    ui.painter().add(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light { 26 } else { 78 }),
+                    }.as_shape(bf_rect, CornerRadius::same(16)));
                     let mut bf_lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                         0x00A1_7A0E_000A,
                         16.0,
                         accent,
-                        0.48,
+                        0.60,
                     );
                     bf_lp.bevel_px = 14.0;
-                    bf_lp.refraction = 0.85;
-                    bf_lp.dispersion = 0.22;
-                    bf_lp.rim_intensity = 0.92;
-                    bf_lp.saturation = 0.80;
+                    bf_lp.refraction = 0.95;
+                    bf_lp.dispersion = 0.28;
+                    bf_lp.rim_intensity = 1.0;
+                    bf_lp.saturation = 0.90;
                     bf_lp.hover_t = bf_hov;
                     crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), bf_rect, bf_lp);
                     // Subtle center hairline divider inside Back/Forward capsule
@@ -381,131 +383,100 @@ impl RustsoundApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         hdr_ctrl_busy |=
                             self.draw_window_controls(ui, ctx, text_secondary, surface_hover, true);
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
 
-                        let mini_r = icon_btn(
-                            ui,
-                            "gl_mini",
-                            Icon::Pin,
-                            Vec2::splat(28.0),
-                            14.0,
-                            Color32::TRANSPARENT,
-                            surface_hover,
-                            text_secondary,
-                            text_primary,
-                            14.0,
-                        )
-                        .on_hover_text(tr("player.mini_tooltip"));
-                        hdr_ctrl_busy |= mini_r.hovered() || mini_r.is_pointer_button_down_on();
-                        if mini_r.clicked() {
-                            self.toggle_mini_player(ctx);
-                        }
+                        // Sleek floating Liquid Glass right-actions capsule: only 3 clear actions (Mini, Settings, Search)!
+                        let act_rect = ui.allocate_exact_size(Vec2::new(102.0, 34.0), Sense::hover()).0;
+                        ui.painter().add(egui::epaint::Shadow {
+                            offset: [0, 6],
+                            blur: 16,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light { 24 } else { 72 }),
+                        }.as_shape(act_rect, CornerRadius::same(17)));
+                        let mut act_lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_000B,
+                            17.0,
+                            accent,
+                            0.60,
+                        );
+                        act_lp.bevel_px = 14.0;
+                        act_lp.rim_intensity = 1.0;
+                        act_lp.saturation = 0.90;
+                        crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), act_rect, act_lp);
 
-                        let set_r = icon_btn(
-                            ui,
-                            "gl_settings_top",
-                            Icon::Settings,
-                            Vec2::splat(28.0),
-                            14.0,
-                            if self.hub.page == NavPage::Settings {
-                                surface_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            },
-                            surface_hover,
-                            if self.hub.page == NavPage::Settings {
-                                text_primary
-                            } else {
-                                text_secondary
-                            },
-                            text_primary,
-                            14.0,
-                        )
-                        .on_hover_text(tr("nav.settings"));
-                        hdr_ctrl_busy |= set_r.hovered() || set_r.is_pointer_button_down_on();
-                        if set_r.clicked() {
-                            self.hub.navigate_to(NavPage::Settings);
-                        }
+                        let mut au = ui.new_child(egui::UiBuilder::new().max_rect(act_rect.shrink2(Vec2::new(5.0, 3.0))));
+                        au.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let srch_r = icon_btn(
+                                ui,
+                                "gl_search_top",
+                                Icon::Search,
+                                Vec2::splat(28.0),
+                                14.0,
+                                if self.hub.page == NavPage::Search {
+                                    surface_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                                surface_hover,
+                                if self.hub.page == NavPage::Search {
+                                    text_primary
+                                } else {
+                                    text_secondary
+                                },
+                                text_primary,
+                                14.0,
+                            )
+                            .on_hover_text(tr("nav.search"));
+                            hdr_ctrl_busy |= srch_r.hovered() || srch_r.is_pointer_button_down_on();
+                            if srch_r.clicked() {
+                                self.hub.navigate_to(NavPage::Search);
+                            }
 
-                        let srch_r = icon_btn(
-                            ui,
-                            "gl_search_top",
-                            Icon::Search,
-                            Vec2::splat(28.0),
-                            14.0,
-                            if self.hub.page == NavPage::Search {
-                                surface_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            },
-                            surface_hover,
-                            if self.hub.page == NavPage::Search {
-                                text_primary
-                            } else {
-                                text_secondary
-                            },
-                            text_primary,
-                            14.0,
-                        )
-                        .on_hover_text(tr("nav.search"));
-                        hdr_ctrl_busy |= srch_r.hovered() || srch_r.is_pointer_button_down_on();
-                        if srch_r.clicked() {
-                            self.hub.navigate_to(NavPage::Search);
-                        }
+                            let set_r = icon_btn(
+                                ui,
+                                "gl_settings_top",
+                                Icon::Settings,
+                                Vec2::splat(28.0),
+                                14.0,
+                                if self.hub.page == NavPage::Settings {
+                                    surface_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                                surface_hover,
+                                if self.hub.page == NavPage::Settings {
+                                    text_primary
+                                } else {
+                                    text_secondary
+                                },
+                                text_primary,
+                                14.0,
+                            )
+                            .on_hover_text(tr("nav.settings"));
+                            hdr_ctrl_busy |= set_r.hovered() || set_r.is_pointer_button_down_on();
+                            if set_r.clicked() {
+                                self.hub.navigate_to(NavPage::Settings);
+                            }
 
-                        let ed_r = icon_btn(
-                            ui,
-                            "gl_layout_edit",
-                            Icon::Layout,
-                            Vec2::splat(28.0),
-                            14.0,
-                            if show_edit {
-                                surface_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            },
-                            surface_hover,
-                            if show_edit { accent } else { text_secondary },
-                            text_primary,
-                            14.0,
-                        )
-                        .on_hover_text(tr("layout.edit_mode"));
-                        hdr_ctrl_busy |= ed_r.hovered() || ed_r.is_pointer_button_down_on();
-                        if ed_r.clicked() {
-                            let next = !show_edit;
-                            self.glass_layout.edit_mode = next;
-                            self.studio_drawer.layout_edit_overlay = next;
-                            layout_changed = true;
-                        }
-
-                        let st_r = icon_btn(
-                            ui,
-                            "gl_studio_btn",
-                            Icon::Palette,
-                            Vec2::splat(28.0),
-                            14.0,
-                            if self.studio_drawer.open {
-                                surface_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            },
-                            surface_hover,
-                            if self.studio_drawer.open {
-                                accent
-                            } else {
-                                text_secondary
-                            },
-                            text_primary,
-                            14.0,
-                        )
-                        .on_hover_text(loc(
-                            "Custom Design (Ctrl+E)",
-                            "Оформление / Custom (Ctrl+E)",
-                        ));
-                        hdr_ctrl_busy |= st_r.hovered() || st_r.is_pointer_button_down_on();
-                        if st_r.clicked() {
-                            self.studio_drawer.open = !self.studio_drawer.open;
-                        }
+                            let mini_r = icon_btn(
+                                ui,
+                                "gl_mini",
+                                Icon::Pin,
+                                Vec2::splat(28.0),
+                                14.0,
+                                Color32::TRANSPARENT,
+                                surface_hover,
+                                text_secondary,
+                                text_primary,
+                                14.0,
+                            )
+                            .on_hover_text(tr("player.mini_tooltip"));
+                            hdr_ctrl_busy |= mini_r.hovered() || mini_r.is_pointer_button_down_on();
+                            if mini_r.clicked() {
+                                self.toggle_mini_player(ctx);
+                            }
+                        });
                     });
                 });
                 if !hdr_ctrl_busy && drag_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -577,25 +548,34 @@ impl RustsoundApp {
                                 Id::unique("gl_player_dock_hov"),
                                 ui.rect_contains_pointer(cap_rect),
                             );
-                            // Soft ambient levitation shadow beneath the floating crystal dock.
-                            ui.painter().rect_filled(
-                                cap_rect.translate(Vec2::new(0.0, 11.0 + dock_hov * 2.0)).expand(2.0),
-                                CornerRadius::same((bar_radius + 2.0) as u8),
-                                Color32::from_rgba_unmultiplied(0, 0, 0, (104.0 + dock_hov * 24.0) as u8),
-                            );
+                            // Real feathered Gaussian drop shadow beneath floating crystal dock.
+                            ui.painter().add(egui::epaint::Shadow {
+                                offset: [0, 12],
+                                blur: 32,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(
+                                    0,
+                                    0,
+                                    0,
+                                    if is_light {
+                                        (38.0 + dock_hov * 14.0) as u8
+                                    } else {
+                                        (120.0 + dock_hov * 24.0) as u8
+                                    },
+                                ),
+                            }.as_shape(cap_rect, CornerRadius::same(bar_radius as u8)));
                             let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                                 0x00A1_7A0E_0010,
                                 bar_radius,
                                 accent,
-                                0.62,
+                                0.66,
                             );
-                            lp.blur_amount = 0.82;
-                            lp.refraction = 0.95;
-                            lp.dispersion = 0.28;
-                            lp.bevel_px = 20.0;
-                            lp.rim_intensity = 0.98;
-                            // High frosted interior opacity keeps scrolling text from colliding with player UI!
-                            lp.saturation = 0.90;
+                            lp.blur_amount = 0.88;
+                            lp.refraction = 1.10;
+                            lp.dispersion = 0.34;
+                            lp.bevel_px = 22.0;
+                            lp.rim_intensity = 1.05;
+                            lp.saturation = 0.93;
                             lp.hover_t = dock_hov;
                             crate::gpu_glass::paint_liquid_glass_rect(
                                 ctx,
@@ -1151,6 +1131,7 @@ impl RustsoundApp {
                     ui.add_space(8.0);
                 }
 
+                let page_t = self.anims.value(AnimSlot::PageSwitch, 1.0);
                 if self.hub.page == NavPage::Settings {
                     let gm_act = self.game_mode.is_active();
                     let failed_hotkeys = self.hotkeys_handle.failed_actions();
@@ -1169,22 +1150,48 @@ impl RustsoundApp {
                         game_mode_dirty: false,
                         language_dirty: false,
                     };
-                    let changed = render_settings_view(
-                        ui,
-                        &mut self.hub,
-                        &self.audio,
-                        &mut self.images,
-                        &mut self.theme,
-                        &mut self.studio_drawer,
-                        &mut self.discord_enabled,
-                        &mut extras,
-                        accent,
-                        card_bg,
-                        card_stroke,
-                        text_primary,
-                        text_secondary,
-                        s.card_rounding,
-                    );
+                    let changed = if page_t < 0.999 {
+                        ui.set_opacity(0.28 + 0.72 * page_t);
+                        let dx = (1.0 - page_t) * 20.0 * self.page_slide_dir;
+                        let dy = (1.0 - page_t) * 6.0;
+                        let shifted = ui.available_rect_before_wrap().translate(Vec2::new(dx, dy));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
+                            render_settings_view(
+                                ui,
+                                &mut self.hub,
+                                &self.audio,
+                                &mut self.images,
+                                &mut self.theme,
+                                &mut self.studio_drawer,
+                                &mut self.discord_enabled,
+                                &mut extras,
+                                accent,
+                                card_bg,
+                                card_stroke,
+                                text_primary,
+                                text_secondary,
+                                s.card_rounding,
+                            )
+                        })
+                        .inner
+                    } else {
+                        render_settings_view(
+                            ui,
+                            &mut self.hub,
+                            &self.audio,
+                            &mut self.images,
+                            &mut self.theme,
+                            &mut self.studio_drawer,
+                            &mut self.discord_enabled,
+                            &mut extras,
+                            accent,
+                            card_bg,
+                            card_stroke,
+                            text_primary,
+                            text_secondary,
+                            s.card_rounding,
+                        )
+                    };
                     let (ld, wd, gd, lang_d) = (
                         extras.layout_dirty,
                         extras.widgets_dirty,
@@ -1223,16 +1230,35 @@ impl RustsoundApp {
                             .set_json("ui_language_v1", &self.language);
                     }
                 } else if self.hub.page == NavPage::Stats {
-                    render_stats_page(
-                        ui,
-                        &mut self.stats_page,
-                        &self.hub.api.storage(),
-                        accent,
-                        card_bg,
-                        card_stroke,
-                        text_primary,
-                        text_secondary,
-                    );
+                    if page_t < 0.999 {
+                        ui.set_opacity(0.28 + 0.72 * page_t);
+                        let dx = (1.0 - page_t) * 20.0 * self.page_slide_dir;
+                        let dy = (1.0 - page_t) * 6.0;
+                        let shifted = ui.available_rect_before_wrap().translate(Vec2::new(dx, dy));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
+                            render_stats_page(
+                                ui,
+                                &mut self.stats_page,
+                                &self.hub.api.storage(),
+                                accent,
+                                card_bg,
+                                card_stroke,
+                                text_primary,
+                                text_secondary,
+                            );
+                        });
+                    } else {
+                        render_stats_page(
+                            ui,
+                            &mut self.stats_page,
+                            &self.hub.api.storage(),
+                            accent,
+                            card_bg,
+                            card_stroke,
+                            text_primary,
+                            text_secondary,
+                        );
+                    }
                 } else {
                     let vis = PageVisuals {
                         is_classic: false,

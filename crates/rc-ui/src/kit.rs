@@ -606,26 +606,33 @@ pub fn pill_btn(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let ht = ui
+    let id = ui.make_persistent_id(&id_salt);
+    let ht = ui.ctx().animate_bool_responsive(id, resp.hovered());
+    let pt = ui
         .ctx()
-        .animate_bool_responsive(ui.make_persistent_id(id_salt), resp.hovered());
+        .animate_bool_responsive(id.with("press"), resp.is_pointer_button_down_on());
     let fill = lerp_color(bg, hover_bg, ht);
     let cr = CornerRadius::same(radius.min(h * 0.5) as u8);
     let p = ui.painter();
-    p.rect_filled(rect, cr, fill);
+    let draw_rect = if pt > 0.01 {
+        Rect::from_center_size(rect.center(), rect.size() * (1.0 - pt * 0.038))
+    } else {
+        rect
+    };
+    p.rect_filled(draw_rect, cr, fill);
     if let Some(bc) = border {
-        p.rect_stroke(rect, cr, Stroke::new(1.0, bc), StrokeKind::Inside);
+        p.rect_stroke(draw_rect, cr, Stroke::new(1.0, bc), StrokeKind::Inside);
     }
 
     let content_w = galley.size().x + if leading_icon.is_some() { 22.0 } else { 0.0 };
-    let mut cx = rect.center().x - content_w * 0.5;
+    let mut cx = draw_rect.center().x - content_w * 0.5;
     if let Some(ic) = leading_icon {
-        let ir = Rect::from_center_size(Pos2::new(cx + 8.0, rect.center().y), Vec2::splat(16.0));
+        let ir = Rect::from_center_size(Pos2::new(cx + 8.0, draw_rect.center().y), Vec2::splat(16.0));
         draw_icon(p, ir, ic, effective_fg);
         cx += 22.0;
     }
     p.galley(
-        Pos2::new(cx, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(cx, draw_rect.center().y - galley.size().y * 0.5),
         galley,
         effective_fg,
     );
@@ -664,17 +671,21 @@ pub fn segmented_bar<T: Copy + PartialEq>(
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if active {
+                    let seg_id = ui.scope_id().with(("seg_item", label));
+                    let sel_t = ui.ctx().animate_bool_responsive(seg_id, active);
+                    let hov_t = ui.ctx().animate_bool_responsive(seg_id.with("hov"), resp.hovered() && !active);
+                    let cr = CornerRadius::same((radius - 2.0).max(4.0) as u8);
+                    if sel_t > 0.02 {
                         ui.painter().rect_filled(
                             r,
-                            CornerRadius::same((radius - 2.0).max(4.0) as u8),
-                            active_bg,
+                            cr,
+                            c32_with_alpha(active_bg, (active_bg.a() as f32 * sel_t) as u8),
                         );
-                    } else if resp.hovered() {
+                    } else if hov_t > 0.02 {
                         ui.painter().rect_filled(
                             r,
-                            CornerRadius::same((radius - 2.0).max(4.0) as u8),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                            cr,
+                            Color32::from_rgba_unmultiplied(active_fg.r(), active_fg.g(), active_fg.b(), (18.0 * hov_t) as u8),
                         );
                     }
                     ui.painter().galley(
@@ -683,7 +694,7 @@ pub fn segmented_bar<T: Copy + PartialEq>(
                             r.center().y - galley.size().y * 0.5,
                         ),
                         galley,
-                        if active { active_fg } else { fg },
+                        lerp_color(fg, active_fg, sel_t),
                     );
                     if resp.clicked() && !active {
                         *current = val;

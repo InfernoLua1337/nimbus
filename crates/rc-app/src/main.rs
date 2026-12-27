@@ -161,6 +161,7 @@ fn main() {
             .with_inner_size(initial_size)
             .with_min_inner_size([560.0, 460.0])
             .with_decorations(false)
+            .with_maximized(true)
             .with_transparent(!safe_mode)
             .with_visible(!start_minimized || _tray_guard.is_none());
         if let Some(pos) = initial_pos {

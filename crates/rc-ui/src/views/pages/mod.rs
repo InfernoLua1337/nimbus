@@ -158,7 +158,8 @@ fn draw_my_wave_banner(
     );
 
     let is_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
-    if live && is_focused && (snap.state.is_active() || snap.personal_wave || like_pulse > 0.01) {
+    // Only spin continuous frames when actually playing or during the like ripple (stops idle FPS spikes!).
+    if live && is_focused && (snap.state.is_active() || like_pulse > 0.01) {
         crate::anim::request_paced_repaint(ui.ctx());
     }
 
@@ -235,9 +236,9 @@ fn draw_my_wave_banner(
 
         ui.add_space(22.0);
 
-        // Single primary CTA (60px white circle) flanked cleanly by subtle glass action circles.
+        // Single primary CTA (60px circle) flanked cleanly by labeled/clear secondary controls.
         let play_row_w = if snap.current_track.as_ref().is_some_and(|t| !t.is_local()) {
-            if snap.personal_wave { 156.0 } else { 114.0 }
+            if snap.personal_wave { 156.0 } else { 190.0 }
         } else {
             60.0
         };
@@ -326,21 +327,21 @@ fn draw_my_wave_banner(
                     } else {
                         let from_track = ui
                             .add_enabled_ui(!snap.wave_loading, |ui| {
-                                icon_btn(
+                                pill_btn(
                                     ui,
                                     "wave_from_track",
-                                    Icon::Sparkles,
-                                    Vec2::splat(36.0),
-                                    16.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                    Color32::from_rgba_unmultiplied(240, 242, 248, 225),
-                                    Color32::WHITE,
+                                    loc("From track", "От трека"),
+                                    Some(Icon::Sparkles),
+                                    Vec2::new(112.0, 36.0),
+                                    vis.surface_btn,
+                                    vis.surface_hover,
+                                    vis.text_primary,
+                                    None,
                                     18.0,
                                 )
                             })
                             .inner
-                            .on_hover_text(loc("Start from this track", "Моя волна из текущего трека"));
+                            .on_hover_text(loc("Start My Wave seeded from the currently playing track", "Запустить Мою волну от текущего трека"));
                         if from_track.clicked() {
                             audio.start_personal_wave(Some(track.id));
                         }
@@ -641,17 +642,18 @@ fn render_home_page(
                                 {
                                     let p = ui.painter();
                                     if hov_t > 0.02 {
-                                        p.rect_filled(
-                                            rect.translate(Vec2::new(0.0, 4.0 * hov_t)),
-                                            CornerRadius::same(14),
-                                            Color32::from_rgba_unmultiplied(0, 0, 0, (44.0 * hov_t) as u8),
-                                        );
+                                        p.add(egui::epaint::Shadow {
+                                            offset: [0, 8],
+                                            blur: 18,
+                                            spread: 0,
+                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, (48.0 * hov_t) as u8),
+                                        }.as_shape(rect, CornerRadius::same(12)));
                                     }
                                     let bg = Color32::from_rgba_unmultiplied(
                                         vis.text_primary.r(),
                                         vis.text_primary.g(),
                                         vis.text_primary.b(),
-                                        (12.0 + hov_t * 20.0) as u8,
+                                        (12.0 + hov_t * 16.0) as u8,
                                     );
                                     p.rect_filled(rect, CornerRadius::same(12), bg);
                                 }

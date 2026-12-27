@@ -1366,11 +1366,10 @@ impl eframe::App for RustsoundApp {
                 .as_ref()
                 .is_some_and(|t| self.hub.liked_ids.contains(&t.id));
             let acc = if self.theme.mode == UiMode::CustomGlassStudio {
-                let c = self.theme.studio.accent_color;
-                if c[0] > 235 && c[1] > 235 && c[2] > 235 {
-                    [255, 85, 0]
+                if self.theme.classic_variant == ClassicVariant::Light {
+                    [20, 24, 34]
                 } else {
-                    [c[0], c[1], c[2]]
+                    [245, 246, 250]
                 }
             } else {
                 [255, 85, 0]

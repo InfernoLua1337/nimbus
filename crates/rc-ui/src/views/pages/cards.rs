@@ -55,11 +55,12 @@ pub(super) fn draw_borderless_track_tile(
             .ctx()
             .animate_bool_responsive(tile_id, pointer_over_art || is_playing);
         if hover_t > 0.02 {
-            ui.painter().rect_filled(
-                art_preview_rect.translate(Vec2::new(0.0, 6.0 * hover_t)).expand(2.0 * hover_t),
-                CornerRadius::same((rnd + 2.0) as u8),
-                Color32::from_rgba_unmultiplied(0, 0, 0, (72.0 * hover_t) as u8),
-            );
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (68.0 * hover_t) as u8),
+            }.as_shape(art_preview_rect, CornerRadius::same(rnd as u8)));
         }
         let art_rect = crate::widgets::draw_artwork_zoomed(
             ui,
@@ -258,11 +259,12 @@ pub(super) fn draw_borderless_playlist_tile(
         let hovered = ui.rect_contains_pointer(art_preview_rect);
         let ht = ui.ctx().animate_bool_responsive(pid, hovered);
         if ht > 0.02 {
-            ui.painter().rect_filled(
-                art_preview_rect.translate(Vec2::new(0.0, 6.0 * ht)).expand(2.0 * ht),
-                CornerRadius::same((rnd + 2.0) as u8),
-                Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * ht) as u8),
-            );
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (66.0 * ht) as u8),
+            }.as_shape(art_preview_rect, CornerRadius::same(rnd as u8)));
         }
         let art_rect = crate::widgets::draw_artwork_zoomed(
             ui,

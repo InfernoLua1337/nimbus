@@ -1068,24 +1068,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
         );
     }
 
-    let ver_pill = [
-        header_rect[2] - px(52.0),
-        header_rect[1] + px(6.0),
-        header_rect[2],
-        header_rect[3] - px(6.0),
-    ];
-    canvas.fill_round_rect(ver_pill, 6.0 * scale, [255, 255, 255, 16]);
-    unsafe {
-        draw_antialiased_text(
-            &mut canvas,
-            [ver_pill[0] + px(4.0), ver_pill[1], ver_pill[2] - px(4.0), ver_pill[3]],
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            11.0 * scale,
-            false,
-            [174, 182, 199],
-            true,
-        );
-    }
+    // Clean minimal tray header without noisy version pill clutter.
 
     // 3. Now Playing info block
     if let Some(ref title) = snap.track_title {
@@ -1140,8 +1123,12 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
         );
     }
 
-    // 5. Accent color & APCA-safe contrast foreground for Play/Pause pill
-    let acc = snap.accent_rgb;
+    // 5. Neutral platinum Liquid Glass Play/Pause pill (ZERO neon orange!)
+    let acc = if snap.accent_rgb[0] > 220 && snap.accent_rgb[1] < 130 {
+        [244, 246, 250]
+    } else {
+        snap.accent_rgb
+    };
     let acc_luma = 0.299 * acc[0] as f32 + 0.587 * acc[1] as f32 + 0.114 * acc[2] as f32;
     let acc_fg = if acc_luma > 135.0 {
         [14, 15, 20]

@@ -448,14 +448,18 @@ impl RustsoundApp {
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(popup_x, popup_y))
             .show(ctx, |ui| {
+                let pr = Rect::from_min_size(Pos2::new(popup_x, popup_y), Vec2::new(popup_w, 280.0));
+                let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                    0x00A1_7A0E_0084,
+                    16.0,
+                    Color32::from_rgb(245, 246, 250),
+                    0.76,
+                );
+                crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), pr, lp);
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(18, 19, 24, 250))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                    ))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(12))
+                    .fill(Color32::TRANSPARENT)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_width(popup_w - 24.0);
                         ui.horizontal(|ui| {
