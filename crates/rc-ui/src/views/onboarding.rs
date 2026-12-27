@@ -171,7 +171,7 @@ pub fn render_onboarding_screen(
 
                 ui.add_space(20.0);
                 ui.label(txt_bold(
-                    loc("Welcome to Rustsound", "Добро пожаловать в Rustsound"),
+                    loc("Welcome to Nimbus", "Добро пожаловать в Nimbus"),
                     32.0,
                     Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * ease) as u8),
                 ));
@@ -425,7 +425,7 @@ pub fn render_onboarding_screen(
                         st.step_changed_at = Instant::now();
                     }
                     ui.add_space(14.0);
-                    if primary_cta_btn(ui, "onboard_done", loc("Launch Rustsound", "Запустить Rustsound"), Vec2::new(210.0, 42.0)).clicked()
+                    if primary_cta_btn(ui, "onboard_done", loc("Launch Nimbus", "Запустить Nimbus"), Vec2::new(210.0, 42.0)).clicked()
                         || ctx.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         action = OnboardingAction::Completed {

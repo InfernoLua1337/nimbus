@@ -751,7 +751,7 @@ fn render_waiting_body(ui: &mut Ui, hub: &mut DataHub, card_inner_w: f32, muted:
                 )
                 .to_string(),
                 rc_core::auth::BrowserLoginStage::WaitingForSignIn => loc(
-                    "Finish signing in in the browser window — Rustsound will catch the account automatically.",
+                    "Finish signing in in the browser window — Nimbus will catch the account automatically.",
                     "Заверши вход в открывшемся окне браузера — аккаунт подхватится автоматически.",
                 )
                 .to_string(),

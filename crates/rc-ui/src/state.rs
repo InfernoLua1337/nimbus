@@ -1188,6 +1188,21 @@ impl DataHub {
                     }
                 }
                 AsyncMessage::LiveSearchLoaded(seq, q, res) => {
+                    if let Ok(ref sr) = res
+                        && let Some(ctx) = self.repaint_ctx.read().clone()
+                    {
+                        let key = q.to_lowercase();
+                        let sr_c = sr.clone();
+                        ctx.data_mut(|d| {
+                            let cache = d.get_temp_mut_or_default::<HashMap<String, (Instant, SearchResults)>>(
+                                egui::Id::unique("rc_live_search_ttl_cache"),
+                            );
+                            if cache.len() >= 32 {
+                                cache.clear();
+                            }
+                            cache.insert(key, (Instant::now(), sr_c));
+                        });
+                    }
                     if seq == self.live_search_seq && self.search_query.trim() == q {
                         self.live_search_loading = false;
                         if let Ok(sr) = res {
@@ -1508,7 +1523,7 @@ impl DataHub {
                     match result {
                         Ok(()) => {
                             self.update_available = None;
-                            self.update_status = Some("Setup открыт. Выйди из Rustsound через трей и подтверди обновление.".into());
+                            self.update_status = Some("Setup открыт. Выйди из Nimbus через трей и подтверди обновление.".into());
                             self.push_toast("Обновление проверено. Подтверди установку в Setup.");
                         }
                         Err(error) => {
@@ -2599,6 +2614,26 @@ impl DataHub {
         if q == self.live_search_sent_query && self.live_search_results.query == q {
             self.live_search_loading = false;
             return;
+        }
+        // Instant 0ms hit from 180s in-memory search TTL cache!
+        if let Some(ctx) = self.repaint_ctx.read().clone() {
+            let key = q.to_lowercase();
+            let hit = ctx.data(|d| {
+                d.get_temp::<HashMap<String, (Instant, SearchResults)>>(egui::Id::unique(
+                    "rc_live_search_ttl_cache",
+                ))
+                .and_then(|c| {
+                    c.get(&key)
+                        .filter(|(ts, _)| ts.elapsed().as_secs() < 180)
+                        .map(|(_, sr)| sr.clone())
+                })
+            });
+            if let Some(cached) = hit {
+                self.live_search_sent_query = q;
+                self.live_search_results = cached;
+                self.live_search_loading = false;
+                return;
+            }
         }
         self.live_search_seq = self.live_search_seq.wrapping_add(1);
         let seq = self.live_search_seq;

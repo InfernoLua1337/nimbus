@@ -1215,7 +1215,7 @@ fn draw_presets_tab(
         )
         .clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("rustsound_theme.json")
+                .set_file_name("nimbus_theme.json")
                 .add_filter("JSON тема", &["json"])
                 .save_file()
             && let Ok(txt) = serde_json::to_string_pretty(&theme.studio)

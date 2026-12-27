@@ -522,6 +522,10 @@ impl RustsoundApp {
                     init_min[0],
                     init_min[1],
                 )));
+            // Snap UI rectangles to physical pixels to eliminate subpixel blur during animations/resizes.
+            ctx.options_mut(|o| {
+                o.tessellation_options.round_rects_to_pixels = true;
+            });
             let anims_allowed = hub.prefs.animations_enabled
                 && hub.prefs.performance_profile != PerformanceProfile::UltraLite
                 && crate::win_dwm::window_animations_enabled();
@@ -1230,7 +1234,7 @@ impl RustsoundApp {
             crate::state::CloseBehavior::MinimizeToTray => {
                 loc("Minimize to tray", "Свернуть в трей")
             }
-            crate::state::CloseBehavior::QuitApp => loc("Exit Rustsound", "Закрыть Rustsound"),
+            crate::state::CloseBehavior::QuitApp => loc("Exit Nimbus", "Закрыть Nimbus"),
             crate::state::CloseBehavior::AskEveryTime => {
                 loc("Close / Minimize...", "Закрыть / Свернуть...")
             }
@@ -1761,6 +1765,50 @@ impl eframe::App for RustsoundApp {
                 let _ = self.hub.request_waveform(cur_tr);
             }
         }
+        // Network hydration fallback for stub playing tracks (empty title/username from lazy endpoints).
+        if let Some(ref cur_tr) = snap.current_track
+            && !cur_tr.is_local()
+            && (cur_tr.title.trim().is_empty() || cur_tr.user.username.trim().is_empty())
+        {
+            let tid = cur_tr.id;
+            let hyd_id = Id::unique("rc_hydrated_tracks");
+            let pend_id = Id::unique("rc_hydrating_ids");
+            let known_local = self
+                .hub
+                .likes
+                .iter()
+                .chain(self.hub.history.iter())
+                .chain(self.hub.reels_tracks.iter())
+                .any(|t| t.id == tid && !t.title.trim().is_empty() && !t.user.username.trim().is_empty());
+            let known_remote = ctx.data(|d| {
+                d.get_temp::<std::collections::HashMap<u64, rc_core::Track>>(hyd_id)
+                    .is_some_and(|m| m.contains_key(&tid))
+            });
+            let already_pending = ctx.data(|d| {
+                d.get_temp::<std::collections::HashSet<u64>>(pend_id)
+                    .is_some_and(|s| s.contains(&tid))
+            });
+            if !known_local && !known_remote && !already_pending {
+                ctx.data_mut(|d| {
+                    let s = d.get_temp_mut_or_default::<std::collections::HashSet<u64>>(pend_id);
+                    s.insert(tid);
+                });
+                let api = self.hub.api.clone();
+                let ctx_bg = ctx.clone();
+                self.hub.rt.spawn(async move {
+                    if let Ok(Some(full_tr)) = api.get_track_by_id(tid).await {
+                        ctx_bg.data_mut(|d| {
+                            let m = d.get_temp_mut_or_default::<std::collections::HashMap<u64, rc_core::Track>>(hyd_id);
+                            if m.len() >= 128 {
+                                m.clear();
+                            }
+                            m.insert(tid, full_tr);
+                        });
+                        ctx_bg.request_repaint();
+                    }
+                });
+            }
+        }
         self.anims.animate(
             AnimSlot::DspDrawer,
             if self.dsp_open { 1.0 } else { 0.0 },
@@ -2070,7 +2118,7 @@ impl eframe::App for RustsoundApp {
                     ui.horizontal_centered(|ui| {
                         let (cr, _) = ui.allocate_exact_size(Vec2::new(24.0, 18.0), Sense::hover());
                         draw_brand_logo(ctx, ui.painter(), cr, Color32::WHITE);
-                        ui.label(txt_semi("Rustsound Mini", 11.5, SC_TEXT_SECONDARY_DARK));
+                        ui.label(txt_semi("Nimbus Mini", 11.5, SC_TEXT_SECONDARY_DARK));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             busy |= self.draw_window_controls(
                                 ui,
@@ -2211,8 +2259,29 @@ impl eframe::App for RustsoundApp {
                 self.audio.play_queue(pl.tracks, 0);
                 self.hub.push_toast(format!("{}: {}", loc("Playing", "Играет"), pl.title));
             } else {
-                self.hub.open_playlist_ref(&pl);
-                self.hub.push_toast(loc("Loading playlist tracks…", "Загружаем треки плейлиста…"));
+                // Auto-fetch lazy playlist tracks in background & play immediately without leaving the page!
+                let api = self.hub.api.clone();
+                let audio = self.audio.clone();
+                let inbox = self.hub.inbox.clone();
+                let pid = pl.id;
+                let p_urn = pl.urn.clone();
+                let ptitle = pl.title.clone();
+                self.hub.push_toast(format!("{}: {}", loc("Loading", "Загружаем"), ptitle));
+                self.hub.rt.spawn(async move {
+                    match api.get_playlist_full_ref(pid, p_urn.as_deref()).await {
+                        Ok(full_pl) if !full_pl.tracks.is_empty() => {
+                            audio.play_queue(full_pl.tracks, 0);
+                            inbox.send(crate::state::AsyncMessage::Toast(format!(
+                                "{}: {}",
+                                loc("Playing", "Играет"),
+                                ptitle
+                            )));
+                        }
+                        _ => inbox.send(crate::state::AsyncMessage::Toast(
+                            loc("Playlist is empty", "В плейлисте нет треков").to_string(),
+                        )),
+                    }
+                });
             }
         }
 

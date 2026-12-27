@@ -496,27 +496,31 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Heart => {
-            poly(
-                &[
-                    (12.0, 20.0),
-                    (4.5, 13.0),
-                    (3.8, 9.2),
-                    (5.6, 6.2),
-                    (8.8, 5.5),
-                    (12.0, 8.2),
-                    (15.2, 5.5),
-                    (18.4, 6.2),
-                    (20.2, 9.2),
-                    (19.5, 13.0),
-                ],
-                true,
-            );
+            let sw_h = (s * 0.075).max(1.35);
+            let st_h = Stroke::new(sw_h, color);
+            let mut pts = Vec::with_capacity(28);
+            for i in 0..=27 {
+                let t = (i as f32 / 27.0) * std::f32::consts::TAU;
+                // Smooth parametric heart curve (SF-Symbols proportion)
+                let hx = 16.0 * t.sin().powi(3);
+                let hy = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
+                pts.push(pt(12.0 + hx * 0.50, 11.4 + hy * 0.50));
+            }
+            painter.add(Shape::line(pts, st_h));
         }
         Icon::HeartFilled => {
-            painter.circle_filled(pt(8.2, 9.2), s * 0.195, color);
-            painter.circle_filled(pt(15.8, 9.2), s * 0.195, color);
+            // Two plump rounded lobes + smooth V bottom (zero concave-polygon artifacts at any DPI!)
+            painter.circle_filled(pt(8.0, 9.0), s * 0.215, color);
+            painter.circle_filled(pt(16.0, 9.0), s * 0.215, color);
             fill_poly(
-                &[(4.0, 11.2), (12.0, 20.0), (20.0, 11.2), (12.0, 8.8)],
+                &[
+                    (3.4, 10.6),
+                    (12.0, 20.2),
+                    (20.6, 10.6),
+                    (16.0, 8.2),
+                    (12.0, 10.2),
+                    (8.0, 8.2),
+                ],
                 color,
             );
         }

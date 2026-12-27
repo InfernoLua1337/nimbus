@@ -798,7 +798,7 @@ pub fn render_dsp_drawer(
                                             let s = la.unwrap_or(0.0);
                                             let e = lb.unwrap_or((s + 30.0).min(snap.duration_secs.max(s + 5.0)));
                                             if let Some(path) = rfd::FileDialog::new()
-                                                .set_file_name("rustsound_ringtone.wav")
+                                                .set_file_name("nimbus_ringtone.wav")
                                                 .add_filter("WAV Audio", &["wav"])
                                                 .save_file()
                                             {

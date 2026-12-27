@@ -4,7 +4,7 @@ use crate::win_dwm::{
     find_hwnd_by_title, hide_window_no_destroy, show_window_no_activate, unbind_linked_player,
 };
 
-const LINKED_PLAYER_TITLE: &str = "Rustsound Player";
+const LINKED_PLAYER_TITLE: &str = "Nimbus Player";
 
 impl RustsoundApp {
     /// Maintains the linked player window lifecycle without destroying/recreating its OS HWND

@@ -1318,6 +1318,16 @@ impl SoundCloudApi {
 
     /// Загружает полный плейлист вместе со всеми метаданными его треков (SoundCloud API v2
     /// возвращает часть треков только по `id`, поэтому догружаем их батчами через `/tracks?ids=...`).
+    /// Fetches full metadata for a single track ID (used to hydrate stub tracks in player bar).
+    pub async fn get_track_by_id(&self, track_id: u64) -> Result<Option<Track>> {
+        if track_id == 0 {
+            return Ok(None);
+        }
+        let arr_val = self.get_api_value(&format!("/tracks?ids={track_id}")).await?;
+        let mut list: Vec<Track> = serde_json::from_value(arr_val).unwrap_or_default();
+        Ok(list.pop())
+    }
+
     pub async fn get_playlist_full(&self, playlist_id: u64) -> Result<Playlist> {
         self.get_playlist_full_ref(playlist_id, None).await
     }

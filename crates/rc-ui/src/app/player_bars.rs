@@ -496,6 +496,14 @@ impl RustsoundApp {
                             .chain(self.hub.reels_tracks.iter())
                             .find(|candidate| candidate.id == tr_raw.id)
                             .cloned()
+                            .or_else(|| {
+                                ui.ctx().data(|d| {
+                                    d.get_temp::<std::collections::HashMap<u64, rc_core::Track>>(
+                                        Id::unique("rc_hydrated_tracks"),
+                                    )
+                                    .and_then(|m| m.get(&tr_raw.id).cloned())
+                                })
+                            })
                             .unwrap_or_else(|| tr_raw.clone())
                     } else {
                         tr_raw.clone()

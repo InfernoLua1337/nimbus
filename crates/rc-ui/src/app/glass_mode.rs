@@ -454,12 +454,14 @@ impl RustsoundApp {
                             self.draw_window_controls(ui, ctx, text_secondary, surface_hover, true);
                         ui.add_space(8.0);
 
-                        // Sleek floating Liquid Glass right-actions capsule: Search, Settings, Mini, and My Profile!
+                        // Sleek floating Liquid Glass right-actions capsule (hide duplicate Search icon when wide left pill is shown!)
+                        let show_right_search = !(inner_bar.width() >= 1120.0 && s.dock_position == DockPos::Top);
                         let my_profile_id = match &self.hub.auth {
                             AuthPhase::Authenticated(me) => Some(me.id),
                             _ => None,
                         };
-                        let act_w = if my_profile_id.is_some() { 136.0 } else { 102.0 };
+                        let act_count = 2 + usize::from(my_profile_id.is_some()) + usize::from(show_right_search);
+                        let act_w = (act_count as f32) * 32.0 + 6.0;
                         let act_rect = ui.allocate_exact_size(Vec2::new(act_w, 34.0), Sense::hover()).0;
                         ui.painter().add(egui::epaint::Shadow {
                             offset: [0, 6],
@@ -501,30 +503,32 @@ impl RustsoundApp {
                                     self.hub.open_artist(me_id);
                                 }
                             }
-                            let srch_r = icon_btn(
-                                ui,
-                                "gl_search_top",
-                                Icon::Search,
-                                Vec2::splat(28.0),
-                                14.0,
-                                if self.hub.page == NavPage::Search {
-                                    surface_hover
-                                } else {
-                                    Color32::TRANSPARENT
-                                },
-                                surface_hover,
-                                if self.hub.page == NavPage::Search {
-                                    text_primary
-                                } else {
-                                    text_secondary
-                                },
-                                text_primary,
-                                14.0,
-                            )
-                            .on_hover_text(tr("nav.search"));
-                            hdr_ctrl_busy |= srch_r.hovered() || srch_r.is_pointer_button_down_on();
-                            if srch_r.clicked() {
-                                self.hub.navigate_to(NavPage::Search);
+                            if show_right_search {
+                                let srch_r = icon_btn(
+                                    ui,
+                                    "gl_search_top",
+                                    Icon::Search,
+                                    Vec2::splat(28.0),
+                                    14.0,
+                                    if self.hub.page == NavPage::Search {
+                                        surface_hover
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                    surface_hover,
+                                    if self.hub.page == NavPage::Search {
+                                        text_primary
+                                    } else {
+                                        text_secondary
+                                    },
+                                    text_primary,
+                                    14.0,
+                                )
+                                .on_hover_text(tr("nav.search"));
+                                hdr_ctrl_busy |= srch_r.hovered() || srch_r.is_pointer_button_down_on();
+                                if srch_r.clicked() {
+                                    self.hub.navigate_to(NavPage::Search);
+                                }
                             }
 
                             let set_r = icon_btn(

@@ -170,7 +170,7 @@ pub fn render_stats_page(
                     )
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("rustsound_stats.csv")
+                        .set_file_name("nimbus_stats.csv")
                         .add_filter("CSV", &["csv"])
                         .save_file()
                 {
