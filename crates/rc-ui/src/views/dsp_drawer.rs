@@ -84,10 +84,22 @@ pub fn render_dsp_drawer(
     let chip_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
     let card_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 7);
 
+    let gpu_on = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_glass_gpu_active")))
+        .unwrap_or(false);
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(15, 16, 20, 250))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-        .corner_radius(CornerRadius::same(16))
+        .fill(if gpu_on {
+            Color32::TRANSPARENT
+        } else {
+            Color32::from_rgba_unmultiplied(15, 16, 20, 246)
+        })
+        .stroke(if gpu_on {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+        })
+        .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::symmetric(20, 16))
         .show(ui, |ui| {
             // Заголовок

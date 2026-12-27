@@ -2581,11 +2581,18 @@ pub fn render_settings_view(
 }
 
 pub(super) fn settings_section(bg: Color32, border: Color32, rounding: f32) -> Frame {
+    // Softer hairlines & generous radius (Yandex Music / macOS Settings rhythm instead of wireframe boxes).
+    let soft_border = Color32::from_rgba_unmultiplied(
+        border.r(),
+        border.g(),
+        border.b(),
+        ((border.a() as f32) * 0.45).round() as u8,
+    );
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(rounding.clamp(8.0, 12.0) as u8))
-        .inner_margin(Margin::same(18))
+        .stroke(Stroke::new(1.0, soft_border))
+        .corner_radius(CornerRadius::same(rounding.clamp(12.0, 18.0) as u8))
+        .inner_margin(Margin::same(20))
 }
 
 fn render_import_review(ctx: &egui::Context, hub: &mut DataHub) {

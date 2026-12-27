@@ -20,6 +20,24 @@ impl RustsoundApp {
                 .show(ctx, |ui| {
                     ui.set_opacity(dsp_t.clamp(0.0, 1.0));
                     ui.set_width(w);
+                    let sz_id = Id::unique("rc_dsp_measured_size");
+                    let prev_h = ctx
+                        .data(|d| d.get_temp::<f32>(sz_id))
+                        .unwrap_or(360.0)
+                        .clamp(120.0, (screen.height() - 120.0).max(200.0));
+                    let dsp_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(w, prev_h));
+                    crate::gpu_glass::paint_liquid_glass_rect(
+                        ctx,
+                        ui.painter(),
+                        dsp_rect,
+                        crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_0040,
+                            18.0,
+                            accent,
+                            0.66,
+                        ),
+                    );
+                    let start_y = ui.cursor().min.y;
                     render_dsp_drawer(
                         ui,
                         &self.audio,
@@ -27,6 +45,8 @@ impl RustsoundApp {
                         accent,
                         &mut self.dsp_open,
                     );
+                    let actual_h = (ui.min_rect().bottom() - start_y).max(120.0);
+                    ctx.data_mut(|d| d.insert_temp(sz_id, actual_h));
                 });
         }
 

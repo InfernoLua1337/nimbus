@@ -150,16 +150,42 @@ pub fn render_command_palette(
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(16, 17, 23))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                ))
-                .corner_radius(CornerRadius::same(16))
+            let pw = 560.0_f32.min(screen.width() - 40.0);
+            let gpu_on = ctx
+                .data(|d| d.get_temp::<bool>(Id::unique("rc_glass_gpu_active")))
+                .unwrap_or(false);
+            let sz_id = Id::unique("rc_cmd_pal_measured_h");
+            let prev_h = ctx
+                .data(|d| d.get_temp::<f32>(sz_id))
+                .unwrap_or(400.0)
+                .clamp(90.0, (screen.height() - 140.0).max(160.0));
+            let pal_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(pw + 28.0, prev_h));
+            crate::gpu_glass::paint_liquid_glass_rect(
+                ctx,
+                ui.painter(),
+                pal_rect,
+                crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                    0x00A1_7A0E_0050,
+                    18.0,
+                    accent,
+                    0.68,
+                ),
+            );
+            let fr_resp = Frame::new()
+                .fill(if gpu_on {
+                    Color32::TRANSPARENT
+                } else {
+                    Color32::from_rgba_unmultiplied(16, 17, 23, 246)
+                })
+                .stroke(if gpu_on {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                })
+                .corner_radius(CornerRadius::same(18))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width(560.0_f32.min(screen.width() - 40.0));
+                    ui.set_width(pw);
                     ui.horizontal(|ui| {
                         ui.label(txt_bold("⌘", 16.0, accent));
                         let te = ui.add(
@@ -241,6 +267,7 @@ pub fn render_command_palette(
                         }
                     });
                 });
+            ctx.data_mut(|d| d.insert_temp(sz_id, fr_resp.response.rect.height()));
         });
 
     if chosen.is_some() {
