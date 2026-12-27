@@ -584,7 +584,10 @@ fn render_home(
     body = body.child(hero);
 
     // Quick 2-row recent / liked tracks strip
-    let quick_tracks: Vec<Track> = if !app.hub.likes.is_empty() {
+    // Quick 2-row recent / liked borderless tiles (history first, else likes — 1:1 with egui Home)
+    let quick_tracks: Vec<Track> = if !app.hub.history.is_empty() {
+        app.hub.history.iter().take(6).cloned().collect()
+    } else if !app.hub.likes.is_empty() {
         app.hub.likes.iter().take(6).cloned().collect()
     } else {
         app.hub
@@ -595,16 +598,25 @@ fn render_home(
             .cloned()
             .collect()
     };
-    // Strict balanced 3x2 quick-track grid (zero stretched orphan cards!)
     if !quick_tracks.is_empty() {
-        let mut grid = div().w_full().flex().flex_col().gap(px(10.0));
+        let tile_bg = if pal.is_light {
+            rgba_u8(16, 20, 30, 12)
+        } else {
+            rgba_u8(255, 255, 255, 12)
+        };
+        let tile_hover = if pal.is_light {
+            rgba_u8(16, 20, 30, 26)
+        } else {
+            rgba_u8(255, 255, 255, 26)
+        };
+        let mut grid = div().w_full().flex().flex_col().gap(px(12.0));
         for row_idx in 0..2 {
             let start = row_idx * 3;
             if start >= quick_tracks.len() {
                 break;
             }
             let end = (start + 3).min(quick_tracks.len());
-            let mut row = div().w_full().flex().gap(px(10.0));
+            let mut row = div().w_full().flex().gap(px(14.0));
             for idx in start..end {
                 let trk = &quick_tracks[idx];
                 let art = app
@@ -617,14 +629,12 @@ fn render_home(
                         .id(("quick_trk", idx))
                         .flex_1()
                         .min_w_0()
-                        .h(px(62.0))
-                        .px(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(if active { pal.glass_elevated } else { pal.card })
-                        .border_1()
-                        .border_color(if active { pal.accent } else { pal.glass_rim })
+                        .h(px(64.0))
+                        .px(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(if active { pal.accent_soft } else { tile_bg })
                         .cursor_pointer()
-                        .hover(|s| s.bg(pal.card_hover))
+                        .hover(move |s| s.bg(tile_hover))
                         .flex()
                         .items_center()
                         .gap(px(10.0))
@@ -633,7 +643,7 @@ fn render_home(
                             this.audio.play_queue(q_play.clone(), idx);
                             cx.notify();
                         }))
-                        .child(artwork_box(art, 42.0, 9.0, pal))
+                        .child(artwork_box(art, 48.0, 8.0, pal))
                         .child(
                             div()
                                 .flex_1()
@@ -685,55 +695,59 @@ fn render_home(
         );
     }
 
-    // Deduplicate tracks across shelves so consecutive rows never repeat the same 6 covers!
+    // Helper for borderless horizontal shelf rows (1:1 with egui `draw_borderless_*_row`)
+    let mut shown_mix_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_home_tracks: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
-    // «Далее в волне» preview row when Personal Wave is active
-    if snap.personal_wave && snap.queue.len() > snap.queue_index + 1 {
-        let upcoming: Vec<(usize, Track)> = snap
-            .queue
-            .iter()
-            .enumerate()
-            .skip(snap.queue_index + 1)
-            .take(6)
-            .map(|(i, t)| (i, t.clone()))
-            .collect();
-        if !upcoming.is_empty() {
-            let mut up_row = div().w_full().flex().gap(px(10.0));
-            for (q_idx, tr) in upcoming {
-                let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
-                up_row = up_row.child(
+    // 1. Dedicated «Миксы SoundCloud» shelf right below quick tiles
+    {
+        let mut mixes = Vec::new();
+        for shelf in &app.hub.home_shelves {
+            let sname = shelf.title.to_lowercase();
+            let is_mix_shelf = sname.contains("mix") || sname.contains("микс") || sname.contains("made for");
+            for pl in &shelf.playlists {
+                let name = pl.title.to_lowercase();
+                let is_sys = pl.kind.as_deref() == Some("system-playlist")
+                    || pl.urn.as_deref().is_some_and(|u| u.contains("system-playlists"));
+                if is_mix_shelf || is_sys || name.contains("mix") || name.contains("микс") {
+                    let key = pl.urn.clone().unwrap_or_else(|| pl.id.to_string());
+                    if shown_mix_keys.insert(key) {
+                        mixes.push(pl.clone());
+                    }
+                }
+            }
+        }
+        if !mixes.is_empty() {
+            let mut row = div()
+                .id("home_mixes_row")
+                .w_full()
+                .overflow_x_scroll()
+                .flex()
+                .gap(px(18.0))
+                .pb(px(6.0));
+            for (p_idx, pl) in mixes.into_iter().take(16).enumerate() {
+                let art = app.images.get_or_load(pl.best_artwork_url().as_deref().unwrap_or(""));
+                let pl_open = pl.clone();
+                let clean = crate::views::clean_playlist_title(&pl.title).to_string();
+                let owner = pl.user.display_name().to_string();
+                let cnt = pl.track_count.max(pl.tracks.len() as u64);
+                let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
+                row = row.child(
                     div()
-                        .id(("wave_next", q_idx))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(54.0))
-                        .px(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(pal.card)
-                        .border_1()
-                        .border_color(pal.glass_rim)
+                        .id(("mix_tile", p_idx))
+                        .w(px(156.0))
+                        .flex_shrink_0()
                         .cursor_pointer()
-                        .hover(|s| s.bg(pal.card_hover))
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .overflow_hidden()
+                        .flex_col()
+                        .gap(px(7.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.audio.jump_to_queue_index(q_idx);
+                            this.hub.open_playlist_ref(&pl_open);
                             cx.notify();
                         }))
-                        .child(artwork_box(art, 36.0, 8.0, pal))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .flex_col()
-                                .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(tr.title))
-                                .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(tr.user.display_name().to_string())),
-                        ),
+                        .child(artwork_box(art, 156.0, 14.0, pal))
+                        .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(clean))
+                        .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(sub)),
                 );
             }
             body = body.child(
@@ -741,23 +755,31 @@ fn render_home(
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(loc("Up next in Wave", "Далее в волне")))
-                    .child(up_row),
+                    .gap(px(12.0))
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(loc("SoundCloud mixes", "Миксы SoundCloud")))
+                    .child(row),
             );
         }
     }
 
+    // 2. Remaining SoundCloud shelves (horizontal scroll, borderless 156x156 tiles, deduplicated)
     let shelves = app.hub.home_shelves.clone();
     for (s_idx, shelf) in shelves.into_iter().enumerate() {
+        let unique_pls: Vec<_> = shelf
+            .playlists
+            .iter()
+            .filter(|p| !shown_mix_keys.contains(&p.urn.clone().unwrap_or_else(|| p.id.to_string())))
+            .take(16)
+            .cloned()
+            .collect();
         let unique_tracks: Vec<Track> = shelf
             .tracks
             .iter()
             .filter(|t| seen_home_tracks.insert(t.id))
-            .take(6)
+            .take(16)
             .cloned()
             .collect();
-        if shelf.playlists.is_empty() && unique_tracks.is_empty() {
+        if unique_pls.is_empty() && unique_tracks.is_empty() {
             continue;
         }
         let mut sec = div()
@@ -772,18 +794,26 @@ fn render_home(
                     .text_color(pal.text_primary)
                     .child(shelf.title.clone()),
             );
-        if !shelf.playlists.is_empty() {
-            let mut row = div().w_full().flex().gap(px(14.0));
-            for (p_idx, pl) in shelf.playlists.iter().take(6).enumerate() {
-                let art = app
-                    .images
-                    .get_or_load(pl.best_artwork_url().as_deref().unwrap_or(""));
+        if !unique_pls.is_empty() {
+            let mut row = div()
+                .id(("home_pl_h", s_idx))
+                .w_full()
+                .overflow_x_scroll()
+                .flex()
+                .gap(px(18.0))
+                .pb(px(6.0));
+            for (p_idx, pl) in unique_pls.into_iter().enumerate() {
+                let art = app.images.get_or_load(pl.best_artwork_url().as_deref().unwrap_or(""));
                 let pl_open = pl.clone();
+                let clean = crate::views::clean_playlist_title(&pl.title).to_string();
+                let owner = pl.user.display_name().to_string();
+                let cnt = pl.track_count.max(pl.tracks.len() as u64);
+                let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
                 row = row.child(
                     div()
                         .id(("home_pl", s_idx * 100 + p_idx))
-                        .flex_1()
-                        .min_w_0()
+                        .w(px(156.0))
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .flex()
                         .flex_col()
@@ -792,41 +822,30 @@ fn render_home(
                             this.hub.open_playlist_ref(&pl_open);
                             cx.notify();
                         }))
-                        .child(artwork_box(art, 152.0, 14.0, pal))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.text_primary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .truncate()
-                                .child(pl.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(pal.text_secondary)
-                                .child(format!("{} тр.", pl.track_count)),
-                        ),
+                        .child(artwork_box(art, 156.0, 14.0, pal))
+                        .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(clean))
+                        .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(sub)),
                 );
             }
             sec = sec.child(row);
         }
         if !unique_tracks.is_empty() {
-            let mut row = div().w_full().flex().gap(px(14.0));
+            let mut row = div()
+                .id(("home_trk_h", s_idx))
+                .w_full()
+                .overflow_x_scroll()
+                .flex()
+                .gap(px(18.0))
+                .pb(px(6.0));
             let queue = unique_tracks.clone();
             for (t_idx, trk) in unique_tracks.iter().enumerate() {
-                let art = app
-                    .images
-                    .get_or_load(trk.small_artwork_url().as_deref().unwrap_or(""));
+                let art = app.images.get_or_load(trk.small_artwork_url().as_deref().unwrap_or(""));
                 let q_play = queue.clone();
                 row = row.child(
                     div()
                         .id(("home_trk", s_idx * 100 + t_idx))
-                        .flex_1()
-                        .min_w_0()
+                        .w(px(156.0))
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .flex()
                         .flex_col()
@@ -835,28 +854,9 @@ fn render_home(
                             this.audio.play_queue(q_play.clone(), t_idx);
                             cx.notify();
                         }))
-                        .child(artwork_box(art, 152.0, 14.0, pal))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.text_primary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .truncate()
-                                .child(trk.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .text_color(pal.text_secondary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .truncate()
-                                .child(trk.user.display_name().to_string()),
-                        ),
+                        .child(artwork_box(art, 156.0, 14.0, pal))
+                        .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(trk.title.clone()))
+                        .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(trk.user.display_name().to_string())),
                 );
             }
             sec = sec.child(row);
@@ -873,28 +873,67 @@ fn render_feed(
     pal: &GpuiPalette,
     cx: &mut Context<RustsoundGpuiApp>,
 ) -> AnyElement {
+    use crate::assets::icon_svg;
     use crate::theme::rgba_u8;
     use gpui::FontWeight;
 
     let hide_rep = app.hub.feed_hide_reposts;
+    let only_rep = app.feed_only_reposts;
     let dur_f = app.hub.feed_dur_filter;
     let transp = rgba_u8(0, 0, 0, 0);
+
     let mut seen_feed_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let tracks: Vec<Track> = app
+    let items: Vec<_> = app
         .hub
         .stream_items
         .iter()
-        .filter(|i| !hide_rep || !i.is_repost)
-        .filter(|i| match dur_f {
-            FeedDurationFilter::All => true,
-            FeedDurationFilter::TracksUnder10m => i.track.duration_ms() <= 600_000,
-            FeedDurationFilter::MixesOver15m => i.track.duration_ms() >= 900_000,
+        .filter(|i| !(hide_rep && i.is_repost) && !(only_rep && !i.is_repost))
+        .filter(|i| {
+            let secs = i.track.duration_ms() / 1000;
+            match dur_f {
+                FeedDurationFilter::All => true,
+                FeedDurationFilter::TracksUnder10m => secs < 600,
+                FeedDurationFilter::MixesOver15m => secs >= 900,
+            }
         })
         .filter(|i| seen_feed_ids.insert(i.track.id))
-        .map(|i| i.track.clone())
+        .cloned()
         .collect();
+    let queue_tracks: Vec<Track> = items.iter().map(|i| i.track.clone()).collect();
 
-    let mut filter_seg = div()
+    let rep_cur = if hide_rep { 1usize } else if only_rep { 2 } else { 0 };
+    let mut rep_seg = div()
+        .p(px(3.0))
+        .rounded(px(999.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.glass_rim)
+        .flex()
+        .items_center()
+        .gap(px(2.0));
+    for (idx, lbl) in [(0usize, "Все"), (1, "Без репостов"), (2, "Только репосты")] {
+        let sel = rep_cur == idx;
+        rep_seg = rep_seg.child(
+            div()
+                .id(("feed_rep", idx))
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
+                .bg(if sel { pal.glass_elevated } else { transp })
+                .text_xs()
+                .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(if sel { pal.text_primary } else { pal.text_secondary })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.hub.feed_hide_reposts = idx == 1;
+                    this.feed_only_reposts = idx == 2;
+                    cx.notify();
+                }))
+                .child(lbl),
+        );
+    }
+
+    let mut dur_seg = div()
         .p(px(3.0))
         .rounded(px(999.0))
         .bg(pal.glass)
@@ -904,12 +943,12 @@ fn render_feed(
         .items_center()
         .gap(px(2.0));
     for (df, lbl) in [
-        (FeedDurationFilter::All, "Все"),
-        (FeedDurationFilter::TracksUnder10m, "Треки"),
-        (FeedDurationFilter::MixesOver15m, "Миксы"),
+        (FeedDurationFilter::All, "Любая длина"),
+        (FeedDurationFilter::TracksUnder10m, "< 10 мин"),
+        (FeedDurationFilter::MixesOver15m, "Миксы 15м+"),
     ] {
         let sel = dur_f == df;
-        filter_seg = filter_seg.child(
+        dur_seg = dur_seg.child(
             div()
                 .id(("feed_dur", df as usize))
                 .px(px(12.0))
@@ -928,7 +967,286 @@ fn render_feed(
         );
     }
 
-    let list_el = render_virtualized_track_list(app, "feed_vlist", Arc::new(tracks), None, false, snap, *pal, cx);
+    let feed_scroll_h = app.smooth_scroll.handle("feed_cards_scroll");
+    let cur_id = snap.current_track.as_ref().map(|t| t.id);
+    let is_active = snap.state.is_active();
+    let play_fg = if pal.is_light { rgba_u8(255, 255, 255, 255) } else { rgba_u8(12, 14, 20, 255) };
+    let prog_cur = if snap.duration_secs > 0.1 { (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+
+    let mut feed_list = div()
+        .id("feed_cards_scroll")
+        .track_scroll(&feed_scroll_h)
+        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+            let dy = f32::from(ev.delta.pixel_delta(px(56.0)).y);
+            this.smooth_scroll.push_wheel_y("feed_cards_scroll", dy, None);
+            cx.notify();
+        }))
+        .flex_1()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .pb(px(24.0));
+
+    // Rich `draw_sc_stream_track` cards matching old egui Feed 1:1
+    for (idx, item) in items.iter().take(60).enumerate() {
+        let tr = &item.track;
+        let this_playing = cur_id == Some(tr.id);
+        let liked = app.hub.liked_ids.contains(&tr.id);
+        let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
+        let peaks = app.hub.waveforms.get(&tr.id).cloned();
+        let q_play = queue_tracks.clone();
+        let q_play_btn = queue_tracks.clone();
+        let q_next = queue_tracks.clone();
+        let tr_like = tr.clone();
+        let tr_pl = tr.clone();
+        let tr_hero = tr.clone();
+        let artist_id = tr.user.id;
+        let actor_lbl = if item.is_repost {
+            format!("{} сделал репост", item.actor_name)
+        } else {
+            format!("{} выложил трек", item.actor_name)
+        };
+
+        let mut wave_bars = div().w_full().h(px(34.0)).flex().items_end().gap(px(2.0));
+        let segs = 44usize;
+        for b in 0..segs {
+            let frac = (b as f32 + 0.5) / segs as f32;
+            let amp = peaks
+                .as_ref()
+                .and_then(|p| p.get((b * p.len()) / segs).copied())
+                .unwrap_or_else(|| {
+                    // Deterministic natural contour if waveform not cached yet
+                    let ph = (tr.id as f32 * 0.37 + b as f32 * 0.65).sin().abs();
+                    0.32 + ph * 0.56
+                })
+                .clamp(0.18, 1.0);
+            let h_px = (amp * 32.0).max(5.0);
+            let col = if this_playing && frac <= prog_cur {
+                pal.accent
+            } else if this_playing {
+                pal.text_secondary
+            } else {
+                pal.surface_hover
+            };
+            let seek_frac = b as f32 / segs as f32;
+            let q_seek = queue_tracks.clone();
+            wave_bars = wave_bars.child(
+                div()
+                    .id(("fw", idx * 64 + b))
+                    .flex_1()
+                    .h(px(h_px))
+                    .rounded(px(1.5))
+                    .bg(col)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.audio.current_track().is_some_and(|c| c.id == q_seek[idx].id) {
+                            this.audio.seek_fraction(seek_frac);
+                        } else {
+                            this.audio.play_queue(q_seek.clone(), idx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        feed_list = feed_list.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon_svg(if item.is_repost { "icons/repeat.svg" } else { "icons/feed.svg" }).size(px(12.0)).text_color(pal.text_secondary))
+                        .child(div().text_xs().text_color(pal.text_secondary).child(actor_lbl)),
+                )
+                .child(
+                    section_card(pal)
+                        .p(px(14.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .id(("feed_art", idx))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let qp = q_play.clone();
+                                    if this_playing {
+                                        this.audio.toggle_play_pause();
+                                    } else {
+                                        this.audio.play_queue(qp, idx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(artwork_box(art, 112.0, 14.0, pal)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    crate::views::icon_btn(
+                                                        ("feed_play", idx),
+                                                        if this_playing && is_active { "icons/pause.svg" } else { "icons/play.svg" },
+                                                        36.0,
+                                                        15.0,
+                                                        play_fg,
+                                                        pal.text_primary,
+                                                        pal.text_primary,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let qp = q_play_btn.clone();
+                                                        if this_playing {
+                                                            this.audio.toggle_play_pause();
+                                                        } else {
+                                                            this.audio.play_queue(qp, idx);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .id(("feed_title", idx))
+                                                                .w_full()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(pal.text_primary)
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .truncate()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.hub.open_track_hero(tr_hero.clone());
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(tr.title.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("feed_art_name", idx))
+                                                                .w_full()
+                                                                .text_xs()
+                                                                .text_color(pal.text_secondary)
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .truncate()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.hub.open_artist(artist_id);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(tr.user.display_name().to_string()),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    crate::views::icon_btn(
+                                                        ("feed_lk", idx),
+                                                        if liked { "icons/heart_filled.svg" } else { "icons/heart.svg" },
+                                                        28.0,
+                                                        15.0,
+                                                        if liked { pal.heart_red } else { pal.text_secondary },
+                                                        transp,
+                                                        pal.surface_hover,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.hub.toggle_like(&tr_like);
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    crate::views::icon_btn(
+                                                        ("feed_q", idx),
+                                                        "icons/queue.svg",
+                                                        28.0,
+                                                        14.0,
+                                                        pal.text_secondary,
+                                                        transp,
+                                                        pal.surface_hover,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.audio.enqueue_next(q_next[idx].clone());
+                                                        this.hub.push_toast(loc("Queued next", "Будет играть следующим"));
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    crate::views::icon_btn(
+                                                        ("feed_pl", idx),
+                                                        "icons/plus.svg",
+                                                        28.0,
+                                                        14.0,
+                                                        pal.text_secondary,
+                                                        transp,
+                                                        pal.surface_hover,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.hub.add_to_playlist_track = Some(tr_pl.clone());
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .ml(px(4.0))
+                                                        .text_xs()
+                                                        .text_color(pal.text_secondary)
+                                                        .child(format_time_ms(tr.duration_ms())),
+                                                ),
+                                        ),
+                                )
+                                .child(wave_bars),
+                        ),
+                ),
+        );
+    }
+
+    if app.hub.stream_next_href.is_some() {
+        feed_list = feed_list.child(
+            div()
+                .flex()
+                .justify_center()
+                .pt(px(6.0))
+                .child(
+                    action_pill("feed_more", loc("Load more", "Загрузить ещё"), pal.glass, pal.text_primary, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.load_stream();
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
 
     div()
         .size_full()
@@ -944,32 +1262,21 @@ fn render_feed(
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(tr("nav.feed")))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(12.0))
+                        .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(tr("nav.feed")))
+                        .child(div().text_xs().text_color(pal.text_secondary).child(loc("Fresh drops & reposts, ad-free", "Новые треки и репосты без рекламы"))),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(filter_seg)
-                        .child(
-                            div()
-                                .id("feed_repost_filter")
-                                .px(px(13.0))
-                                .py(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(if hide_rep { pal.accent_soft } else { pal.glass })
-                                .border_1()
-                                .border_color(if hide_rep { pal.accent } else { pal.glass_rim })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if hide_rep { pal.text_primary } else { pal.text_secondary })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.hub.feed_hide_reposts = !this.hub.feed_hide_reposts;
-                                    cx.notify();
-                                }))
-                                .child(if hide_rep { "Без репостов" } else { "Скрыть репосты" }),
-                        )
+                        .child(rep_seg)
+                        .child(dur_seg)
                         .child(
                             crate::views::icon_btn(
                                 "feed_refresh",
@@ -987,7 +1294,7 @@ fn render_feed(
                         ),
                 ),
         )
-        .child(div().flex_1().overflow_hidden().child(list_el))
+        .child(feed_list)
         .into_any_element()
 }
 
@@ -1302,81 +1609,69 @@ fn render_library(
 
             let body_el: AnyElement = if cards_mode {
                 let grid_h = app.smooth_scroll.handle("likes_grid_scroll");
-                let mut rows_col = div().w_full().flex().flex_col().gap(px(18.0)).pb(px(20.0));
-                const COLS: usize = 5;
                 let cur_id = snap.current_track.as_ref().map(|t| t.id);
-                let mut row_start = 0usize;
-                while row_start < likes_arc.len() {
-                    let row_end = (row_start + COLS).min(likes_arc.len());
-                    let mut row = div().w_full().flex().gap(px(16.0));
-                    for idx in row_start..row_end {
-                        let tr = &likes_arc[idx];
-                        let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
-                        let q_play = Arc::clone(&likes_arc);
-                        let tr_like = tr.clone();
-                        let active = cur_id == Some(tr.id);
-                        row = row.child(
-                            div()
-                                .id(("lk_card", idx))
-                                .flex_1()
-                                .min_w_0()
-                                .p(px(10.0))
-                                .rounded(px(16.0))
-                                .bg(if active { pal.glass_elevated } else { pal.card })
-                                .border_1()
-                                .border_color(if active { pal.accent } else { pal.glass_rim })
-                                .hover(|s| s.bg(pal.card_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.audio.play_queue((*q_play).clone(), idx);
-                                    cx.notify();
-                                }))
-                                .child(artwork_box(art, 152.0, 12.0, pal))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .flex()
-                                                .flex_col()
-                                                .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(if active { pal.accent } else { pal.text_primary }).whitespace_nowrap().overflow_hidden().truncate().child(tr.title.clone()))
-                                                .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(tr.user.display_name().to_string())),
+                let mut cards_wrap = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(18.0))
+                    .pb(px(16.0));
+                for (idx, tr) in likes_arc.iter().enumerate() {
+                    let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
+                    let q_play = Arc::clone(&likes_arc);
+                    let tr_like = tr.clone();
+                    let active = cur_id == Some(tr.id);
+                    // Pure borderless `draw_borderless_track_tile` 1:1 with egui (156px cover, ZERO white card cage!)
+                    cards_wrap = cards_wrap.child(
+                        div()
+                            .id(("lk_card", idx))
+                            .w(px(156.0))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.audio.play_queue((*q_play).clone(), idx);
+                                cx.notify();
+                            }))
+                            .child(artwork_box(art, 156.0, 14.0, pal))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(if active { pal.accent } else { pal.text_primary }).whitespace_nowrap().overflow_hidden().truncate().child(tr.title.clone()))
+                                            .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(tr.user.display_name().to_string())),
+                                    )
+                                    .child(
+                                        crate::views::icon_btn(
+                                            ("lk_card_heart", idx),
+                                            "icons/heart_filled.svg",
+                                            22.0,
+                                            13.0,
+                                            pal.heart_red,
+                                            transp,
+                                            pal.surface_hover,
                                         )
-                                        .child(
-                                            crate::views::icon_btn(
-                                                ("lk_card_heart", idx),
-                                                "icons/heart_filled.svg",
-                                                24.0,
-                                                14.0,
-                                                pal.heart_red,
-                                                transp,
-                                                pal.surface_hover,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.hub.toggle_like(&tr_like);
-                                                cx.notify();
-                                            })),
-                                        ),
-                                ),
-                        );
-                    }
-                    for _ in (row_end - row_start)..COLS {
-                        row = row.child(div().flex_1());
-                    }
-                    rows_col = rows_col.child(row);
-                    row_start = row_end;
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.hub.toggle_like(&tr_like);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    );
                 }
-                div()
+                let mut container = div()
                     .id("likes_grid_scroll")
                     .size_full()
                     .overflow_y_scroll()
@@ -1386,8 +1681,22 @@ fn render_library(
                         this.smooth_scroll.push_wheel_y("likes_grid_scroll", dy, None);
                         cx.notify();
                     }))
-                    .child(rows_col)
-                    .into_any_element()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(cards_wrap);
+                if app.hub.likes_next_href.is_some() {
+                    container = container.child(
+                        div().flex().justify_center().pb(px(18.0)).child(
+                            action_pill("likes_more", loc("Load more likes", "Загрузить ещё лайки"), pal.glass, pal.text_primary, pal)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.hub.load_likes();
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                }
+                container.into_any_element()
             } else {
                 render_virtualized_track_list(app, "likes_vlist", likes_arc, None, false, snap, *pal, cx)
             };
@@ -2219,13 +2528,60 @@ fn render_friends(
     use crate::theme::rgba_u8;
     use gpui::FontWeight;
 
-    // Auto-select first friend so right pane is never a dead empty void!
-    if app.hub.selected_friend.is_none() && let Some(first) = app.hub.social.followings.first().cloned() {
+    let transp = rgba_u8(0, 0, 0, 0);
+    let ftab = app.friends_tab;
+    let users = match ftab {
+        0 => app.hub.social.mutual_friends.clone(),
+        1 => app.hub.social.followings.clone(),
+        _ => app.hub.social.followers.clone(),
+    };
+    let users_fallback = if users.is_empty() && ftab == 0 {
+        app.hub.social.followings.clone()
+    } else {
+        users
+    };
+
+    if app.hub.selected_friend.is_none()
+        && let Some(first) = users_fallback.first().cloned()
+    {
         app.hub.load_friend_activity(first);
     }
 
-    let transp = rgba_u8(0, 0, 0, 0);
-    let followings = app.hub.social.followings.clone();
+    let mut fr_tabs = div()
+        .p(px(3.0))
+        .rounded(px(999.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.glass_rim)
+        .flex()
+        .items_center()
+        .gap(px(2.0));
+    let tab_defs = [
+        (0u8, format!("Взаимные ({})", app.hub.social.mutual_friends.len())),
+        (1, format!("Подписки ({})", app.hub.social.followings.len())),
+        (2, format!("Подписчики ({})", app.hub.social.followers.len())),
+    ];
+    for (idx, lbl) in tab_defs {
+        let sel = ftab == idx;
+        fr_tabs = fr_tabs.child(
+            div()
+                .id(("fr_tab", idx as usize))
+                .px(px(13.0))
+                .py(px(6.0))
+                .rounded(px(999.0))
+                .bg(if sel { pal.glass_elevated } else { transp })
+                .text_xs()
+                .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(if sel { pal.text_primary } else { pal.text_secondary })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.friends_tab = idx;
+                    cx.notify();
+                }))
+                .child(lbl),
+        );
+    }
+
     let activity = Arc::new(app.hub.friend_activity.clone());
     let fr_scroll_h = app.smooth_scroll.handle("friends_list");
     let mut left_list = div()
@@ -2242,7 +2598,7 @@ fn render_friends(
         .flex_col()
         .gap(px(4.0));
 
-    for (i, u) in followings.into_iter().enumerate() {
+    for (i, u) in users_fallback.into_iter().enumerate() {
         let selected = app.hub.selected_friend.as_ref().is_some_and(|s| s.id == u.id);
         let u_click = u.clone();
         let av = app.images.get_or_load(u.avatar_url.as_deref().unwrap_or(""));
@@ -2272,23 +2628,8 @@ fn render_friends(
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .font_weight(if selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                                .text_color(pal.text_primary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .truncate()
-                                .child(u.display_name().to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(pal.text_secondary)
-                                .child(format!("{} подп.", format_compact_num(u.followers_count))),
-                        ),
+                        .child(div().w_full().text_xs().font_weight(if selected { FontWeight::BOLD } else { FontWeight::MEDIUM }).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(u.display_name().to_string()))
+                        .child(div().text_xs().text_color(pal.text_secondary).child(format!("{} подп.", format_compact_num(u.followers_count)))),
                 ),
         );
     }
@@ -2345,37 +2686,64 @@ fn render_friends(
         .pt(px(18.0))
         .pb(px(10.0))
         .flex()
-        .gap(px(16.0))
+        .flex_col()
+        .gap(px(14.0))
         .child(
             div()
-                .w(px(268.0))
-                .h_full()
-                .flex_shrink_0()
-                .p(px(14.0))
-                .rounded(px(20.0))
-                .bg(pal.glass)
-                .border_1()
-                .border_color(pal.glass_rim)
                 .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(div().px(px(6.0)).text_sm().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(loc("Following", "Подписки")))
-                .child(left_list),
+                .items_center()
+                .justify_between()
+                .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(loc("Friends & Community", "Друзья и Сообщество")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(fr_tabs)
+                        .child(
+                            crate::views::icon_btn("fr_refresh", "icons/refresh.svg", 32.0, 15.0, pal.text_secondary, pal.glass, pal.glass_elevated)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.hub.load_social();
+                                    cx.notify();
+                                })),
+                        ),
+                ),
         )
         .child(
             div()
                 .flex_1()
-                .h_full()
-                .p(px(18.0))
-                .rounded(px(20.0))
-                .bg(pal.glass)
-                .border_1()
-                .border_color(pal.glass_rim)
+                .overflow_hidden()
                 .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(right_header)
-                .child(div().flex_1().overflow_hidden().child(right_list)),
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .w(px(290.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .p(px(12.0))
+                        .rounded(px(20.0))
+                        .bg(pal.glass)
+                        .border_1()
+                        .border_color(pal.glass_rim)
+                        .flex()
+                        .flex_col()
+                        .child(left_list),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .p(px(18.0))
+                        .rounded(px(20.0))
+                        .bg(pal.glass)
+                        .border_1()
+                        .border_color(pal.glass_rim)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(right_header)
+                        .child(div().flex_1().overflow_hidden().child(right_list)),
+                ),
         )
         .into_any_element()
 }

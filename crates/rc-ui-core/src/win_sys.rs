@@ -335,3 +335,28 @@ pub fn make_window_noactivate_topmost(title: &str) -> bool {
 pub fn make_window_noactivate_topmost(_title: &str) -> bool {
     false
 }
+
+/// Returns `true` ONLY when the Windows Desktop (`Progman` or `WorkerW`) or Taskbar (`Shell_TrayWnd`)
+/// is the active foreground window — hides the Dynamic Island inside ALL browsers, apps, games, and Nimbus.
+#[cfg(target_os = "windows")]
+pub fn is_desktop_foreground() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_desktop_foreground() -> bool {
+    false
+}

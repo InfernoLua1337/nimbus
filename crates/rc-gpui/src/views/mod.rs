@@ -71,6 +71,12 @@ pub fn artwork_box(
     }
 }
 
+pub fn clean_playlist_title(raw: &str) -> &str {
+    raw.strip_prefix("Related tracks: ")
+        .or_else(|| raw.strip_prefix("Stations based on "))
+        .unwrap_or(raw)
+}
+
 /// Crisp circular/rounded SVG icon button with smooth hover tint.
 pub fn icon_btn(
     id: impl Into<ElementId>,
