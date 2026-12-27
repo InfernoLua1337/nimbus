@@ -638,45 +638,17 @@ impl RustsoundApp {
                     .show_separator_line(false)
                     .frame(Frame::NONE)
                     .show(root_ui, |ui| {
-                        let dock_rect = Rect::from_min_max(
-                            Pos2::new(ui.max_rect().left() + sidebar_inset as f32, ui.max_rect().top() + 10.0),
-                            Pos2::new(ui.max_rect().right() - 8.0, ui.max_rect().bottom() - 10.0),
-                        );
-                        if self.glass_gpu_enabled {
-                            crate::gpu_glass::paint_liquid_glass_rect(
-                                ctx,
-                                ui.painter(),
-                                dock_rect,
-                                crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                                    0x00A1_7A0E_0020,
-                                    dock_radius as f32,
-                                    accent,
-                                    (dock_bg.a() as f32 / 255.0).clamp(0.28, 0.72),
-                                ),
-                            );
-                        }
+                        let rail_rect = ui.max_rect();
+                        let _ = rail_rect;
                         let resp = Frame::new()
-                            .fill(if self.glass_gpu_enabled { Color32::TRANSPARENT } else { dock_bg })
+                            .fill(Color32::from_rgba_unmultiplied(10, 10, 12, 232))
                             .stroke(if show_edit {
                                 edit_stroke
-                            } else if self.glass_gpu_enabled {
-                                Stroke::NONE
                             } else {
-                                Stroke::new(1.0, card_stroke)
+                                Stroke::NONE
                             })
-                            .corner_radius(CornerRadius {
-                                nw: if sidebar_inset == 0 { 0 } else { dock_radius },
-                                sw: if sidebar_inset == 0 { 0 } else { dock_radius },
-                                ne: dock_radius,
-                                se: dock_radius,
-                            })
-                            .outer_margin(Margin {
-                                left: sidebar_inset,
-                                right: 8,
-                                top: 10,
-                                bottom: 10,
-                            })
-                            .inner_margin(Margin::same(10))
+                            .corner_radius(CornerRadius::ZERO)
+                            .inner_margin(Margin::symmetric(12, 12))
                             .show(ui, |ui| {
                                 if show_edit {
                                     self.draw_nav_edit_header(ui, accent, text_secondary, compact);

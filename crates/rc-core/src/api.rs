@@ -3180,95 +3180,113 @@ fn track_mood_score(track: &Track, mood: crate::WaveMood) -> i32 {
     score
 }
 
-/// Normalizes an artist name/alias (Cyrillic/Latin unification for common SoundCloud leaks/reposts).
-fn normalize_artist_token(raw: &str) -> String {
-    let low = raw.trim().to_lowercase();
-    let cleaned: String = low
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' {
-                c
-            } else {
-                ' '
+/// Universal phonetic Cyrillic ↔ Latin transliteration skeleton (ZERO hardcoded artists!).
+/// Collapses Cyrillic/Latin spelling variants and repeated letters so reposts/leaks of ANY
+/// artist in ANY language map to the same canonical cluster key.
+fn translit_skeleton(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev = '\0';
+    for ch in raw.trim().to_lowercase().chars() {
+        let mapped = match ch {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'ё' | 'э' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'й' | 'ы' => "i",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' | 'щ' => "sh",
+            'ю' => "yu",
+            'я' => "ya",
+            'ь' | 'ъ' => "",
+            'c' => "k",
+            'y' => "i",
+            'w' => "v",
+            c if c.is_ascii_alphanumeric() => {
+                if c != prev {
+                    out.push(c);
+                    prev = c;
+                }
+                continue;
             }
-        })
-        .collect();
-    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.contains("platina") || compact.contains("платина") {
-        return "platina".to_string();
-    }
-    if compact.contains("krystall")
-        || compact.contains("kristall")
-        || compact.contains("кристалл")
-    {
-        return "lil krystalll".to_string();
-    }
-    if compact.contains("fendiglock") || compact.contains("фендиглок") {
-        return "fendiglock".to_string();
-    }
-    if compact.contains("og buda") || compact.contains("ог буда") {
-        return "og buda".to_string();
-    }
-    if compact.contains("mayot") || compact.contains("майот") {
-        return "mayot".to_string();
-    }
-    if compact.contains("soda luv") || compact.contains("сода лав") {
-        return "soda luv".to_string();
-    }
-    if compact.contains("scally") || compact.contains("скалли") {
-        return "scally milano".to_string();
-    }
-    if compact.contains("avgust") || compact.contains("август") {
-        return "avgust".to_string();
-    }
-    if compact.contains("bushido zho") || compact.contains("бушидо жо") {
-        return "bushido zho".to_string();
-    }
-    if compact.contains("163onmyneck") {
-        return "163onmyneck".to_string();
-    }
-    compact
-}
-
-/// Extracts canonical artist cluster keys from BOTH `track.user.username` AND `track.title`
-/// so fan leak/repost accounts uploading the same artist get grouped together!
-fn track_artist_clusters(track: &Track) -> Vec<String> {
-    let mut keys = Vec::new();
-    let user_key = normalize_artist_token(track.user.display_name());
-    if !user_key.is_empty() && !matches!(user_key.as_str(), "trap" | "music" | "soundcloud" | "leaks") {
-        keys.push(user_key);
-    }
-    let title_low = track.title.to_lowercase();
-    for (needle, canon) in [
-        ("platina", "platina"),
-        ("платина", "platina"),
-        ("krystall", "lil krystalll"),
-        ("kristall", "lil krystalll"),
-        ("кристалл", "lil krystalll"),
-        ("fendiglock", "fendiglock"),
-        ("фендиглок", "fendiglock"),
-        ("og buda", "og buda"),
-        ("буда", "og buda"),
-        ("mayot", "mayot"),
-        ("майот", "mayot"),
-        ("soda luv", "soda luv"),
-        ("сода лав", "soda luv"),
-        ("scally", "scally milano"),
-        ("скалли", "scally milano"),
-        ("avgust", "avgust"),
-        ("август", "avgust"),
-        ("bushido zho", "bushido zho"),
-        ("163onmyneck", "163onmyneck"),
-        ("offmi", "offmi"),
-    ] {
-        if title_low.contains(needle) && !keys.iter().any(|k| k == canon) {
-            keys.push(canon.to_string());
+            c if c.is_whitespace() || matches!(c, '-' | '_' | '/') => {
+                if prev != ' ' && !out.is_empty() {
+                    out.push(' ');
+                    prev = ' ';
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for mc in mapped.chars() {
+            if mc != prev {
+                out.push(mc);
+                prev = mc;
+            }
         }
     }
-    if let Some((left, _)) = track.title.split_once(" - ") {
-        let left_key = normalize_artist_token(left);
-        if left_key.len() >= 3 && left_key.len() <= 24 && !keys.iter().any(|k| k == &left_key) {
-            keys.push(left_key);
+    out.trim().to_string()
+}
+
+fn normalize_artist_token(raw: &str) -> String {
+    let mut s = raw.to_lowercase();
+    for noise in [
+        "feat.", "feat", "ft.", "ft", "prod.", "prod by", "prod", "official", "audio",
+        "leak", "unreleased", "snippet", "slowed", "reverb", "sped up", "speed up", "remix",
+        "version", "music", "records", "archives", "archive", "leaks", "channel",
+    ] {
+        s = s.replace(noise, " ");
+    }
+    translit_skeleton(&s)
+}
+
+/// Extracts generic artist cluster keys structurally from `track.user.display_name()` and
+/// standard title artist delimiters (` - `, ` – `, ` — `, `, `, ` & `, ` x `). Zero hardcoding!
+fn track_artist_clusters(track: &Track) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_key = |raw: &str| {
+        let key = normalize_artist_token(raw);
+        if key.len() >= 3 && key.len() <= 36 && !keys.iter().any(|k| k == &key) {
+            keys.push(key);
+        }
+    };
+
+    push_key(track.user.display_name());
+
+    // Split common "Artist - Title" or "Title (feat. Artist)" patterns universally.
+    let title = track.title.as_str();
+    let candidate_head = title
+        .split_once(" - ")
+        .or_else(|| title.split_once(" – "))
+        .or_else(|| title.split_once(" — "))
+        .map(|(l, _)| l)
+        .unwrap_or(title);
+
+    for part in candidate_head
+        .split([',', '&', '+'])
+        .flat_map(|seg| seg.split(" x "))
+        .flat_map(|seg| seg.split(" X "))
+    {
+        let cleaned = part.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ');
+        let token_count = cleaned.split_whitespace().count();
+        if (1..=3).contains(&token_count) {
+            push_key(cleaned);
         }
     }
     keys
@@ -3281,28 +3299,42 @@ fn canonical_primary_artist(track: &Track) -> String {
         .unwrap_or_default()
 }
 
-/// Normalizes track title to catch near-duplicate uploads/slowed/reverb leaks.
-fn normalized_track_title(title: &str) -> String {
+/// Normalizes track title tokens for near-duplicate repost/slowed/reverb detection (Jaccard similarity).
+fn normalized_title_tokens(title: &str) -> HashSet<String> {
     let mut s = title.to_lowercase();
     for noise in [
         "slowed", "reverb", "sped up", "speed up", "prod.", "prod by", "leak", "unreleased",
-        "snippet", "remaster", "official", "audio",
+        "snippet", "remaster", "official", "audio", "feat", "ft", "hq", "demo", "edit",
     ] {
         s = s.replace(noise, " ");
     }
-    let cleaned: String = s
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == ' ')
-        .collect();
-    cleaned
+    translit_skeleton(&s)
         .split_whitespace()
-        .take(5)
-        .collect::<Vec<_>>()
-        .join(" ")
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
-/// Round-robin interleaves tracks across seed buckets with canonical artist cluster caps,
-/// near-duplicate title removal, mood ranking, character shaping, and early-skip penalties.
+fn is_near_duplicate_title(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    union > 0 && (inter as f32 / union as f32) >= 0.72
+}
+
+fn clusters_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|ka| {
+        b.iter().any(|kb| {
+            ka == kb
+                || (ka.len() >= 5 && kb.len() >= 5 && (ka.contains(kb.as_str()) || kb.contains(ka.as_str())))
+        })
+    })
+}
+
+/// Round-robin interleaves tracks across seed buckets using universal phonetic artist clustering,
+/// Jaccard title deduplication, mood ranking, character shaping, and early-skip penalties.
 fn rank_and_interleave_wave(
     buckets: Vec<Vec<Track>>,
     excluded: &HashSet<u64>,
@@ -3312,7 +3344,7 @@ fn rank_and_interleave_wave(
     target_len: usize,
 ) -> Vec<Track> {
     let mut seen = excluded.clone();
-    let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
     let mut scored_buckets: Vec<Vec<(i32, Track)>> = Vec::with_capacity(buckets.len());
     for bucket in buckets {
         let mut items = Vec::new();
@@ -3320,10 +3352,15 @@ fn rank_and_interleave_wave(
             if t.id == 0 || !seen.insert(t.id) {
                 continue;
             }
-            let norm_t = normalized_track_title(&t.title);
-            if norm_t.len() >= 5 && !seen_titles.insert(norm_t) {
+            let toks = normalized_title_tokens(&t.title);
+            if !toks.is_empty()
+                && seen_token_sets
+                    .iter()
+                    .any(|prev| is_near_duplicate_title(prev, &toks))
+            {
                 continue;
             }
+            seen_token_sets.push(toks);
             let liked = likes.contains(&t.id);
             let mut score = track_mood_score(&t, filter.mood) * 5;
             match filter.character {
@@ -3364,11 +3401,9 @@ fn rank_and_interleave_wave(
         }
     }
 
-    // Strict canonical artist cluster diversity:
-    // max 2 tracks per artist cluster across the whole wave AND no repeat within 6 tracks!
+    // Generic artist diversity cap: max 2 tracks per phonetic cluster & at least 6 tracks apart.
     let mut picked: Vec<Track> = Vec::with_capacity(target_len);
     let mut picked_clusters: Vec<Vec<String>> = Vec::with_capacity(target_len);
-    let mut artist_counts: HashMap<String, usize> = HashMap::new();
     let mut deferred: Vec<(Track, Vec<String>)> = Vec::new();
 
     for (_score, track) in interleaved {
@@ -3376,39 +3411,35 @@ fn rank_and_interleave_wave(
             break;
         }
         let clusters = track_artist_clusters(&track);
-        let over_cap = clusters
+        let total_matches = picked_clusters
             .iter()
-            .any(|c| artist_counts.get(c).copied().unwrap_or(0) >= 2);
+            .filter(|prev| clusters_overlap(prev, &clusters))
+            .count();
         let recent_clash = picked_clusters
             .iter()
             .rev()
             .take(6)
-            .any(|prev| prev.iter().any(|pc| clusters.contains(pc)));
-        if over_cap || recent_clash {
+            .any(|prev| clusters_overlap(prev, &clusters));
+        if total_matches >= 2 || recent_clash {
             deferred.push((track, clusters));
         } else {
-            for c in &clusters {
-                *artist_counts.entry(c.clone()).or_insert(0) += 1;
-            }
             picked_clusters.push(clusters);
             picked.push(track);
         }
     }
 
-    // Only pull from deferred if we couldn't hit target_len (still respecting spacing).
     for (track, clusters) in deferred {
         if picked.len() >= target_len {
             break;
         }
-        let over_hard = clusters
+        let total_matches = picked_clusters
             .iter()
-            .any(|c| artist_counts.get(c).copied().unwrap_or(0) >= 2);
-        if over_hard {
+            .filter(|prev| clusters_overlap(prev, &clusters))
+            .count();
+        if total_matches >= 2 {
             continue;
         }
-        for c in &clusters {
-            *artist_counts.entry(c.clone()).or_insert(0) += 1;
-        }
+        picked_clusters.push(clusters);
         picked.push(track);
     }
     picked

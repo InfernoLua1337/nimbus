@@ -272,27 +272,27 @@ impl Default for CustomStudioConfig {
 }
 
 impl CustomStudioConfig {
-    /// Unified signature preset: Yandex Music warmth × Liquid Glass depth.
+    /// Unified signature preset: calm Yandex Music Desktop × Liquid Glass (zero neon).
     pub fn preset_obsidian_arc() -> Self {
         Self {
             preset_name: "Yandex Glass".to_string(),
-            dynamic_album_accent: true,
-            accent_color: [255, 166, 61, 255],
-            secondary_accent: [255, 98, 56, 255],
-            bg_tint: [12, 13, 18, 255],
-            card_tint: [24, 26, 36, 152],
-            text_primary: [248, 248, 252, 255],
-            text_secondary: [158, 162, 178, 255],
-            blur_strength: 0.80,
-            panel_opacity: 0.58,
-            border_opacity: 0.08,
-            frost_grain: 0.22,
-            glow_intensity: 0.68,
+            dynamic_album_accent: false,
+            accent_color: [245, 245, 247, 255],
+            secondary_accent: [98, 108, 128, 255],
+            bg_tint: [13, 13, 15, 255],
+            card_tint: [24, 24, 27, 168],
+            text_primary: [245, 245, 247, 255],
+            text_secondary: [142, 145, 154, 255],
+            blur_strength: 0.82,
+            panel_opacity: 0.66,
+            border_opacity: 0.06,
+            frost_grain: 0.16,
+            glow_intensity: 0.34,
             animation_speed: 1.0,
             dwm_backdrop: DwmBackdrop::Acrylic,
             custom_wallpaper: None,
-            card_rounding: 16.0,
-            button_rounding: 14.0,
+            card_rounding: 14.0,
+            button_rounding: 12.0,
             panel_gap: 16.0,
             card_density: CardDensity::Grid,
             font_preset: FontPreset::Onest,
@@ -311,7 +311,7 @@ impl CustomStudioConfig {
             card_hover_lift: true,
             rounded_artwork: true,
             compact_player: false,
-            sidebar_width: 212.0,
+            sidebar_width: 216.0,
             sidebar_inset: 0.0,
             sidebar_row_height: default_sidebar_row_height(),
         }

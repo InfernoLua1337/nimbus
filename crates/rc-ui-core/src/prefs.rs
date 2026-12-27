@@ -135,7 +135,7 @@ impl Default for AppPrefs {
             onboarding_done: false,
             center_player_controls: false,
             transparent_window: false,
-            linked_player: true,
+            linked_player: false,
             linked_player_offset: [0.0, 0.0],
             auto_trim_ram_cache: true,
             whisper_model: WhisperModelPref::Base,

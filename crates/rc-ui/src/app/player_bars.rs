@@ -589,74 +589,8 @@ impl RustsoundApp {
             } else {
                 0.0
             };
-            // SoundCloud compact interactive waveform scrubber when peaks are loaded, else sleek 2px scrubber
-            let disable_waveform = this.game_mode.is_active();
-            let wf_peaks = snap
-                .current_track
-                .as_ref()
-                .and_then(|t| this.hub.request_waveform(t));
-            if let Some(peaks) = wf_peaks {
-                if !peaks.is_empty() && !disable_waveform {
-                    let (wf_r, wf_resp) =
-                        ui.allocate_exact_size(Vec2::new(scrub_w, 22.0), Sense::click_and_drag());
-                    let p = ui.painter();
-                    let bars = (scrub_w as usize / 5).clamp(5, 96);
-                    let step = wf_r.width() / bars as f32;
-                    let bw = (step * 0.46).min(2.5);
-                    for i in 0..bars {
-                        let pk_idx = (i * peaks.len()) / bars;
-                        let amp = peaks[pk_idx].clamp(0.08, 1.0);
-                        let h = amp * 15.0;
-                        let x = wf_r.left() + i as f32 * step + (step - bw) * 0.5;
-                        let frac = (i as f32 + 0.5) / bars as f32;
-                        let col = if frac <= prog {
-                            scrubber_accent
-                        } else if frac <= snap.buffered_fraction {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 95)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-                        };
-                        let r_bar = Rect::from_min_size(
-                            Pos2::new(x, wf_r.center().y - h * 0.5),
-                            Vec2::new(bw, h),
-                        );
-                        p.rect_filled(r_bar, CornerRadius::same(1), col);
-                    }
-                    if wf_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        if let Some(hp) = wf_resp.hover_pos() {
-                            let hf = ((hp.x - wf_r.left()) / wf_r.width()).clamp(0.0, 1.0);
-                            p.line_segment(
-                                [Pos2::new(hp.x, wf_r.top()), Pos2::new(hp.x, wf_r.bottom())],
-                                Stroke::new(1.0, Color32::WHITE),
-                            );
-                            let h_sec = hf as f64 * snap.duration_secs;
-                            let time = format_time_secs(h_sec);
-                            egui::Tooltip::for_widget(&wf_resp).at_pointer().show(|ui| {
-                                ui.add(
-                                    egui::Label::new(txt_med(time, 11.5, Color32::WHITE)).wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            });
-                        }
-                    }
-                    if (wf_resp.clicked() || wf_resp.drag_stopped())
-                        && wf_resp.interact_pointer_pos().is_some()
-                    {
-                        let px = wf_resp.interact_pointer_pos().unwrap().x;
-                        let sf = ((px - wf_r.left()) / wf_r.width()).clamp(0.0, 1.0);
-                        this.audio.seek_fraction(sf);
-                    }
-                } else if let Some(sf) = sc_scrubber(
-                    ui,
-                    "main_sc_scrub",
-                    prog,
-                    snap.buffered_fraction,
-                    scrub_w,
-                    scrubber_accent,
-                ) {
-                    this.audio.seek_fraction(sf);
-                }
-            } else if let Some(sf) = sc_scrubber(
+            // Calm sleek 2px progress scrubber (Yandex Music / Apple Music style, zero noisy picket fence).
+            if let Some(sf) = sc_scrubber(
                 ui,
                 "main_sc_scrub",
                 prog,

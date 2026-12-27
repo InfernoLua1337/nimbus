@@ -132,14 +132,16 @@ fn draw_my_wave_banner(
         .map(|at| (1.0 - at.elapsed().as_secs_f32() / 0.85).clamp(0.0, 1.0))
         .unwrap_or(0.0);
 
-    // Rich warm amber/coral secondary tone when theme accent is neutral/white.
-    let orb_primary = if vis.accent.r() == vis.accent.g() && vis.accent.g() == vis.accent.b() {
-        Color32::from_rgb(255, 166, 61)
+    // Calm desaturated studio mist (Yandex Music Desktop × Liquid Glass, ZERO neon red flashlights!).
+    let is_neutral = vis.accent.r().abs_diff(vis.accent.g()) < 16
+        && vis.accent.g().abs_diff(vis.accent.b()) < 16;
+    let orb_primary = if is_neutral {
+        Color32::from_rgb(122, 138, 168)
     } else {
         vis.accent
     };
-    let orb_secondary = Color32::from_rgb(255, 92, 62);
-    let orb_bg = Color32::from_rgb(16, 17, 24);
+    let orb_secondary = Color32::from_rgb(88, 96, 122);
+    let orb_bg = Color32::from_rgb(20, 21, 26);
 
     // 1. Silky continuous domain-warped GPU fluid orb shader (zero flat bullseye circles!).
     crate::gpu_glass::paint_my_wave_orb(
@@ -161,7 +163,7 @@ fn draw_my_wave_banner(
         crate::anim::request_paced_repaint(ui.ctx());
     }
 
-    // 2. Clean Yandex Music typography + tactile play orb + inline borderless selectors.
+    // 2. Clean Yandex Music typography + crisp white Play orb + monochrome frosted glass pills.
     let inner = rect.shrink2(Vec2::new(28.0, 24.0));
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     let wave_playing = snap.personal_wave && snap.state.is_active();
@@ -177,8 +179,8 @@ fn draw_my_wave_banner(
                         "my_wave_play",
                         wave_playing,
                         56.0,
-                        orb_primary,
-                        contrast_fg(orb_primary),
+                        Color32::from_rgb(245, 245, 247),
+                        Color32::from_rgb(14, 14, 16),
                     )
                 })
                 .inner
@@ -214,11 +216,11 @@ fn draw_my_wave_banner(
                 } else {
                     loc(
                         "Tuned to all your likes, playlists & mood",
-                        "Свежий поток из всех лайков, плейлистов и настроения",
+                        "Бесконечный поток из твоих лайков и плейлистов",
                     )
                     .to_string()
                 };
-                ui.label(txt_reg(subtitle, 13.5, Color32::from_rgba_unmultiplied(230, 232, 240, 196)));
+                ui.label(txt_reg(subtitle, 13.5, Color32::from_rgba_unmultiplied(220, 222, 230, 178)));
             });
             if snap.wave_loading {
                 ui.add_space(10.0);
@@ -233,8 +235,8 @@ fn draw_my_wave_banner(
                         Icon::Close,
                         Vec2::splat(36.0),
                         15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
                         Color32::WHITE,
                         Color32::WHITE,
                         18.0,
@@ -250,9 +252,9 @@ fn draw_my_wave_banner(
                         if liked { Icon::HeartFilled } else { Icon::Heart },
                         Vec2::splat(36.0),
                         15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                        if liked { orb_primary } else { Color32::WHITE },
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                        Color32::WHITE,
                         Color32::WHITE,
                         18.0,
                     )
@@ -270,8 +272,8 @@ fn draw_my_wave_banner(
                                 Icon::Sparkles,
                                 Vec2::splat(36.0),
                                 16.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
                                 Color32::WHITE,
                                 Color32::WHITE,
                                 18.0,
@@ -288,12 +290,12 @@ fn draw_my_wave_banner(
 
         ui.add_space(28.0);
 
-        // Borderless inline frosted glass pills (Yandex Music «Характер» + «Настроение»).
+        // Borderless monochrome frosted glass pills (zero red neon!).
         let mut filter = snap.wave_filter;
         let mut filter_changed = false;
-        let seg_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
-        let seg_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
-        let seg_active = orb_primary.gamma_multiply(0.32);
+        let seg_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+        let seg_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+        let seg_active = Color32::from_rgba_unmultiplied(255, 255, 255, 52);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);

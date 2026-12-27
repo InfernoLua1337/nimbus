@@ -317,13 +317,14 @@ impl RustsoundApp {
         let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
         let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
         let mut theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
-        let migrated_v3: bool = storage.get_json("ui_yandex_glass_v1").unwrap_or(false);
-        if !migrated_v3 {
-            // One-time upgrade to the single unified Yandex Glass preset (warm accent, fluid aura, Liquid Glass).
+        let migrated_v4: bool = storage.get_json("ui_yandex_glass_v2").unwrap_or(false);
+        if !migrated_v4 {
+            // One-time upgrade to the calm unified Yandex Music × Liquid Glass style (and disable
+            // the legacy separate black `linked_player` OS window!).
             theme.mode = UiMode::CustomGlassStudio;
             theme.studio = crate::theme::CustomStudioConfig::preset_obsidian_arc();
             let _ = storage.set_json("ui_theme_state_v2", &theme);
-            let _ = storage.set_json("ui_yandex_glass_v1", &true);
+            let _ = storage.set_json("ui_yandex_glass_v2", &true);
         }
         theme.studio.sanitize();
         theme.studio.update_amoled_palette();
@@ -349,7 +350,7 @@ impl RustsoundApp {
             storage.get_json("game_mode_cfg_v1").unwrap_or_default();
         let mut glass_layout: GlassLayoutState =
             storage.get_json("glass_layout_v1").unwrap_or_default();
-        if !migrated_v3 {
+        if !migrated_v4 {
             glass_layout.background_mode = GlassBackgroundMode::AcrylicGlass;
             glass_layout.panel_mut(PanelKind::Queue).visible = false;
             glass_layout.panel_mut(PanelKind::Player).dock = DockEdge::Bottom;
@@ -387,6 +388,10 @@ impl RustsoundApp {
         let api = SoundCloudApi::new(net.clone(), storage.clone());
         let audio = AudioEngine::new(rt.handle().clone(), api.clone(), dsp_cfg, discord_enabled);
         let mut hub = DataHub::new(rt.handle().clone(), api.clone());
+        if !migrated_v4 {
+            hub.prefs.linked_player = false;
+            hub.save_prefs();
+        }
         audio.set_auto_skip_errors(hub.prefs.auto_skip_errors);
         audio.set_pause_on_device_disconnect(hub.prefs.pause_on_device_disconnect);
         hub.attach_egui_ctx(ctx.clone());
