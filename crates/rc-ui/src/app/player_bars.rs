@@ -448,6 +448,391 @@ impl RustsoundApp {
         );
     }
 
+    /// Balanced 3-column Apple Music / Yandex Music floating Liquid Glass player bar:
+    /// LEFT: 48x48 cover (CoverCrossfade) + Title + Artist + Heart
+    /// CENTER: Shuffle / Prev / Play (38px white circle) / Next / Repeat + wide scrubber with timestamps
+    /// RIGHT: Lyrics / DSP / Sleep / Queue / Mute + Volume
+    pub(super) fn draw_yandex_liquid_player_bar(
+        &mut self,
+        ui: &mut Ui,
+        snap: &PlaybackSnapshot,
+        text_primary: Color32,
+        text_secondary: Color32,
+        hover_bg: Color32,
+        accent: Color32,
+    ) {
+        let full = ui.available_rect_before_wrap();
+        let w = full.width();
+        let left_w = (w * 0.28).clamp(180.0, 310.0);
+        let right_w = (w * 0.25).clamp(170.0, 260.0);
+        let center_w = (w - left_w - right_w - 24.0).max(200.0);
+
+        let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
+        let center_rect = Rect::from_min_size(
+            Pos2::new(left_rect.right() + 12.0, full.top()),
+            Vec2::new(center_w, full.height()),
+        );
+        let right_rect = Rect::from_min_size(
+            Pos2::new(center_rect.right() + 12.0, full.top()),
+            Vec2::new(right_w, full.height()),
+        );
+
+        // LEFT: Cover (with smooth CoverCrossfade scale!) + Title/Artist + Like
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+                if let Some(ref tr) = snap.current_track {
+                    let cover_t = self.anims.value(AnimSlot::CoverCrossfade, 1.0);
+                    let art_sz = 48.0 * (0.90 + 0.10 * cover_t);
+                    let cov = draw_artwork(
+                        ui,
+                        &mut self.images,
+                        tr.small_artwork_url().as_deref(),
+                        art_sz,
+                        10.0,
+                        accent,
+                        false,
+                    );
+                    ui.painter().rect_stroke(
+                        cov,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let cov_r = ui
+                        .interact(cov, ui.scope_id().with("yl_pl_cov"), Sense::click())
+                        .on_hover_text(format!("{} · {}", tr.title, tr.user.display_name()));
+                    if cov_r.clicked() {
+                        self.hub.open_track_hero(tr.clone());
+                    }
+                    crate::views::queue_modals::attach_track_context_menu(
+                        &cov_r,
+                        tr,
+                        &mut self.hub,
+                        &self.audio,
+                        snap,
+                    );
+                    ui.add_space(12.0);
+                    let text_max = (left_w - 110.0).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_max, 42.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.set_max_width(text_max);
+                            let title_r = ui.add(
+                                egui::Label::new(txt_semi(&tr.title, 13.5, text_primary))
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            );
+                            if title_r.on_hover_text(&tr.title).clicked() {
+                                self.hub.open_track_hero(tr.clone());
+                            }
+                            ui.add(
+                                egui::Label::new(txt_reg(tr.user.display_name(), 11.5, text_secondary))
+                                    .truncate(),
+                            );
+                        },
+                    );
+                    ui.add_space(4.0);
+                    let liked = self.hub.liked_ids.contains(&tr.id);
+                    if self.hub.is_like_pending(tr.id) {
+                        ui.add(egui::Spinner::new().size(15.0));
+                    } else if icon_btn(
+                        ui,
+                        "yl_pl_like",
+                        if liked { Icon::HeartFilled } else { Icon::Heart },
+                        Vec2::splat(30.0),
+                        15.0,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        if liked { accent } else { text_secondary },
+                        text_primary,
+                        15.0,
+                    )
+                    .clicked()
+                    {
+                        self.hub.toggle_like(tr);
+                    }
+                } else {
+                    ui.label(txt_reg(loc("Ready to play", "Выбери трек или волну"), 12.5, text_secondary));
+                }
+            },
+        );
+
+        // CENTER: Transport buttons stacked cleanly ABOVE a wide sleek scrubber
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(center_rect)
+                .layout(Layout::top_down(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    let row_w = 192.0;
+                    let pad = ((center_w - row_w) * 0.5).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if icon_btn(
+                        ui,
+                        "yl_shuf",
+                        Icon::Shuffle,
+                        Vec2::splat(28.0),
+                        13.5,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        if snap.shuffle { accent } else { text_secondary },
+                        text_primary,
+                        14.0,
+                    )
+                    .clicked()
+                    {
+                        self.audio.toggle_shuffle();
+                    }
+                    if icon_btn(
+                        ui,
+                        "yl_prev",
+                        Icon::SkipBack,
+                        Vec2::splat(30.0),
+                        15.0,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        text_primary,
+                        text_primary,
+                        15.0,
+                    )
+                    .clicked()
+                    {
+                        self.audio.prev_track();
+                    }
+                    if circle_play_btn(
+                        ui,
+                        "yl_play",
+                        snap.state.is_active(),
+                        38.0,
+                        Color32::from_rgb(248, 248, 250),
+                        Color32::from_rgb(14, 15, 19),
+                    )
+                    .clicked()
+                    {
+                        self.audio.toggle_play_pause();
+                    }
+                    if icon_btn(
+                        ui,
+                        "yl_next",
+                        Icon::SkipForward,
+                        Vec2::splat(30.0),
+                        15.0,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        text_primary,
+                        text_primary,
+                        15.0,
+                    )
+                    .clicked()
+                    {
+                        self.audio.next_track();
+                    }
+                    if icon_btn(
+                        ui,
+                        "yl_rep",
+                        if snap.repeat == RepeatMode::One {
+                            Icon::RepeatOne
+                        } else {
+                            Icon::Repeat
+                        },
+                        Vec2::splat(28.0),
+                        13.5,
+                        Color32::TRANSPARENT,
+                        hover_bg,
+                        if snap.repeat != RepeatMode::Off {
+                            accent
+                        } else {
+                            text_secondary
+                        },
+                        text_primary,
+                        14.0,
+                    )
+                    .clicked()
+                    {
+                        self.audio.cycle_repeat();
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let scrub_w = (center_w - 88.0).clamp(80.0, 560.0);
+                    let row_w = scrub_w + 88.0;
+                    let pad = ((center_w - row_w) * 0.5).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    ui.label(txt_reg(format_time_secs(snap.position_secs), 11.0, text_secondary));
+                    let prog = if snap.duration_secs > 0.1 {
+                        (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    if let Some(sf) = sc_scrubber(
+                        ui,
+                        "yl_main_scrub",
+                        prog,
+                        snap.buffered_fraction,
+                        scrub_w,
+                        accent,
+                    ) {
+                        self.audio.seek_fraction(sf);
+                    }
+                    ui.label(txt_reg(format_time_secs(snap.duration_secs), 11.0, text_secondary));
+                });
+            },
+        );
+
+        // RIGHT: Lyrics / DSP / Sleep / Queue toggle / Volume
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut vol = snap.volume;
+                let vol_w = (right_w - 168.0).clamp(42.0, 86.0);
+                if sleek_slider(ui, "yl_vol", &mut vol, 0.0..=1.0, vol_w, text_primary) {
+                    self.audio.set_volume(vol);
+                }
+                let vol_ic = if snap.muted || snap.volume < 0.01 {
+                    Icon::VolumeMute
+                } else if snap.volume < 0.48 {
+                    Icon::VolumeLow
+                } else {
+                    Icon::Volume
+                };
+                if icon_btn(
+                    ui,
+                    "yl_mute",
+                    vol_ic,
+                    Vec2::splat(28.0),
+                    15.0,
+                    Color32::TRANSPARENT,
+                    hover_bg,
+                    text_secondary,
+                    text_primary,
+                    14.0,
+                )
+                .clicked()
+                {
+                    self.audio.toggle_mute();
+                }
+
+                let q_on = self.glass_layout.panel(PanelKind::Queue).visible;
+                if icon_btn(
+                    ui,
+                    "yl_queue",
+                    Icon::Queue,
+                    Vec2::splat(30.0),
+                    15.0,
+                    if q_on { hover_bg } else { Color32::TRANSPARENT },
+                    hover_bg,
+                    if q_on { accent } else { text_secondary },
+                    text_primary,
+                    15.0,
+                )
+                .on_hover_text(loc("Queue", "Очередь"))
+                .clicked()
+                {
+                    let p = self.glass_layout.panel_mut(PanelKind::Queue);
+                    p.visible = !p.visible;
+                    let _ = self
+                        .hub
+                        .api
+                        .storage()
+                        .set_json("glass_layout_v1", &self.glass_layout);
+                }
+
+                let sleep_btn = icon_btn(
+                    ui,
+                    "yl_sleep",
+                    Icon::Moon,
+                    Vec2::splat(28.0),
+                    14.0,
+                    if self.sleep_timer_open || snap.sleep_mode != SleepTimerMode::Off {
+                        hover_bg
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    hover_bg,
+                    if snap.sleep_mode != SleepTimerMode::Off {
+                        accent
+                    } else {
+                        text_secondary
+                    },
+                    text_primary,
+                    14.0,
+                );
+                self.sleep_timer_anchor = Some(sleep_btn.rect);
+                if sleep_btn.clicked() {
+                    self.sleep_timer_open = !self.sleep_timer_open;
+                    if self.sleep_timer_open {
+                        self.dsp_open = false;
+                    }
+                }
+
+                let dsp_active = snap.dsp.eq_enabled
+                    || snap.dsp.reverb_enabled
+                    || (snap.dsp.speed - 1.0).abs() > 0.02
+                    || snap.dsp.bass_boost_db > 0.1;
+                if icon_btn(
+                    ui,
+                    "yl_dsp",
+                    Icon::Sliders,
+                    Vec2::splat(30.0),
+                    15.0,
+                    if self.dsp_open { hover_bg } else { Color32::TRANSPARENT },
+                    hover_bg,
+                    if dsp_active { accent } else { text_secondary },
+                    text_primary,
+                    15.0,
+                )
+                .on_hover_text(tr("player.dsp_tooltip"))
+                .clicked()
+                {
+                    self.dsp_open = !self.dsp_open;
+                    if self.dsp_open {
+                        self.sleep_timer_open = false;
+                        self.lyrics_open = false;
+                    }
+                }
+
+                if icon_btn(
+                    ui,
+                    "yl_lyrics",
+                    Icon::Lyrics,
+                    Vec2::splat(30.0),
+                    15.0,
+                    if self.lyrics_open { hover_bg } else { Color32::TRANSPARENT },
+                    hover_bg,
+                    if self.lyrics_open { accent } else { text_secondary },
+                    text_primary,
+                    15.0,
+                )
+                .on_hover_text(loc("Lyrics (F11 Zen)", "Текст трека (F11)"))
+                .clicked()
+                {
+                    self.lyrics_open = !self.lyrics_open;
+                    if self.lyrics_open {
+                        self.dsp_open = false;
+                        self.sleep_timer_open = false;
+                    }
+                }
+            },
+        );
+    }
+
     /// Тот самый 48px нижний плеер с сайта `soundcloud.com`:
     /// белая круглая кнопка Play/Pause, 2px скруббер с `#FF5500`, векторные иконки, мини-обложка справа!
     pub(super) fn draw_soundcloud_bottom_player(

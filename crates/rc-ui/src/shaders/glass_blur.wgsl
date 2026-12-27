@@ -45,28 +45,9 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-// Smooth organic domain-warped aura inspired by Yandex Music "Моя волна".
-fn sample_aura_field(uv: vec2<f32>, aspect: f32, t: f32, bass: f32) -> vec3<f32> {
-    let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
-    let drift = t * 0.16;
-    let w1 = sin(p.x * 2.1 + drift + sin(p.y * 1.9 - drift * 0.7) * 1.15);
-    let w2 = cos(p.y * 2.4 - drift * 0.8 + cos(p.x * 1.7 + drift * 0.5) * 1.1);
-    let swirl = 0.5 + 0.5 * (w1 * 0.58 + w2 * 0.42);
-
-    let orb1_c = vec2<f32>(-0.28 * aspect + sin(t * 0.19) * 0.18, -0.26 + cos(t * 0.15) * 0.09);
-    let orb2_c = vec2<f32>( 0.34 * aspect + cos(t * 0.14) * 0.16,  0.22 + sin(t * 0.12) * 0.11);
-    let orb1 = exp(-dot(p - orb1_c, p - orb1_c) * (1.85 - bass * 0.35));
-    let orb2 = exp(-dot(p - orb2_c, p - orb2_c) * 2.25);
-
-    let pulse = 1.0 + bass * 0.42;
-    let primary = u.accent_primary.rgb * (orb1 * (0.28 + 0.18 * swirl) * pulse);
-    let secondary = u.accent_secondary.rgb * (orb2 * (0.20 + 0.14 * (1.0 - swirl)));
-    return primary + secondary;
-}
-
 fn cover_uv(uv: vec2<f32>, aspect: f32, t: f32, bass: f32) -> vec2<f32> {
-    let slow_drift = vec2<f32>(sin(t * 0.09) * 0.014, cos(t * 0.07) * 0.012);
-    let zoom = 0.86 - bass * 0.018;
+    let slow_drift = vec2<f32>(sin(t * 0.08) * 0.025, cos(t * 0.06) * 0.020);
+    let zoom = 0.80 - bass * 0.022;
     var base_uv = (uv - vec2<f32>(0.5, 0.5)) * zoom + vec2<f32>(0.5, 0.5) + slow_drift;
     if (aspect > 1.0) {
         base_uv.y = (base_uv.y - 0.5) / aspect + 0.5;
@@ -76,7 +57,7 @@ fn cover_uv(uv: vec2<f32>, aspect: f32, t: f32, bass: f32) -> vec2<f32> {
     return clamp(base_uv, vec2<f32>(0.01), vec2<f32>(0.99));
 }
 
-// Samples the precomputed Dual Kawase mip pyramid (1-2 bilinear taps instead of 24-tap loop!).
+// Samples precomputed Dual Kawase mip pyramid (1-2 taps per pixel, blazing fast at 360 Hz).
 fn sample_kawase_pyramid(uv: vec2<f32>, blur_amount: f32) -> vec3<f32> {
     let b = clamp(blur_amount, 0.0, 1.0);
     if (b < 0.5) {
@@ -89,44 +70,62 @@ fn sample_kawase_pyramid(uv: vec2<f32>, blur_amount: f32) -> vec3<f32> {
     return mix(m, d, (b - 0.5) * 2.0);
 }
 
+// Smooth atmospheric studio backdrop: rich blurred artwork + delicate light ribbons
+// so floating Liquid Glass panels above have real color, light & edges to refract!
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let t = u.time;
     let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+    let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
 
-    var color = u.bg_tint.rgb;
-    let aura_gain = u.glow_intensity * (0.85 + u.wave_intensity * 0.55);
-    color += sample_aura_field(uv, aspect, t, u.bass_energy) * aura_gain;
+    // Base velvety deep charcoal-indigo studio canvas (NOT pitch #000000!).
+    var color = mix(vec3<f32>(0.055, 0.062, 0.088), vec3<f32>(0.095, 0.105, 0.138), clamp(1.0 - uv.y * 0.9, 0.0, 1.0));
 
-    // Pre-blurred album artwork blended smoothly into the obsidian field.
+    // Soft sculpted studio light lobes so glass panels always refract visible depth.
+    let q1 = vec2<f32>(-0.34 * aspect + sin(t * 0.14) * 0.18, -0.28 + cos(t * 0.11) * 0.10);
+    let q2 = vec2<f32>( 0.36 * aspect + cos(t * 0.12) * 0.16,  0.18 + sin(t * 0.10) * 0.12);
+    let q3 = vec2<f32>( 0.05 * aspect + sin(t * 0.09) * 0.22, -0.10 + cos(t * 0.13) * 0.14);
+
+    let lobe1 = exp(-dot(p - q1, p - q1) * (1.35 - u.bass_energy * 0.25));
+    let lobe2 = exp(-dot(p - q2, p - q2) * 1.45);
+    let lobe3 = exp(-dot(p - q3, p - q3) * 1.85);
+
+    color += vec3<f32>(0.24, 0.29, 0.42) * (lobe1 * 0.55);
+    color += vec3<f32>(0.22, 0.20, 0.30) * (lobe2 * 0.48);
+    color += vec3<f32>(0.32, 0.34, 0.40) * (lobe3 * 0.26 * (1.0 + u.bass_energy * 0.3));
+
+    // Real blurred album artwork blended richly (so Liquid Glass visibly refracts the cover colors!).
     if (u.has_texture > 0.5) {
         let cuv = cover_uv(uv, aspect, t, u.bass_energy);
-        let art = sample_kawase_pyramid(cuv, u.blur_strength);
+        let art = sample_kawase_pyramid(cuv, max(u.blur_strength, 0.72));
         let luma = dot(art, vec3<f32>(0.299, 0.587, 0.114));
-        let refined_art = mix(vec3<f32>(luma), art, 0.88) * 0.56;
-        let mix_factor = clamp(0.40 * (0.35 + u.glow_intensity * 0.65), 0.10, 0.50);
-        color = mix(color, refined_art + u.bg_tint.rgb * 0.36, mix_factor);
+        // Keep natural rich album tones while preventing harsh neon clipping.
+        let refined = mix(vec3<f32>(luma), art, 0.72);
+        let boosted = refined * 0.78 + vec3<f32>(0.03, 0.034, 0.048);
+        color = mix(color, boosted, 0.62);
     }
 
-    // Radial "Like" ripple pulse inspired by Yandex Music "Моя волна".
+    // Subtle soft diagonal silk light sheen for optical contrast beneath Liquid Glass cards.
+    let diag = exp(-pow((uv.x * 0.65 + uv.y * 0.55 - 0.52 + sin(t * 0.12) * 0.08) * 3.2, 2.0));
+    color += vec3<f32>(0.90, 0.93, 1.0) * (diag * 0.045);
+
+    // Expanding radial pulse on Like.
     if (u.like_pulse > 0.001) {
         let lp = clamp(u.like_pulse, 0.0, 1.0);
-        let progress = 1.0 - lp;
-        let center = vec2<f32>(0.5, 0.52);
-        let dist = length((uv - center) * vec2<f32>(aspect, 1.0));
-        let ring_r = 0.06 + progress * 1.15;
-        let ring = exp(-pow((dist - ring_r) * 7.5, 2.0)) * lp * lp;
-        color += u.accent_primary.rgb * (ring * 0.72);
+        let ring_r = 0.08 + (1.0 - lp) * 1.25;
+        let dist = length(p);
+        let ring = exp(-pow((dist - ring_r) * 7.0, 2.0)) * lp * lp;
+        color += vec3<f32>(0.95, 0.96, 1.0) * (ring * 0.32);
     }
 
-    // Subtle edge vignette keeps text contrast crisp on wide displays.
-    let vig = clamp(1.07 - length(uv - vec2<f32>(0.5, 0.48)) * 0.44, 0.66, 1.0);
+    // Subtle vignette preserves crisp text legibility.
+    let vig = clamp(1.04 - length(uv - vec2<f32>(0.5, 0.46)) * 0.38, 0.64, 1.0);
     color *= vig;
 
-    // Fine anti-banding film grain.
-    let grain = (hash12(in.pos.xy + fract(t * 0.35) * 32.0) - 0.5) * (0.016 * u.frost_grain);
+    // Fine film grain stops 8-bit gradient banding.
+    let grain = (hash12(in.pos.xy + fract(t * 0.25) * 32.0) - 0.5) * 0.016;
     color = clamp(color + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    return vec4<f32>(color, u.bg_tint.a);
+    return vec4<f32>(color, 1.0);
 }

@@ -404,7 +404,126 @@ fn render_home_page(
             ui.add_space(22.0);
 
             draw_my_wave_banner(ui, hub, audio, snap, vis);
-            ui.add_space(22.0);
+            ui.add_space(20.0);
+
+            // Yandex Music–inspired 3-column Quick Access Liquid Glass tiles (recent likes / history).
+            if !vis.is_classic {
+                let quick: Vec<Track> = if !hub.history.is_empty() {
+                    hub.history.iter().take(6).cloned().collect()
+                } else {
+                    hub.likes.iter().take(6).cloned().collect()
+                };
+                if !quick.is_empty() {
+                    let avail_w = ui.available_width();
+                    let cols = if avail_w >= 860.0 { 3 } else if avail_w >= 540.0 { 2 } else { 1 };
+                    let gap = 12.0;
+                    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+                    let row_h = 64.0;
+                    for chunk in quick.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (cidx, tr) in chunk.iter().enumerate() {
+                                let is_cur = snap.current_track.as_ref().map(|t| t.id) == Some(tr.id);
+                                let is_play = is_cur && snap.state.is_active();
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, row_h),
+                                    Sense::click(),
+                                );
+                                let hov_t = ui.ctx().animate_bool_responsive(resp.id, resp.hovered());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                {
+                                    let p = ui.painter();
+                                    let bg = Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        (16.0 + hov_t * 20.0) as u8,
+                                    );
+                                    let rim = Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        (26.0 + hov_t * 36.0) as u8,
+                                    );
+                                    p.rect_filled(rect, CornerRadius::same(16), bg);
+                                    p.rect_stroke(
+                                        rect,
+                                        CornerRadius::same(16),
+                                        Stroke::new(1.0, rim),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let inner = rect.shrink(8.0);
+                                let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                                cu.horizontal_centered(|ui| {
+                                    draw_artwork(
+                                        ui,
+                                        images,
+                                        tr.small_artwork_url().as_deref(),
+                                        48.0,
+                                        10.0,
+                                        vis.accent,
+                                        is_play,
+                                    );
+                                    ui.add_space(10.0);
+                                    let tw = (card_w - 118.0).max(50.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(tw, 38.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.set_max_width(tw);
+                                            ui.add(
+                                                egui::Label::new(txt_semi(
+                                                    &tr.title,
+                                                    13.0,
+                                                    Color32::WHITE,
+                                                ))
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(txt_reg(
+                                                    tr.user.display_name(),
+                                                    11.5,
+                                                    vis.text_secondary,
+                                                ))
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                });
+                                if hov_t > 0.05 || is_play {
+                                    let bc = Pos2::new(rect.right() - 28.0, rect.center().y);
+                                    let alpha = (240.0 * if is_play { 1.0 } else { hov_t }) as u8;
+                                    let p = ui.painter();
+                                    p.circle_filled(
+                                        bc,
+                                        16.0,
+                                        Color32::from_rgba_unmultiplied(248, 248, 252, alpha),
+                                    );
+                                    draw_icon(
+                                        p,
+                                        Rect::from_center_size(bc, Vec2::splat(13.0)),
+                                        if is_play { Icon::Pause } else { Icon::Play },
+                                        Color32::from_rgb(14, 15, 20),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    if is_cur {
+                                        audio.toggle_play_pause();
+                                    } else {
+                                        audio.play_queue(quick.clone(), cidx);
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                    ui.add_space(12.0);
+                }
+            }
 
             let mut shown_mix_ids = std::collections::HashSet::<String>::new();
             if !hub.loading_home || !hub.home_shelves.is_empty() {

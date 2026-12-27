@@ -44,12 +44,8 @@ impl RustsoundApp {
         let mut layout_changed = false;
         let floating_strip = self.has_floating_player_strip();
         let p_cfg = self.glass_layout.panel(PanelKind::Player);
-        let desired_h = if s.compact_player {
-            p_cfg.size[1].clamp(48.0, 62.0)
-        } else {
-            p_cfg.size[1].clamp(48.0, 112.0)
-        };
-        let capsule_padding_y = 8.0;
+        let desired_h = if s.compact_player { 64.0 } else { 78.0 };
+        let capsule_padding_y = 12.0;
         let mut body_rect = ctx.content_rect();
         if floating_strip {
             body_rect.max.y = (body_rect.max.y - (desired_h + capsule_padding_y * 2.0))
@@ -114,23 +110,18 @@ impl RustsoundApp {
         }
 
         // 2. Frosted 40px Glass Top Header
-        let hdr_alpha = 204u8;
+        // True full-bleed living backdrop to y=0: borderless transparent header strip!
         Panel::top("glass_top_bar")
-            .exact_size(48.0)
+            .exact_size(54.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(14, 15, 19, hdr_alpha))
+                    .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(18, 0)),
+                    .inner_margin(Margin::symmetric(20, 8)),
             )
             .show(root_ui, |ui| {
-                let top_rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [top_rect.left_bottom(), top_rect.right_bottom()],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
-                );
                 let drag_resp = ui.interact(
                     ui.max_rect(),
                     Id::unique("glass_hdr_drag"),
@@ -202,13 +193,35 @@ impl RustsoundApp {
                     }
 
                     ui.add_space(14.0);
-                    let sw = (ui.available_width() - 320.0).clamp(160.0, 340.0);
+                    let sw = (ui.available_width() - 320.0).clamp(180.0, 380.0);
+                    let search_pos = ui.cursor().min;
+                    let search_glass_rect = Rect::from_min_size(search_pos, Vec2::new(sw, 34.0));
+                    if self.glass_gpu_enabled {
+                        let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_0005,
+                            17.0,
+                            accent,
+                            0.32,
+                        );
+                        lp.bevel_px = 14.0;
+                        lp.rim_intensity = 1.15;
+                        crate::gpu_glass::paint_liquid_glass_rect(
+                            ctx,
+                            ui.painter(),
+                            search_glass_rect,
+                            lp,
+                        );
+                    }
                     let s_out = sc_search_box(
                         ui,
                         &mut self.hub.search_query,
                         &tr("search.placeholder_short"),
                         sw,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        if self.glass_gpu_enabled {
+                            Color32::TRANSPARENT
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                        },
                         text_primary,
                         text_secondary,
                         17.0,
@@ -346,14 +359,14 @@ impl RustsoundApp {
             } else {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30))
             };
-            let is_full_bar =
+            let _is_full_bar =
                 s.player_style == PlayerStyle::FullBottomBar && p_cfg.custom_extent.is_none();
             let capsule_r = p_cfg.rounding.clamp(4.0, 32.0) as u8;
 
             match p_cfg.dock {
                 DockEdge::Bottom | DockEdge::Top => {
                     let is_bottom = p_cfg.dock == DockEdge::Bottom;
-                    let outer_pad_y = if is_full_bar { 0.0 } else { capsule_padding_y };
+                    let outer_pad_y = capsule_padding_y;
                     let panel_id = if is_bottom {
                         "glass_player_dock_b"
                     } else {
@@ -372,64 +385,42 @@ impl RustsoundApp {
                         .show(root_ui, |ui| {
                             let full_rect = ui.max_rect();
                             let avail_w = full_rect.width();
-                            let max_cap_w = (avail_w - 32.0).max(0.0);
+                            let max_cap_w = (avail_w - 28.0).max(0.0);
                             let cap_w = if let Some(ext) = p_cfg.custom_extent {
                                 ext.max(520.0).min(max_cap_w)
-                            } else if is_full_bar {
-                                avail_w
-                            } else if s.player_style == PlayerStyle::CornerCapsule {
-                                (avail_w * 0.72).max(560.0).min(max_cap_w)
                             } else {
-                                max_cap_w.min(1200.0)
+                                max_cap_w.min(1380.0)
                             };
-                            let cap_x = if s.player_style == PlayerStyle::CornerCapsule
-                                && p_cfg.custom_extent.is_none()
-                            {
-                                (full_rect.right() - cap_w - 14.0).max(full_rect.left() + 14.0)
-                            } else {
-                                full_rect.center().x - cap_w * 0.5
-                            };
-                            let cap_y = full_rect.top() + outer_pad_y;
+                            let cap_x = full_rect.center().x - cap_w * 0.5;
+                            let cap_y = full_rect.top() + outer_pad_y * 0.5;
                             let cap_rect = Rect::from_min_size(
                                 Pos2::new(cap_x, cap_y),
                                 Vec2::new(cap_w, desired_h),
                             );
-                            let centered = !(s.player_style == PlayerStyle::CornerCapsule
-                                && p_cfg.custom_extent.is_none());
-                            // Disable egui's opaque shadow quad behind Liquid Glass (fixes black bar artifact!).
+                            let centered = true;
                             let card_shadow = egui::Shadow::NONE;
-                            let bar_radius = if is_full_bar { 0.0 } else { capsule_r as f32 };
+                            let bar_radius = 24.0_f32;
 
                             ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
-                                if self.glass_gpu_enabled {
-                                    let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                                        0x00A1_7A0E_0010,
-                                        bar_radius,
-                                        accent,
-                                        0.62,
-                                    );
-                                    lp.blur_amount = 0.86;
-                                    lp.bevel_px = if is_full_bar { 10.0 } else { 18.0 };
-                                    lp.rim_intensity = 0.72;
-                                    crate::gpu_glass::paint_liquid_glass_rect(
-                                        ctx,
-                                        ui.painter(),
-                                        cap_rect,
-                                        lp,
-                                    );
-                                }
-                                let top_hairline = Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                                    0x00A1_7A0E_0010,
+                                    bar_radius,
+                                    accent,
+                                    0.40,
                                 );
-                                if is_full_bar {
-                                    ui.painter().line_segment(
-                                        [cap_rect.left_top(), cap_rect.right_top()],
-                                        top_hairline,
-                                    );
-                                }
+                                lp.blur_amount = 0.72;
+                                lp.refraction = 1.65;
+                                lp.dispersion = 1.25;
+                                lp.bevel_px = 26.0;
+                                lp.rim_intensity = 1.35;
+                                crate::gpu_glass::paint_liquid_glass_rect(
+                                    ctx,
+                                    ui.painter(),
+                                    cap_rect,
+                                    lp,
+                                );
                                 let frame_resp = Frame::new()
-                                    .fill(if self.glass_gpu_enabled { Color32::TRANSPARENT } else { cap_fill })
+                                    .fill(Color32::TRANSPARENT)
                                     .stroke(if show_edit { cap_stroke } else { Stroke::NONE })
                                     .corner_radius(CornerRadius::same(bar_radius as u8))
                                     .shadow(card_shadow)
@@ -437,41 +428,14 @@ impl RustsoundApp {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.set_height(ui.available_height());
-                                        ui.horizontal_centered(|ui| {
-                                            if show_edit {
-                                                let grip = self.draw_drag_grip(
-                                                    ui,
-                                                    "pl_dock_grip",
-                                                    false,
-                                                    cap_rect,
-                                                    PanelKind::Player,
-                                                    text_secondary,
-                                                    accent,
-                                                    show_edit,
-                                                );
-                                                self.attach_panel_context_menu(
-                                                    &grip,
-                                                    PanelKind::Player,
-                                                    &mut layout_changed,
-                                                );
-                                                self.draw_edit_toolbar_strip(
-                                                    ui,
-                                                    PanelKind::Player,
-                                                    &mut layout_changed,
-                                                    accent,
-                                                    text_secondary,
-                                                    false,
-                                                );
-                                            }
-                                            self.draw_soundcloud_bottom_player(
-                                                ui,
-                                                snap,
-                                                text_primary,
-                                                text_secondary,
-                                                surface_hover,
-                                                accent,
-                                            );
-                                        });
+                                        self.draw_yandex_liquid_player_bar(
+                                            ui,
+                                            snap,
+                                            text_primary,
+                                            text_secondary,
+                                            surface_hover,
+                                            accent,
+                                        );
                                     })
                                     .response;
                                 self.attach_panel_context_menu(
@@ -635,20 +599,42 @@ impl RustsoundApp {
                     .show_separator_line(false)
                     .frame(Frame::NONE)
                     .show(root_ui, |ui| {
-                        let rail_rect = ui.max_rect();
-                        ui.painter().line_segment(
-                            [rail_rect.right_top(), rail_rect.right_bottom()],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                        let rail_rect = Rect::from_min_max(
+                            Pos2::new(ui.max_rect().left() + 12.0, ui.max_rect().top() + 4.0),
+                            Pos2::new(ui.max_rect().right() - 4.0, ui.max_rect().bottom() - 4.0),
+                        );
+                        let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_0020,
+                            22.0,
+                            accent,
+                            0.36,
+                        );
+                        lp.blur_amount = 0.72;
+                        lp.refraction = 1.65;
+                        lp.dispersion = 1.15;
+                        lp.bevel_px = 26.0;
+                        lp.rim_intensity = 1.30;
+                        crate::gpu_glass::paint_liquid_glass_rect(
+                            ctx,
+                            ui.painter(),
+                            rail_rect,
+                            lp,
                         );
                         let resp = Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(15, 16, 20, 210))
+                            .fill(Color32::TRANSPARENT)
                             .stroke(if show_edit {
                                 edit_stroke
                             } else {
                                 Stroke::NONE
                             })
-                            .corner_radius(CornerRadius::ZERO)
-                            .inner_margin(Margin::symmetric(12, 12))
+                            .corner_radius(CornerRadius::same(22))
+                            .outer_margin(Margin {
+                                left: 12,
+                                right: 4,
+                                top: 4,
+                                bottom: 4,
+                            })
+                            .inner_margin(Margin::symmetric(12, 14))
                             .show(ui, |ui| {
                                 if show_edit {
                                     self.draw_nav_edit_header(ui, accent, text_secondary, compact);

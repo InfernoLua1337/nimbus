@@ -796,14 +796,14 @@ impl LiquidGlassParams {
         Self {
             key,
             corner_radius,
-            blur_amount: 0.78,
-            tint: [0.06, 0.068, 0.09, tint_alpha.clamp(0.18, 0.90)],
+            blur_amount: 0.72,
+            tint: [0.09, 0.095, 0.125, tint_alpha.clamp(0.18, 0.62)],
             accent,
-            refraction: 0.85,
-            dispersion: 0.65,
-            rim_intensity: 0.85,
-            bevel_px: 18.0,
-            saturation: 1.18,
+            refraction: 1.55,
+            dispersion: 1.15,
+            rim_intensity: 1.25,
+            bevel_px: 24.0,
+            saturation: 1.22,
         }
     }
 }

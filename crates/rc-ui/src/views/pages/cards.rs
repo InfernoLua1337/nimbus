@@ -39,19 +39,32 @@ pub(super) fn draw_borderless_track_tile(
     let is_this = snap.current_track.as_ref().map(|t| t.id) == Some(track.id);
     let is_playing = is_this && snap.state.is_active();
 
-    let tile_resp = ui
-        .vertical(|ui| {
-            ui.set_width(146.0);
+    let frame = if vis.is_classic {
+        Frame::NONE
+    } else {
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 13))
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            ))
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(Margin::same(10))
+    };
+    let tile_resp = frame
+        .show(ui, |ui| {
+            ui.set_width(if vis.is_classic { 146.0 } else { 150.0 });
             let rnd = if vis.is_classic {
                 4.0
             } else {
-                vis.card_rounding.clamp(10.0, 16.0)
+                12.0
             };
+            let art_sz = if vis.is_classic { 146.0 } else { 150.0 };
             let art_rect = draw_artwork(
                 ui,
                 images,
                 track.small_artwork_url().as_deref(),
-                146.0,
+                art_sz,
                 rnd,
                 vis.wave_accent,
                 is_playing,
@@ -59,7 +72,7 @@ pub(super) fn draw_borderless_track_tile(
             ui.painter().rect_stroke(
                 art_rect,
                 CornerRadius::same(rnd as u8),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                 egui::StrokeKind::Inside,
             );
             let resp = ui.interact(
@@ -202,6 +215,14 @@ pub(super) fn draw_borderless_track_tile(
         });
     let card_rect = tile_resp.response.rect;
     let pointer_in_card = ui.rect_contains_pointer(card_rect);
+    if !vis.is_classic && pointer_in_card {
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 52)),
+            egui::StrokeKind::Inside,
+        );
+    }
     if pointer_in_card {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
