@@ -685,8 +685,81 @@ fn render_home(
         );
     }
 
+    // Deduplicate tracks across shelves so consecutive rows never repeat the same 6 covers!
+    let mut seen_home_tracks: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+    // «Далее в волне» preview row when Personal Wave is active
+    if snap.personal_wave && snap.queue.len() > snap.queue_index + 1 {
+        let upcoming: Vec<(usize, Track)> = snap
+            .queue
+            .iter()
+            .enumerate()
+            .skip(snap.queue_index + 1)
+            .take(6)
+            .map(|(i, t)| (i, t.clone()))
+            .collect();
+        if !upcoming.is_empty() {
+            let mut up_row = div().w_full().flex().gap(px(10.0));
+            for (q_idx, tr) in upcoming {
+                let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
+                up_row = up_row.child(
+                    div()
+                        .id(("wave_next", q_idx))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(54.0))
+                        .px(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(pal.card)
+                        .border_1()
+                        .border_color(pal.glass_rim)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.card_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .overflow_hidden()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.audio.jump_to_queue_index(q_idx);
+                            cx.notify();
+                        }))
+                        .child(artwork_box(art, 36.0, 8.0, pal))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).whitespace_nowrap().overflow_hidden().truncate().child(tr.title))
+                                .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(tr.user.display_name().to_string())),
+                        ),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child(loc("Up next in Wave", "Далее в волне")))
+                    .child(up_row),
+            );
+        }
+    }
+
     let shelves = app.hub.home_shelves.clone();
     for (s_idx, shelf) in shelves.into_iter().enumerate() {
+        let unique_tracks: Vec<Track> = shelf
+            .tracks
+            .iter()
+            .filter(|t| seen_home_tracks.insert(t.id))
+            .take(6)
+            .cloned()
+            .collect();
+        if shelf.playlists.is_empty() && unique_tracks.is_empty() {
+            continue;
+        }
         let mut sec = div()
             .w_full()
             .flex()
@@ -741,10 +814,10 @@ fn render_home(
             }
             sec = sec.child(row);
         }
-        if !shelf.tracks.is_empty() {
+        if !unique_tracks.is_empty() {
             let mut row = div().w_full().flex().gap(px(14.0));
-            let queue = shelf.tracks.clone();
-            for (t_idx, trk) in shelf.tracks.iter().take(6).enumerate() {
+            let queue = unique_tracks.clone();
+            for (t_idx, trk) in unique_tracks.iter().enumerate() {
                 let art = app
                     .images
                     .get_or_load(trk.small_artwork_url().as_deref().unwrap_or(""));
@@ -806,6 +879,7 @@ fn render_feed(
     let hide_rep = app.hub.feed_hide_reposts;
     let dur_f = app.hub.feed_dur_filter;
     let transp = rgba_u8(0, 0, 0, 0);
+    let mut seen_feed_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let tracks: Vec<Track> = app
         .hub
         .stream_items
@@ -816,6 +890,7 @@ fn render_feed(
             FeedDurationFilter::TracksUnder10m => i.track.duration_ms() <= 600_000,
             FeedDurationFilter::MixesOver15m => i.track.duration_ms() >= 900_000,
         })
+        .filter(|i| seen_feed_ids.insert(i.track.id))
         .map(|i| i.track.clone())
         .collect();
 
@@ -1142,6 +1217,51 @@ fn render_library(
                 );
             }
             let likes_count = likes_arc.len();
+            let cards_mode = app.lib_cards_view;
+            let view_seg = div()
+                .p(px(3.0))
+                .rounded(px(999.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.glass_rim)
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("lib_view_cards")
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded(px(999.0))
+                        .bg(if cards_mode { pal.glass_elevated } else { transp })
+                        .text_xs()
+                        .font_weight(if cards_mode { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .text_color(if cards_mode { pal.text_primary } else { pal.text_secondary })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_lib_cards_view(true);
+                            cx.notify();
+                        }))
+                        .child("Карточки"),
+                )
+                .child(
+                    div()
+                        .id("lib_view_list")
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded(px(999.0))
+                        .bg(if !cards_mode { pal.glass_elevated } else { transp })
+                        .text_xs()
+                        .font_weight(if !cards_mode { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .text_color(if !cards_mode { pal.text_primary } else { pal.text_secondary })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_lib_cards_view(false);
+                            cx.notify();
+                        }))
+                        .child("Список"),
+                );
+
             let sort_row = div()
                 .flex()
                 .items_center()
@@ -1161,7 +1281,7 @@ fn render_library(
                                 false,
                                 pal,
                             )
-                            .w(px(260.0))
+                            .w(px(230.0))
                             .rounded(px(999.0))
                             .bg(pal.glass)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1171,9 +1291,107 @@ fn render_library(
                         )
                         .child(sort_seg),
                 )
-                .child(div().text_xs().text_color(pal.text_secondary).child(format!("{likes_count} тр.")));
-            let list_el = render_virtualized_track_list(app, "likes_vlist", likes_arc, None, false, snap, *pal, cx);
-            root = root.child(sort_row).child(div().flex_1().overflow_hidden().child(list_el));
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(view_seg)
+                        .child(div().text_xs().text_color(pal.text_secondary).child(format!("{likes_count} тр."))),
+                );
+
+            let body_el: AnyElement = if cards_mode {
+                let grid_h = app.smooth_scroll.handle("likes_grid_scroll");
+                let mut rows_col = div().w_full().flex().flex_col().gap(px(18.0)).pb(px(20.0));
+                const COLS: usize = 5;
+                let cur_id = snap.current_track.as_ref().map(|t| t.id);
+                let mut row_start = 0usize;
+                while row_start < likes_arc.len() {
+                    let row_end = (row_start + COLS).min(likes_arc.len());
+                    let mut row = div().w_full().flex().gap(px(16.0));
+                    for idx in row_start..row_end {
+                        let tr = &likes_arc[idx];
+                        let art = app.images.get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
+                        let q_play = Arc::clone(&likes_arc);
+                        let tr_like = tr.clone();
+                        let active = cur_id == Some(tr.id);
+                        row = row.child(
+                            div()
+                                .id(("lk_card", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .p(px(10.0))
+                                .rounded(px(16.0))
+                                .bg(if active { pal.glass_elevated } else { pal.card })
+                                .border_1()
+                                .border_color(if active { pal.accent } else { pal.glass_rim })
+                                .hover(|s| s.bg(pal.card_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.audio.play_queue((*q_play).clone(), idx);
+                                    cx.notify();
+                                }))
+                                .child(artwork_box(art, 152.0, 12.0, pal))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(div().w_full().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(if active { pal.accent } else { pal.text_primary }).whitespace_nowrap().overflow_hidden().truncate().child(tr.title.clone()))
+                                                .child(div().w_full().text_xs().text_color(pal.text_secondary).whitespace_nowrap().overflow_hidden().truncate().child(tr.user.display_name().to_string())),
+                                        )
+                                        .child(
+                                            crate::views::icon_btn(
+                                                ("lk_card_heart", idx),
+                                                "icons/heart_filled.svg",
+                                                24.0,
+                                                14.0,
+                                                pal.heart_red,
+                                                transp,
+                                                pal.surface_hover,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.hub.toggle_like(&tr_like);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        );
+                    }
+                    for _ in (row_end - row_start)..COLS {
+                        row = row.child(div().flex_1());
+                    }
+                    rows_col = rows_col.child(row);
+                    row_start = row_end;
+                }
+                div()
+                    .id("likes_grid_scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&grid_h)
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dy = f32::from(ev.delta.pixel_delta(px(56.0)).y);
+                        this.smooth_scroll.push_wheel_y("likes_grid_scroll", dy, None);
+                        cx.notify();
+                    }))
+                    .child(rows_col)
+                    .into_any_element()
+            } else {
+                render_virtualized_track_list(app, "likes_vlist", likes_arc, None, false, snap, *pal, cx)
+            };
+            root = root.child(sort_row).child(div().flex_1().overflow_hidden().child(body_el));
         }
         LibraryTab::Playlists => {
             let focused = app.active_field == ActiveTextField::NewPlaylistTitle;
@@ -1859,20 +2077,30 @@ fn render_reels(
 
     let transp = rgba_u8(0, 0, 0, 0);
     let cur = app.hub.reels_tracks.get(app.hub.reels_index).cloned();
+    let acc = pal.accent_rgb;
     let mut box_el = div()
-        .w(px(440.0))
+        .w(px(470.0))
         .p(px(28.0))
-        .rounded(px(28.0))
+        .rounded(px(30.0))
         .bg(pal.glass)
         .border_1()
         .border_color(pal.glass_rim)
-        .shadow(vec![gpui::BoxShadow {
-            color: rgba_u8(0, 0, 0, if pal.is_light { 30 } else { 120 }).into(),
-            offset: gpui::point(px(0.0), px(18.0)),
-            blur_radius: px(48.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
+        .shadow(vec![
+            gpui::BoxShadow {
+                color: rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 58 } else { 78 }).into(),
+                offset: gpui::point(px(0.0), px(22.0)),
+                blur_radius: px(78.0),
+                spread_radius: px(12.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: rgba_u8(0, 0, 0, if pal.is_light { 28 } else { 125 }).into(),
+                offset: gpui::point(px(0.0), px(16.0)),
+                blur_radius: px(42.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
         .flex()
         .flex_col()
         .items_center()
@@ -1885,7 +2113,7 @@ fn render_reels(
         let tr_rad = tr.clone();
         let play_fg = if pal.is_light { rgba_u8(255, 255, 255, 255) } else { rgba_u8(12, 14, 20, 255) };
         box_el = box_el
-            .child(artwork_box(art, 280.0, 20.0, pal))
+            .child(artwork_box(art, 312.0, 22.0, pal))
             .child(
                 div()
                     .w_full()
@@ -2170,10 +2398,11 @@ fn render_stats(
         *artist_counts.entry(r.artist.clone()).or_default() += 1;
     }
     let mut top_artists: Vec<(String, u64)> = artist_counts.into_iter().collect();
-    top_artists.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    // Deterministic tie-breaker so tied artists NEVER jump around between frames!
+    top_artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     let max_cnt = top_artists.first().map(|(_, c)| *c).unwrap_or(1).max(1) as f32;
 
-    // 5-axis Taste Radar computed strictly from listening stats
+    // 5-axis Taste Radar computed strictly from listening stats & rendered with native GPUI canvas()
     let diversity = ((unique_tracks.len() as f32) / (total_plays.max(1) as f32)).clamp(0.18, 1.0);
     let loyalty = (max_cnt / (total_plays.max(1) as f32) * 3.5).clamp(0.20, 1.0);
     let night_count = history.iter().filter(|r| {
@@ -2184,45 +2413,67 @@ fn render_stats(
     let likes_ratio = ((app.hub.liked_ids.len() as f32) / 120.0).clamp(0.24, 1.0);
     let marathon = ((total_hours as f32) / 40.0).clamp(0.20, 1.0);
     let axes = [diversity, loyalty, night, likes_ratio, marathon];
-
-    let cx_p = 110.0f32;
-    let cy_p = 104.0f32;
-    let r_max = 76.0f32;
-    let pt = |i: usize, r: f32| -> (f32, f32) {
-        let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 5.0;
-        (cx_p + a.cos() * r, cy_p + a.sin() * r)
-    };
-    let poly_str = |scale: f32| -> String {
-        (0..5)
-            .map(|i| {
-                let (x, y) = pt(i, r_max * scale);
-                format!("{x:.1},{y:.1}")
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let data_poly: String = (0..5)
-        .map(|i| {
-            let (x, y) = pt(i, r_max * axes[i]);
-            format!("{x:.1},{y:.1}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
     let acc = pal.accent_rgb;
-    let grid_col = if pal.is_light { "rgba(15,23,42,0.14)" } else { "rgba(255,255,255,0.16)" };
-    let radar_svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 208">
-          <polygon points="{}" fill="none" stroke="{grid_col}" stroke-width="1"/>
-          <polygon points="{}" fill="none" stroke="{grid_col}" stroke-width="1"/>
-          <polygon points="{}" fill="none" stroke="{grid_col}" stroke-width="1"/>
-          <polygon points="{data_poly}" fill="rgba({},{},{},0.28)" stroke="rgb({},{},{})" stroke-width="2" stroke-linejoin="round"/>
-        </svg>"#,
-        poly_str(1.0),
-        poly_str(0.66),
-        poly_str(0.33),
-        acc[0], acc[1], acc[2],
-        acc[0], acc[1], acc[2],
-    );
+    let is_light_chart = pal.is_light;
+
+    let radar_canvas = gpui::canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let center = gpui::point(
+                bounds.origin.x + bounds.size.width * 0.5,
+                bounds.origin.y + bounds.size.height * 0.5,
+            );
+            let r_max = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.39;
+            let pt = |i: usize, r: f32| -> gpui::Point<gpui::Pixels> {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 5.0;
+                gpui::point(center.x + px(a.cos() * r), center.y + px(a.sin() * r))
+            };
+            let grid_col = if is_light_chart {
+                rgba_u8(15, 23, 42, 34)
+            } else {
+                rgba_u8(255, 255, 255, 38)
+            };
+            for scale in [1.0f32, 0.66, 0.33] {
+                let mut pb = gpui::PathBuilder::stroke(px(1.0));
+                pb.move_to(pt(0, r_max * scale));
+                for i in 1..5 {
+                    pb.line_to(pt(i, r_max * scale));
+                }
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, grid_col);
+                }
+            }
+            for i in 0..5 {
+                let mut sb = gpui::PathBuilder::stroke(px(1.0));
+                sb.move_to(center);
+                sb.line_to(pt(i, r_max));
+                if let Ok(path) = sb.build() {
+                    window.paint_path(path, grid_col);
+                }
+            }
+            let mut fb = gpui::PathBuilder::fill();
+            fb.move_to(pt(0, r_max * axes[0]));
+            for i in 1..5 {
+                fb.line_to(pt(i, r_max * axes[i]));
+            }
+            fb.close();
+            if let Ok(path) = fb.build() {
+                window.paint_path(path, rgba_u8(acc[0], acc[1], acc[2], if is_light_chart { 76 } else { 92 }));
+            }
+            let mut stb = gpui::PathBuilder::stroke(px(2.2));
+            stb.move_to(pt(0, r_max * axes[0]));
+            for i in 1..5 {
+                stb.line_to(pt(i, r_max * axes[i]));
+            }
+            stb.close();
+            if let Ok(path) = stb.build() {
+                window.paint_path(path, rgba_u8(acc[0], acc[1], acc[2], 245));
+            }
+        },
+    )
+    .w(px(230.0))
+    .h(px(210.0));
 
     let kpi = |label: &'static str, value: String| {
         div()
@@ -2309,8 +2560,13 @@ fn render_stats(
                         .flex_shrink_0()
                         .items_center()
                         .child(div().text_base().font_weight(FontWeight::BOLD).text_color(pal.text_primary).child("Радар вкуса"))
-                        .child(gpui::svg().data(radar_svg.as_bytes()).w(px(220.0)).h(px(208.0)))
-                        .child(div().text_xs().text_color(pal.text_secondary).child("Разнообразие · Лояльность · Ночной · Лайки · Объём")),
+                        .child(radar_canvas)
+                        .child(div().text_xs().text_color(pal.text_secondary).child(format!(
+                            "Разн. {:.0}% · Лояльн. {:.0}% · Ночь {:.0}%",
+                            diversity * 100.0,
+                            loyalty * 100.0,
+                            night * 100.0
+                        ))),
                 )
                 .child(div().flex_1().child(top_card)),
         )

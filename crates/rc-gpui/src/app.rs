@@ -1,5 +1,5 @@
 use crate::images::GpuiImageStore;
-use crate::island::{IslandState, SharedIslandState, spawn_island_window};
+use crate::island::{IslandState, SharedIslandState, ensure_island_thread};
 use crate::smooth_scroll::SmoothScrollBank;
 use crate::text_input::{ActiveTextField, apply_key_to_buffer};
 use crate::theme::{backdrop_appearance, palette_from_theme, rgba_u8};
@@ -45,11 +45,13 @@ pub struct RustsoundGpuiApp {
     pub discord_enabled: bool,
     pub wave_filter: WaveFilter,
     pub profile_tab: u8,
+    pub lib_cards_view: bool,
     pub mouse_pos: [f32; 2],
     pub smooth_scroll: SmoothScrollBank,
     pub island_enabled: bool,
     pub island_state: SharedIslandState,
     island_spawned: bool,
+    last_toast_count: usize,
     pub cached_output_devices: Vec<String>,
     tray_rx: Option<Receiver<TrayCommand>>,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
@@ -82,6 +84,7 @@ impl RustsoundGpuiApp {
         let cached_output_devices = audio.list_output_devices();
         let st = hub.api.storage();
         let wave_filter: WaveFilter = st.get_json("wave_filter_v1").unwrap_or_default();
+        let lib_cards_view: bool = st.get_json("lib_cards_view_v1").unwrap_or(true);
         let island_enabled: bool = st.get_json("dynamic_island_enabled_v1").unwrap_or(false);
         let mut theme = theme;
         if !st.get_json::<bool>("ui_new_glass_v4").unwrap_or(false) {
@@ -119,11 +122,13 @@ impl RustsoundGpuiApp {
             discord_enabled,
             wave_filter,
             profile_tab: 0,
+            lib_cards_view,
             mouse_pos: [680.0, 260.0],
             smooth_scroll: SmoothScrollBank::default(),
             island_enabled,
             island_state,
             island_spawned: false,
+            last_toast_count: 0,
             cached_output_devices,
             tray_rx,
             tray_snapshot,
@@ -154,7 +159,15 @@ impl RustsoundGpuiApp {
         });
     }
 
-    pub fn toggle_dynamic_island(&mut self, cx: &mut Context<Self>) {
+    pub fn set_lib_cards_view(&mut self, cards: bool) {
+        self.lib_cards_view = cards;
+        let st = self.hub.api.storage();
+        self.hub.rt.spawn_blocking(move || {
+            let _ = st.set_json("lib_cards_view_v1", &cards);
+        });
+    }
+
+    pub fn toggle_dynamic_island(&mut self, _cx: &mut Context<Self>) {
         self.island_enabled = !self.island_enabled;
         let st = self.hub.api.storage();
         let on = self.island_enabled;
@@ -162,17 +175,17 @@ impl RustsoundGpuiApp {
             let _ = st.set_json("dynamic_island_enabled_v1", &on);
         });
         if self.island_enabled && !self.island_spawned {
-            self.ensure_island_window(cx);
+            self.ensure_island_window();
         }
         self.island_state.lock().enabled = self.island_enabled;
     }
 
-    fn ensure_island_window(&mut self, cx: &mut Context<Self>) {
+    fn ensure_island_window(&mut self) {
         if self.island_spawned {
             return;
         }
         self.island_spawned = true;
-        spawn_island_window(cx, self.island_state.clone(), self.audio.clone());
+        ensure_island_thread(self.island_state.clone(), self.audio.clone());
     }
 
     fn sync_island_state(&mut self, snap: &PlaybackSnapshot, pal: &crate::theme::GpuiPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,21 +203,61 @@ impl RustsoundGpuiApp {
             && let Some(tr) = self.audio.current_track()
         {
             self.hub.toggle_like(&tr);
+            let mut st = self.island_state.lock();
+            st.notif_seq = st.notif_seq.wrapping_add(1);
+            st.notif_title = tr.title.clone();
+            st.notif_sub = if self.hub.liked_ids.contains(&tr.id) {
+                "Добавлено в лайки".into()
+            } else {
+                "Убрано из лайков".into()
+            };
         }
+        if self.hub.toasts.len() > self.last_toast_count
+            && let Some(t) = self.hub.toasts.last()
+        {
+            let mut st = self.island_state.lock();
+            st.notif_seq = st.notif_seq.wrapping_add(1);
+            st.notif_title = "Nimbus".into();
+            st.notif_sub = crate::views::clean_toast_text(&t.text);
+        }
+        self.last_toast_count = self.hub.toasts.len();
         if !self.island_enabled {
             self.island_state.lock().enabled = false;
             return;
         }
         let cur = snap.current_track.as_ref();
-        let art = self
-            .images
-            .get_or_load_current_track(cur.and_then(|t| t.small_artwork_url()).as_deref());
+        let cur_tid = cur.map(|t| t.id).unwrap_or(0);
+        let need_cover = {
+            let st = self.island_state.lock();
+            st.track_id != cur_tid || st.cover_rgba.is_none()
+        };
+        let cover_rgba = if need_cover {
+            self.images
+                .get_or_load_current_track(cur.and_then(|t| t.small_artwork_url()).as_deref())
+                .and_then(|img_arc| {
+                    let dec = image::load_from_memory(img_arc.bytes()).ok()?.resize_exact(
+                        64,
+                        64,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    let rgba = dec.to_rgba8();
+                    Some((rgba.width(), rgba.height(), Arc::new(rgba.into_raw())))
+                })
+        } else {
+            None
+        };
         let mut st = self.island_state.lock();
         st.enabled = true;
         st.hide_in_fullscreen = self.hub.prefs.hide_island_in_fullscreen;
         st.is_light = pal.is_light;
         st.is_playing = snap.state.is_active();
         st.is_liked = cur.is_some_and(|t| self.hub.liked_ids.contains(&t.id));
+        if st.track_id != cur_tid {
+            st.cover_rgba = cover_rgba;
+        } else if st.cover_rgba.is_none() && cover_rgba.is_some() {
+            st.cover_rgba = cover_rgba;
+        }
+        st.track_id = cur_tid;
         st.title = cur.map(|t| t.title.clone()).unwrap_or_default();
         st.artist = cur
             .map(|t| t.user.display_name().to_string())
@@ -212,7 +265,6 @@ impl RustsoundGpuiApp {
         st.position_secs = snap.position_secs;
         st.duration_secs = snap.duration_secs;
         st.accent_rgb = pal.accent_rgb;
-        st.artwork = art;
     }
 
     pub fn set_zen_mode(&mut self, enable: bool, window: &mut Window) {
@@ -637,7 +689,7 @@ impl gpui::Render for RustsoundGpuiApp {
                 self.safe_mode,
             ));
             if self.island_enabled {
-                self.ensure_island_window(cx);
+                self.ensure_island_window();
             }
         }
 
