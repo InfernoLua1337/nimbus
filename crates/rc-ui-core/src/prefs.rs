@@ -2,6 +2,14 @@ use crate::i18n::{loc, tr};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NowPlayingSide {
+    #[default]
+    Right,
+    Left,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CloseBehavior {
     #[default]
     MinimizeToTray,
@@ -116,6 +124,8 @@ pub struct AppPrefs {
     pub time_atmosphere: bool,
     #[serde(default = "default_true_pref")]
     pub glass_mood_lens: bool,
+    #[serde(default)]
+    pub now_playing_side: NowPlayingSide,
 }
 
 fn default_true_pref() -> bool {
@@ -150,6 +160,7 @@ impl Default for AppPrefs {
             perf_hud_open: false,
             time_atmosphere: true,
             glass_mood_lens: true,
+            now_playing_side: NowPlayingSide::Right,
         }
     }
 }

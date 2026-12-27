@@ -623,6 +623,7 @@ pub fn render_settings_view(
                                 (crate::theme::FontPreset::Inter, "Inter"),
                                 (crate::theme::FontPreset::Manrope, "Manrope"),
                                 (crate::theme::FontPreset::Onest, "Onest"),
+                                (crate::theme::FontPreset::SegoeUi, "Segoe UI"),
                             ],
                             seg_bg,
                             seg_act,
@@ -632,6 +633,25 @@ pub fn render_settings_view(
                         ) {
                             studio_drawer.fonts_dirty = true;
                             theme_changed = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(txt_reg(loc("Now Playing side panel", "Панель «Сейчас играет» (как в Spotify)"), 13.0, text_secondary));
+                        ui.add_space(6.0);
+                        if segmented_bar(
+                            ui,
+                            &mut hub.prefs.now_playing_side,
+                            &[
+                                (rc_ui_core::prefs::NowPlayingSide::Right, loc("Right", "Справа")),
+                                (rc_ui_core::prefs::NowPlayingSide::Left, loc("Left", "Слева")),
+                                (rc_ui_core::prefs::NowPlayingSide::Hidden, loc("Hidden", "Скрыта")),
+                            ],
+                            seg_bg,
+                            seg_act,
+                            text_secondary,
+                            text_primary,
+                            10.0,
+                        ) {
+                            hub.save_prefs();
                         }
                         ui.add_space(12.0);
                         let mut gpu_glass_on = theme.studio.widgets.show_ambient_glow;

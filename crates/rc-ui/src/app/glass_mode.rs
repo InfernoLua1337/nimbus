@@ -1154,6 +1154,386 @@ impl RustsoundApp {
             );
         }
 
+        // 6.5. Spotify-style Liquid Glass "Now Playing" side panel (Right by default / Left / Hidden).
+        let np_side = self.hub.prefs.now_playing_side;
+        if np_side != rc_ui_core::prefs::NowPlayingSide::Hidden
+            && ctx.content_rect().width() >= 1080.0
+            && !self.glass_layout.panel(PanelKind::Queue).visible
+            && let Some(ref raw_np) = snap.current_track
+        {
+            let hydrated_np: rc_core::Track = if raw_np.title.trim().is_empty()
+                || raw_np.user.username.trim().is_empty()
+            {
+                self.hub
+                    .likes
+                    .iter()
+                    .chain(self.hub.history.iter())
+                    .chain(self.hub.reels_tracks.iter())
+                    .find(|c| c.id == raw_np.id)
+                    .cloned()
+                    .or_else(|| {
+                        ctx.data(|d| {
+                            d.get_temp::<std::collections::HashMap<u64, rc_core::Track>>(Id::unique(
+                                "rc_hydrated_tracks",
+                            ))
+                            .and_then(|m| m.get(&raw_np.id).cloned())
+                        })
+                    })
+                    .unwrap_or_else(|| raw_np.clone())
+            } else {
+                raw_np.clone()
+            };
+            self.hub.ensure_lyrics_for_track(&hydrated_np, false);
+            let panel_w = 296.0_f32;
+            let side_panel = match np_side {
+                rc_ui_core::prefs::NowPlayingSide::Left => Panel::left("nimbus_np_side_l"),
+                _ => Panel::right("nimbus_np_side_r"),
+            };
+            let is_light_np = self.theme.classic_variant == ClassicVariant::Light;
+            let side_margin = Margin {
+                left: if matches!(np_side, rc_ui_core::prefs::NowPlayingSide::Left) { 12 } else { 6 },
+                right: if matches!(np_side, rc_ui_core::prefs::NowPlayingSide::Left) { 6 } else { 12 },
+                top: 66,
+                bottom: 92,
+            };
+            side_panel
+                .exact_size(panel_w)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(side_margin))
+                .show(root_ui, |ui| {
+                    let card_r = ui.max_rect();
+                    ui.painter().add(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light_np { 26 } else { 90 }),
+                    }.as_shape(card_r, CornerRadius::same(20)));
+                    let mut np_lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                        0x00A1_7A0E_0091,
+                        20.0,
+                        accent,
+                        if is_light_np { 0.86 } else { 0.82 },
+                    );
+                    np_lp.bevel_px = 18.0;
+                    np_lp.saturation = if is_light_np { 0.90 } else { 0.86 };
+                    crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), card_r, np_lp);
+
+                    ScrollArea::vertical()
+                        .id_salt("nimbus_np_side_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    // Header row
+                                    ui.horizontal(|ui| {
+                                        ui.label(txt_semi(
+                                            loc("Now Playing", "Сейчас играет"),
+                                            13.0,
+                                            text_secondary,
+                                        ));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if icon_btn(
+                                                ui,
+                                                "np_side_hide",
+                                                Icon::Close,
+                                                Vec2::splat(24.0),
+                                                12.0,
+                                                Color32::TRANSPARENT,
+                                                surface_hover,
+                                                text_secondary,
+                                                text_primary,
+                                                12.0,
+                                            )
+                                            .on_hover_text(loc("Hide panel", "Скрыть панель"))
+                                            .clicked()
+                                            {
+                                                self.hub.prefs.now_playing_side =
+                                                    rc_ui_core::prefs::NowPlayingSide::Hidden;
+                                                self.hub.save_prefs();
+                                            }
+                                            if icon_btn(
+                                                ui,
+                                                "np_side_zen",
+                                                Icon::Expand,
+                                                Vec2::splat(24.0),
+                                                12.0,
+                                                Color32::TRANSPARENT,
+                                                surface_hover,
+                                                text_secondary,
+                                                text_primary,
+                                                12.0,
+                                            )
+                                            .on_hover_text(loc("Fullscreen (F11)", "На весь экран (F11)"))
+                                            .clicked()
+                                            {
+                                                self.set_zen_mode(true, ctx);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(12.0);
+
+                                    // Large hero album artwork
+                                    let art_sz = (ui.available_width()).clamp(180.0, 252.0);
+                                    let cov_r = crate::widgets::draw_artwork(
+                                        ui,
+                                        &mut self.images,
+                                        hydrated_np.best_artwork_url().as_deref(),
+                                        art_sz,
+                                        14.0,
+                                        accent,
+                                        false,
+                                    );
+                                    let cov_clk = ui
+                                        .interact(cov_r, Id::unique("np_side_cov"), Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(loc("Open Fullscreen (F11)", "Открыть на весь экран (F11)"));
+                                    if cov_clk.clicked() {
+                                        self.set_zen_mode(true, ctx);
+                                    }
+                                    ui.add_space(14.0);
+
+                                    // Title + Artist + Heart
+                                    ui.horizontal(|ui| {
+                                        let tw = (ui.available_width() - 36.0).max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(tw, 44.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                let t_str = if hydrated_np.title.trim().is_empty() {
+                                                    loc("Loading track…", "Загрузка трека…")
+                                                } else {
+                                                    hydrated_np.title.as_str()
+                                                };
+                                                let tr_clk = ui.add(
+                                                    egui::Label::new(txt_bold(t_str, 17.0, text_primary))
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                );
+                                                if tr_clk.on_hover_text(t_str).clicked() {
+                                                    self.hub.open_track_hero(hydrated_np.clone());
+                                                }
+                                                let art_clk = ui.add(
+                                                    egui::Label::new(txt_reg(
+                                                        hydrated_np.user.display_name(),
+                                                        13.0,
+                                                        text_secondary,
+                                                    ))
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                if art_clk.clicked() && hydrated_np.user.id != 0 {
+                                                    self.hub.open_artist(hydrated_np.user.id);
+                                                }
+                                            },
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let liked = self.hub.liked_ids.contains(&hydrated_np.id);
+                                            if icon_btn(
+                                                ui,
+                                                "np_side_like",
+                                                if liked { Icon::HeartFilled } else { Icon::Heart },
+                                                Vec2::splat(30.0),
+                                                16.0,
+                                                Color32::TRANSPARENT,
+                                                surface_hover,
+                                                if liked { Color32::from_rgb(255, 55, 95) } else { text_secondary },
+                                                if liked { Color32::from_rgb(255, 78, 114) } else { text_primary },
+                                                15.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.hub.toggle_like(&hydrated_np);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(14.0);
+
+                                    // Spotify-inspired cover-accented Lyrics Preview Card!
+                                    let cover_acc = hydrated_np
+                                        .best_artwork_url()
+                                        .and_then(|u| self.images.accent_for_url(&u))
+                                        .unwrap_or([60, 72, 108, 255]);
+                                    let lyr_bg = if is_light_np {
+                                        Color32::from_rgba_unmultiplied(cover_acc[0], cover_acc[1], cover_acc[2], 38)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(
+                                            (cover_acc[0] as f32 * 0.48) as u8,
+                                            (cover_acc[1] as f32 * 0.48) as u8,
+                                            (cover_acc[2] as f32 * 0.48) as u8,
+                                            215,
+                                        )
+                                    };
+                                    let lyr_card = Frame::new()
+                                        .fill(lyr_bg)
+                                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(Margin::same(14))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(txt_bold(
+                                                    loc("Lyrics preview", "Предпросмотр текста"),
+                                                    13.0,
+                                                    text_primary,
+                                                ));
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                                    draw_icon(ui.painter(), ir, Icon::Expand, text_secondary);
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+                                            if let Some(ref tl) = self.hub.current_lyrics
+                                                && tl.track_id == hydrated_np.id
+                                            {
+                                                if !tl.synced.is_empty() {
+                                                    let pos = snap.position_secs + tl.offset_secs;
+                                                    let cur_idx = tl
+                                                        .synced
+                                                        .iter()
+                                                        .rposition(|l| l.time_secs <= pos)
+                                                        .unwrap_or(0);
+                                                    let start = cur_idx.saturating_sub(1);
+                                                    let end = (start + 4).min(tl.synced.len());
+                                                    for (li, line) in tl.synced[start..end].iter().enumerate() {
+                                                        let abs_i = start + li;
+                                                        let is_cur = abs_i == cur_idx;
+                                                        let col = if is_cur {
+                                                            text_primary
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                text_primary.r(),
+                                                                text_primary.g(),
+                                                                text_primary.b(),
+                                                                128,
+                                                            )
+                                                        };
+                                                        let txt_l = if line.text.trim().is_empty() { "♪" } else { line.text.as_str() };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                if is_cur {
+                                                                    txt_bold(txt_l, 14.0, col)
+                                                                } else {
+                                                                    txt_med(txt_l, 13.0, col)
+                                                                },
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                    }
+                                                } else if let Some(ref plain) = tl.plain && !plain.is_empty() {
+                                                    for line in plain.lines().filter(|l| !l.trim().is_empty()).take(4) {
+                                                        ui.add(egui::Label::new(txt_med(line, 13.0, text_primary)).wrap());
+                                                        ui.add_space(3.0);
+                                                    }
+                                                } else {
+                                                    ui.label(txt_reg(loc("No lyrics found", "Текст не найден"), 12.0, text_secondary));
+                                                }
+                                            } else if self.hub.lyrics_loading {
+                                                ui.label(txt_reg(loc("Loading lyrics…", "Загрузка текста…"), 12.0, text_secondary));
+                                            } else {
+                                                ui.label(txt_reg(loc("Tap to open lyrics", "Нажми, чтобы открыть текст"), 12.0, text_secondary));
+                                            }
+                                        });
+                                    let lyr_clk = ui
+                                        .interact(lyr_card.response.rect, Id::unique("np_side_lyrics_open"), Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if lyr_clk.clicked() {
+                                        self.lyrics_open = true;
+                                    }
+                                    ui.add_space(12.0);
+
+                                    // About the Artist card
+                                    let art_card_bg = if is_light_np {
+                                        Color32::from_rgba_unmultiplied(15, 23, 42, 12)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                                    };
+                                    let art_card = Frame::new()
+                                        .fill(art_card_bg)
+                                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(Margin::same(14))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(txt_bold(
+                                                loc("About artist", "Об исполнителе"),
+                                                13.0,
+                                                text_primary,
+                                            ));
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                let av_url = hydrated_np
+                                                    .user
+                                                    .avatar_url
+                                                    .as_deref()
+                                                    .or_else(|| hydrated_np.small_artwork_url().as_deref().map(|_| ""))
+                                                    .filter(|s| !s.is_empty());
+                                                let fb = hydrated_np.small_artwork_url();
+                                                crate::widgets::draw_artwork(
+                                                    ui,
+                                                    &mut self.images,
+                                                    av_url.or(fb.as_deref()),
+                                                    44.0,
+                                                    22.0,
+                                                    accent,
+                                                    false,
+                                                );
+                                                ui.add_space(10.0);
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(txt_bold(
+                                                            hydrated_np.user.display_name(),
+                                                            14.0,
+                                                            text_primary,
+                                                        ))
+                                                        .truncate(),
+                                                    );
+                                                    ui.label(txt_reg(
+                                                        loc("View profile", "Открыть профиль"),
+                                                        12.0,
+                                                        text_secondary,
+                                                    ));
+                                                });
+                                            });
+                                        });
+                                    let ac_clk = ui
+                                        .interact(art_card.response.rect, Id::unique("np_side_artist"), Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if ac_clk.clicked() && hydrated_np.user.id != 0 {
+                                        self.hub.open_artist(hydrated_np.user.id);
+                                    }
+                                    ui.add_space(10.0);
+
+                                    // Quick Similar Vibe action inside side panel
+                                    if pill_btn(
+                                        ui,
+                                        "np_side_sim",
+                                        loc("Similar vibe next", "Похожий вайб далее"),
+                                        Some(Icon::Sparkles),
+                                        Vec2::new(ui.available_width(), 32.0),
+                                        if is_light_np {
+                                            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                        },
+                                        surface_hover,
+                                        text_primary,
+                                        Some(Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                                        16.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.hub.queue_similar_vibe(hydrated_np.clone(), self.audio.clone());
+                                    }
+                                });
+                        });
+                });
+        }
+
         // 7. Central Content Area (Home bleeds edge-to-edge straight from y=0 behind the floating glass header!)
         let center_fill = Color32::TRANSPARENT;
         let center_margin = if self.hub.page == NavPage::Home {

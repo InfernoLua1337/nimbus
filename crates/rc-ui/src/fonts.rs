@@ -174,22 +174,22 @@ pub fn install_fonts(ctx: &Context, preset: FontPreset, custom_path: Option<&str
 
 #[inline]
 pub fn font_regular(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(size.round().max(9.0), FontFamily::Proportional)
 }
 
 #[inline]
 pub fn font_medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("medium".into()))
+    FontId::new(size.round().max(9.0), FontFamily::Name("medium".into()))
 }
 
 #[inline]
 pub fn font_semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
+    FontId::new(size.round().max(9.0), FontFamily::Name("semibold".into()))
 }
 
 #[inline]
 pub fn font_bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bold".into()))
+    FontId::new(size.round().max(9.0), FontFamily::Name("bold".into()))
 }
 
 pub fn txt_bold(s: impl Into<String>, size: f32, color: Color32) -> RichText {
