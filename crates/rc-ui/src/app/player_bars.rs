@@ -496,12 +496,6 @@ impl RustsoundApp {
                         accent,
                         false,
                     );
-                    ui.painter().rect_stroke(
-                        cov,
-                        CornerRadius::same(10),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-                        egui::StrokeKind::Inside,
-                    );
                     let cov_r = ui
                         .interact(cov, ui.scope_id().with("yl_pl_cov"), Sense::click())
                         .on_hover_text(format!("{} · {}", tr.title, tr.user.display_name()));

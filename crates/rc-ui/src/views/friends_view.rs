@@ -227,7 +227,7 @@ pub fn render_friends_page(
                                     });
                                 ui.add_space(4.0);
                             }
-                            ui.add_space(80.0);
+                            ui.add_space(120.0);
                         });
                 });
             });
@@ -302,7 +302,7 @@ pub fn render_friends_page(
                                         });
                                         ui.add_space(6.0);
                                     }
-                                    ui.add_space(80.0);
+                                    ui.add_space(120.0);
                                 });
                         }
                     } else {

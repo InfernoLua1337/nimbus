@@ -39,42 +39,20 @@ pub(super) fn draw_borderless_track_tile(
     let is_this = snap.current_track.as_ref().map(|t| t.id) == Some(track.id);
     let is_playing = is_this && snap.state.is_active();
 
-    let frame = if vis.is_classic {
-        Frame::NONE
-    } else {
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 13))
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            ))
-            .corner_radius(CornerRadius::same(18))
-            .inner_margin(Margin::same(10))
-    };
-    let tile_resp = frame
-        .show(ui, |ui| {
-            ui.set_width(if vis.is_classic { 146.0 } else { 150.0 });
-            let rnd = if vis.is_classic {
-                4.0
-            } else {
-                12.0
-            };
-            let art_sz = if vis.is_classic { 146.0 } else { 150.0 };
-            let art_rect = draw_artwork(
-                ui,
-                images,
-                track.small_artwork_url().as_deref(),
-                art_sz,
-                rnd,
-                vis.wave_accent,
-                is_playing,
-            );
-            ui.painter().rect_stroke(
-                art_rect,
-                CornerRadius::same(rnd as u8),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                egui::StrokeKind::Inside,
-            );
+    // Borderless Apple Music / Yandex Music release tile (zero wireframe card-in-card cages!).
+    let tile_resp = ui.vertical(|ui| {
+        ui.set_width(if vis.is_classic { 146.0 } else { 156.0 });
+        let rnd = if vis.is_classic { 4.0 } else { 14.0 };
+        let art_sz = if vis.is_classic { 146.0 } else { 156.0 };
+        let art_rect = draw_artwork(
+            ui,
+            images,
+            track.small_artwork_url().as_deref(),
+            art_sz,
+            rnd,
+            vis.wave_accent,
+            is_playing,
+        );
             let resp = ui.interact(
                 art_rect,
                 ui.scope_id().with(("btile", track.id, idx)),
@@ -215,14 +193,6 @@ pub(super) fn draw_borderless_track_tile(
         });
     let card_rect = tile_resp.response.rect;
     let pointer_in_card = ui.rect_contains_pointer(card_rect);
-    if !vis.is_classic && pointer_in_card {
-        ui.painter().rect_stroke(
-            card_rect,
-            CornerRadius::same(18),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 52)),
-            egui::StrokeKind::Inside,
-        );
-    }
     if pointer_in_card {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -259,17 +229,14 @@ pub(super) fn draw_borderless_playlist_tile(
     vis: &PageVisuals,
 ) {
     let tile_resp = ui.vertical(|ui| {
-        ui.set_width(146.0);
-        let rnd = if vis.is_classic {
-            4.0
-        } else {
-            (vis.card_rounding * 0.7).max(6.0)
-        };
+        let sz = if vis.is_classic { 146.0 } else { 156.0 };
+        ui.set_width(sz);
+        let rnd = if vis.is_classic { 4.0 } else { 14.0 };
         let art_rect = draw_artwork(
             ui,
             images,
             pl.best_artwork_url().as_deref(),
-            146.0,
+            sz,
             rnd,
             vis.accent,
             false,
@@ -436,7 +403,7 @@ pub fn draw_track_collection(
     match vis.density {
         CardDensity::Grid => {
             let avail_w = ui.available_width().max(180.0);
-            let tile_w = 146.0_f32;
+            let tile_w = if vis.is_classic { 146.0_f32 } else { 156.0_f32 };
             let gap_x = 18.0_f32;
             let cols = (((avail_w + gap_x) / (tile_w + gap_x)).floor() as usize).max(1);
             let total_rows = tracks.len().div_ceil(cols);

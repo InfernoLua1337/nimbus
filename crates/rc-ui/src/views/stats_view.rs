@@ -447,7 +447,7 @@ pub fn render_stats_page(
                         });
                     });
             });
-            ui.add_space(96.0);
+            ui.add_space(120.0);
         });
 }
 

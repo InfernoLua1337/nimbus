@@ -160,7 +160,7 @@ pub(super) fn render_library_page(
                         });
                     }
                 }
-                ui.add_space(96.0);
+                ui.add_space(120.0);
             }
             LibraryTab::Playlists => {
                 ui.horizontal_wrapped(|ui| {
@@ -339,7 +339,7 @@ pub(super) fn render_library_page(
                         ui.add_space(6.0);
                     }
                 }
-                ui.add_space(96.0);
+                ui.add_space(120.0);
             }
             LibraryTab::History => {
                 ui.label(txt_bold(loc("Recently Played", "Недавно прослушанные"), 19.0, vis.text_primary));
@@ -373,7 +373,7 @@ pub(super) fn render_library_page(
                         draw_track_collection(ui, &tracks, hub, audio, snap, images, vis);
                     }
                 }
-                ui.add_space(96.0);
+                ui.add_space(120.0);
             }
             LibraryTab::Offline => {
                 let total_bytes: u64 = hub.offline.iter().map(|e| e.file_size_bytes).sum();
@@ -436,7 +436,7 @@ pub(super) fn render_library_page(
                         hub.remove_offline_track(tid);
                     }
                 }
-                ui.add_space(96.0);
+                ui.add_space(120.0);
             }
             LibraryTab::Local => {
                 ui.horizontal(|ui| {
@@ -500,7 +500,7 @@ pub(super) fn render_library_page(
                     let list = hub.local_tracks_arc();
                     draw_virtualized_clean_rows(ui, &list, hub, audio, snap, images, vis, None);
                 }
-                ui.add_space(96.0);
+                ui.add_space(120.0);
             }
         });
 }
@@ -681,7 +681,7 @@ pub(super) fn render_search_page(
                     "По этим фильтрам ничего не найдено",
                 ));
             }
-            ui.add_space(28.0);
+            ui.add_space(120.0);
         });
 }
 

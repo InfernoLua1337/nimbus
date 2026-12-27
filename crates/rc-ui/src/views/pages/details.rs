@@ -629,7 +629,7 @@ pub(super) fn render_track_hero_page(
                 });
             });
 
-            ui.add_space(96.0);
+            ui.add_space(120.0);
         });
 }
 
@@ -798,7 +798,7 @@ pub(super) fn render_playlist_hero_page(
             if let Some(tid) = remove_track_id {
                 hub.remove_track_from_playlist(pl.id, tid);
             }
-            ui.add_space(96.0);
+            ui.add_space(120.0);
         });
 }
 
@@ -910,7 +910,7 @@ pub(super) fn render_artist_page(
                 ui.add_space(12.0);
                 draw_borderless_playlist_row(ui, 888, &artist.playlists, hub, images, vis);
             }
-            ui.add_space(28.0);
+            ui.add_space(120.0);
         });
 }
 

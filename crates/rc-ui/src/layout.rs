@@ -701,6 +701,7 @@ mod tests {
     fn player_capsule_resizes_on_bottom_and_free_edges() {
         let bounds = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1360.0, 800.0));
         let mut st = GlassLayoutState::default();
+        let before_h = st.panel(PanelKind::Player).size[1];
         st.resize_from_edge(
             PanelKind::Player,
             ResizeEdge::Top,
@@ -708,7 +709,7 @@ mod tests {
             bounds,
             true,
         );
-        assert!((st.panel(PanelKind::Player).size[1] - 76.0).abs() < 0.01);
+        assert!((st.panel(PanelKind::Player).size[1] - (before_h + 14.0)).abs() < 0.01);
 
         st.resize_from_edge(
             PanelKind::Player,

@@ -299,8 +299,8 @@ impl CustomStudioConfig {
             font_scale: 1.0,
             custom_font_path: None,
             wave_style: WaveStyle::ClassicBars,
-            dock_position: DockPos::Left,
-            player_style: PlayerStyle::FullBottomBar,
+            dock_position: DockPos::Top,
+            player_style: PlayerStyle::FloatingIsland,
             widgets: WidgetVisibility::default(),
             section_order: vec![
                 HomeSection::ShelvesAndCharts,

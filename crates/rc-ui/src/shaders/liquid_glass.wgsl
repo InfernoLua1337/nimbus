@@ -1,6 +1,6 @@
-// Apple WWDC 2025–style Physical Liquid Glass surface shader:
-// Analytic rounded-rect SDF + prominent Snell meniscus refraction + delicate Cauchy dispersion
-// + Schlick Fresnel glass edge + crisp dual-directional specular rim over Dual Kawase mip pyramid.
+// True Apple WWDC 2025–style Liquid Glass shader:
+// Delicate curved optical meniscus refraction + ultra-subtle directional crystal specular glint
+// (NO thick white cartoon chalk border!) over the Dual Kawase pre-blurred mip pyramid.
 
 struct GlassSurfaceUniforms {
     screen_size: vec2<f32>,
@@ -53,7 +53,7 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 }
 
 fn sd_rounded_box_grad(p: vec2<f32>, b: vec2<f32>, r: f32) -> vec2<f32> {
-    let e = 0.85;
+    let e = 0.75;
     let dx = sd_rounded_box(p + vec2<f32>(e, 0.0), b, r) - sd_rounded_box(p - vec2<f32>(e, 0.0), b, r);
     let dy = sd_rounded_box(p + vec2<f32>(0.0, e), b, r) - sd_rounded_box(p - vec2<f32>(0.0, e), b, r);
     let g = vec2<f32>(dx, dy);
@@ -68,11 +68,11 @@ fn sample_backdrop(uv: vec2<f32>, blur_amount: f32) -> vec3<f32> {
     let cuv = clamp(uv, vec2<f32>(0.004), vec2<f32>(0.996));
     if (u.has_texture < 0.5) {
         let p = cuv - vec2<f32>(0.5, 0.5);
-        let l1 = exp(-dot(p - vec2<f32>(-0.28, -0.22), p - vec2<f32>(-0.28, -0.22)) * 2.4);
-        let l2 = exp(-dot(p - vec2<f32>( 0.30,  0.24), p - vec2<f32>( 0.30,  0.24)) * 2.6);
-        return vec3<f32>(0.08, 0.09, 0.12)
-            + vec3<f32>(0.22, 0.27, 0.38) * (l1 * 0.52)
-            + vec3<f32>(0.20, 0.19, 0.28) * (l2 * 0.45);
+        let l1 = exp(-dot(p - vec2<f32>(-0.24, -0.26), p - vec2<f32>(-0.24, -0.26)) * 2.1);
+        let l2 = exp(-dot(p - vec2<f32>( 0.28,  0.22), p - vec2<f32>( 0.28,  0.22)) * 2.3);
+        return vec3<f32>(0.075, 0.080, 0.102)
+            + vec3<f32>(0.18, 0.21, 0.28) * (l1 * 0.48)
+            + vec3<f32>(0.16, 0.15, 0.22) * (l2 * 0.42);
     }
     let b = clamp(blur_amount, 0.0, 1.0);
     if (b < 0.5) {
@@ -97,63 +97,57 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.local_px - half_sz;
     let d = sd_rounded_box(p, half_sz, u.corner_radius);
 
-    let alpha_mask = 1.0 - smoothstep(-0.75, 0.75, d);
+    // Smooth anti-aliased edge.
+    let alpha_mask = 1.0 - smoothstep(-0.7, 0.7, d);
     if (alpha_mask <= 0.001) {
         discard;
     }
 
-    // Thick sculpted curved meniscus bevel (optical glass signature!).
-    let bevel = max(u.bevel_px, 12.0);
-    let edge_t = clamp(1.0 + d / bevel, 0.0, 1.0); // 0 inside flat core, 1 at rim
+    // Subtle physical curved glass bevel.
+    let bevel = max(u.bevel_px, 14.0);
+    let edge_t = clamp(1.0 + d / bevel, 0.0, 1.0);
     let meniscus = edge_t * edge_t * (3.0 - 2.0 * edge_t);
 
     let g2 = sd_rounded_box_grad(p, half_sz, u.corner_radius);
-    let slope = meniscus * 1.15;
-    let normal = normalize(vec3<f32>(g2.x * slope, g2.y * slope, 1.0));
+    let normal = normalize(vec3<f32>(g2.x * meniscus * 0.78, g2.y * meniscus * 0.78, 1.0));
 
-    // Prominent Snell's law ray bending (IOR 1.50) along the glass curve.
-    let ior_inv = 1.0 / 1.50;
-    let refract_vec = refract(vec3<f32>(0.0, 0.0, -1.0), normal, ior_inv);
+    // Snell's law optical refraction along the curved rim.
+    let refract_vec = refract(vec3<f32>(0.0, 0.0, -1.0), normal, 1.0 / 1.48);
     let base_uv = (u.rect_origin + in.local_px) / max(u.screen_size, vec2<f32>(1.0));
-    let refract_uv = refract_vec.xy * (u.refraction_strength * 0.068 * meniscus);
+    let refract_uv = refract_vec.xy * (u.refraction_strength * 0.052 * meniscus);
 
-    // Subtle Cauchy chromatic dispersion (RGB prism split right on the curved glass bevel!).
-    let disp = u.dispersion * 0.010 * meniscus;
-    let r = sample_backdrop(base_uv + refract_uv * (1.0 - disp * 20.0) - g2 * disp, u.blur_amount).r;
+    // Delicate chromatic dispersion (whisper-thin prism edge, never loud rainbows).
+    let disp = u.dispersion * 0.0045 * meniscus;
+    let r = sample_backdrop(base_uv + refract_uv - g2 * disp, u.blur_amount).r;
     let g = sample_backdrop(base_uv + refract_uv, u.blur_amount).g;
-    let b = sample_backdrop(base_uv + refract_uv * (1.0 + disp * 20.0) + g2 * disp, u.blur_amount).b;
+    let b = sample_backdrop(base_uv + refract_uv + g2 * disp, u.blur_amount).b;
     var glass = vec3<f32>(r, g, b);
 
-    // Optical vibrancy boost so refracted cover colors stay luminous through the frost.
+    // Rich translucent saturation so underlying cover hues sing subtly through dark frost.
     let luma = dot(glass, vec3<f32>(0.299, 0.587, 0.114));
-    glass = mix(vec3<f32>(luma), glass, clamp(u.saturation, 0.7, 1.45));
+    glass = mix(vec3<f32>(luma), glass, clamp(u.saturation, 0.8, 1.4));
 
-    // Frosted translucent tint — deliberately light so refracted color breathes right through!
-    glass = mix(glass * 0.88, u.tint_color.rgb, clamp(u.tint_color.a, 0.12, 0.72));
+    // Deep crystal tint keeps white text high-contrast (WCAG AA) while staying visibly glass!
+    glass = mix(glass * 0.66, u.tint_color.rgb, clamp(u.tint_color.a, 0.24, 0.56));
 
-    // Broad upper glass sheen gradient (physical curved slab reflection).
+    // Soft top-down curved glass surface sheen + delicate bottom internal caustic bounce.
     let local_y = in.local_px.y / max(u.rect_size.y, 1.0);
-    let slab_sheen = pow(max(0.0, 1.0 - local_y * 1.65), 2.0) * 0.09;
-    glass += vec3<f32>(1.0) * slab_sheen;
+    let top_sheen = pow(max(0.0, 1.0 - local_y * 2.2), 2.1) * 0.095;
+    let bot_caustic = pow(max(0.0, local_y * 2.0 - 1.0), 2.4) * 0.045;
+    glass += vec3<f32>(1.0) * (top_sheen + bot_caustic);
 
-    // Schlick Fresnel + dual-directional specular rim (top-left bright catch, soft bottom-right bounce).
-    let view_dot = clamp(normal.z, 0.0, 1.0);
-    let fresnel = 0.06 + 0.94 * pow(1.0 - view_dot, 2.8);
-    let light_tl = normalize(vec3<f32>(-0.55, -0.78, 0.32));
-    let light_br = normalize(vec3<f32>( 0.55,  0.80, 0.35));
-    let spec_tl = pow(max(dot(normal, light_tl), 0.0), 10.0);
-    let spec_br = pow(max(dot(normal, light_br), 0.0), 12.0);
-    let rim_line = smoothstep(-2.0, -0.45, d) * (1.0 - smoothstep(-0.30, 0.55, d));
-    let inner_glow = smoothstep(-14.0, -1.0, d) * meniscus;
+    // REAL Apple Liquid Glass hairline glint: razor-thin 0.8px directional specular ONLY
+    // (brightest on top edge / top-left corner, nearly invisible along vertical sides!).
+    let top_bias = clamp(-g2.y * 0.78 + 0.22, 0.0, 1.0);
+    let bot_bounce = clamp(g2.y * 0.55 - 0.15, 0.0, 1.0) * 0.42;
+    let hairline = smoothstep(-1.10, -0.22, d) * (1.0 - smoothstep(-0.14, 0.42, d));
+    let glint = (top_bias * 0.26 + bot_bounce * 0.16 + 0.035) * u.rim_intensity;
+    glass += vec3<f32>(0.96, 0.97, 1.0) * (hairline * glint);
 
-    glass += vec3<f32>(0.94, 0.96, 1.0) * (fresnel * 0.28 * u.rim_intensity);
-    glass += vec3<f32>(1.0) * (rim_line * (0.28 + spec_tl * 0.68 + spec_br * 0.28) * u.rim_intensity);
-    glass += vec3<f32>(0.92, 0.95, 1.0) * (inner_glow * 0.11 * u.rim_intensity);
-
-    // Subtle anti-banding grain.
-    let grain = (hash12(in.pos.xy + fract(u.time * 0.2) * 16.0) - 0.5) * 0.009;
+    // Subtle film micro-grain prevents 8-bit banding.
+    let grain = (hash12(in.pos.xy + fract(u.time * 0.15) * 16.0) - 0.5) * 0.008;
     glass = clamp(glass + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Slightly translucent body so scroll content beneath gently shows through!
-    return vec4<f32>(glass, alpha_mask * 0.94);
+    // Translucent crystal body so scrolled album artwork visibly glides beneath!
+    return vec4<f32>(glass, alpha_mask * 0.74);
 }

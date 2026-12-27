@@ -8,7 +8,7 @@ use details::*;
 use library::*;
 
 use crate::fonts::{txt_bold, txt_med, txt_reg, txt_semi};
-use crate::i18n::{loc, tr};
+use crate::i18n::loc;
 use crate::icons::{Icon, draw_icon};
 use crate::images::ImageStore;
 use crate::kit::{circle_play_btn, contrast_fg, icon_btn, pill_btn, sc_nav_tab, sc_search_box};
@@ -94,8 +94,8 @@ pub fn render_music_page(
     }
 }
 
-/// Yandex Music × Liquid Glass interactive "Моя волна" hero stage.
-/// Uses the smooth fluid WGSL `my_wave_orb.wgsl` shader (zero flat concentric circles!).
+/// Full-bleed Apple Liquid Glass × Yandex Music "Моя волна" hero stage.
+/// Bleeds seamlessly edge-to-edge from y = 0 behind the floating top glass tab bar pill.
 fn draw_my_wave_banner(
     ui: &mut Ui,
     hub: &mut DataHub,
@@ -104,13 +104,12 @@ fn draw_my_wave_banner(
     vis: &PageVisuals,
 ) {
     let compact = ui.available_width() < 640.0;
-    let stage_h = if compact { 236.0 } else { 220.0 };
+    let stage_h = if compact { 336.0 } else { 316.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), stage_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
 
-    let rounding_f = if vis.is_classic { 16.0 } else { 24.0 };
     let painter = ui.painter_at(rect);
 
     let live = !hub.prefs.performance_profile.is_lite();
@@ -132,23 +131,23 @@ fn draw_my_wave_banner(
         .map(|at| (1.0 - at.elapsed().as_secs_f32() / 0.85).clamp(0.0, 1.0))
         .unwrap_or(0.0);
 
-    // Calm desaturated studio mist (Yandex Music Desktop × Liquid Glass, ZERO neon red flashlights!).
+    // Calm desaturated studio mist (Apple × Yandex Music Desktop, ZERO neon flashlights!).
     let is_neutral = vis.accent.r().abs_diff(vis.accent.g()) < 16
         && vis.accent.g().abs_diff(vis.accent.b()) < 16;
     let orb_primary = if is_neutral {
-        Color32::from_rgb(122, 138, 168)
+        Color32::from_rgb(122, 138, 174)
     } else {
         vis.accent
     };
-    let orb_secondary = Color32::from_rgb(88, 96, 122);
-    let orb_bg = Color32::from_rgb(20, 21, 26);
+    let orb_secondary = Color32::from_rgb(94, 98, 128);
+    let orb_bg = Color32::from_rgb(14, 15, 20);
 
-    // 1. Silky continuous domain-warped GPU fluid orb shader (zero flat bullseye circles!).
+    // 1. Edge-to-edge atmospheric fluid shader (corner_radius = 0.0 -> NO boxed card!).
     crate::gpu_glass::paint_my_wave_orb(
         ui.ctx(),
         &painter,
         rect,
-        rounding_f,
+        0.0,
         orb_primary,
         orb_secondary,
         orb_bg,
@@ -163,184 +162,276 @@ fn draw_my_wave_banner(
         crate::anim::request_paced_repaint(ui.ctx());
     }
 
-    // 2. Clean Yandex Music typography + crisp white Play orb + monochrome frosted glass pills.
-    let inner = rect.shrink2(Vec2::new(28.0, 24.0));
+    // Subtle floating Refresh button tucked into top-right below the floating top bar.
+    let ref_rect = Rect::from_min_size(Pos2::new(rect.right() - 60.0, rect.top() + 70.0), Vec2::splat(32.0));
+    let mut ref_ui = ui.new_child(egui::UiBuilder::new().max_rect(ref_rect));
+    if hub.loading_home {
+        ref_ui.spinner();
+    } else if ref_ui
+        .add_enabled_ui(!hub.loading_home, |ui| {
+            icon_btn(
+                ui,
+                "home_refresh",
+                Icon::Refresh,
+                Vec2::splat(32.0),
+                16.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                Color32::from_rgba_unmultiplied(235, 238, 246, 200),
+                Color32::WHITE,
+                16.0,
+            )
+            .on_hover_text(loc("Refresh home shelves", "Обновить подборки"))
+        })
+        .inner
+        .clicked()
+    {
+        hub.refresh_initial_library();
+    }
+
+    // 2. Centered monumental editorial typography + single crisp white Play orb + inline non-button controls.
+    let top_clear = if vis.is_classic { 28.0 } else { 76.0 };
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 28.0, rect.top() + top_clear),
+        Pos2::new(rect.right() - 28.0, rect.bottom() - 16.0),
+    );
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     let wave_playing = snap.personal_wave && snap.state.is_active();
     let is_ru = crate::i18n::is_russian();
 
-    body.vertical(|ui| {
+    body.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let title_sz = if compact { 40.0 } else { 52.0 };
+        ui.label(txt_bold(loc("My Wave", "Моя волна"), title_sz, Color32::from_rgb(248, 248, 250)));
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let play_r = ui
-                .add_enabled_ui(!snap.wave_loading, |ui| {
-                    circle_play_btn(
-                        ui,
-                        "my_wave_play",
-                        wave_playing,
-                        56.0,
-                        Color32::from_rgb(245, 245, 247),
-                        Color32::from_rgb(14, 14, 16),
-                    )
-                })
-                .inner
-                .on_hover_text(if wave_playing {
-                    loc("Pause Wave", "Пауза волны")
+        let subtitle = if snap.personal_wave {
+            format!(
+                "{} · {}",
+                if is_ru {
+                    snap.wave_filter.character.label_ru()
                 } else {
-                    loc("Play Wave", "Включить волну")
-                });
-            if play_r.clicked() {
-                if snap.personal_wave {
-                    audio.toggle_play_pause();
+                    snap.wave_filter.character.label_en()
+                },
+                if is_ru {
+                    snap.wave_filter.mood.label_ru()
                 } else {
-                    audio.start_personal_wave(None);
+                    snap.wave_filter.mood.label_en()
                 }
-            }
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.label(txt_bold(loc("My Wave", "Моя волна"), 36.0, Color32::WHITE));
-                let subtitle = if snap.personal_wave {
-                    format!(
-                        "{} · {}",
-                        if is_ru {
-                            snap.wave_filter.character.label_ru()
-                        } else {
-                            snap.wave_filter.character.label_en()
-                        },
-                        if is_ru {
-                            snap.wave_filter.mood.label_ru()
-                        } else {
-                            snap.wave_filter.mood.label_en()
+            )
+        } else {
+            loc(
+                "Endless flow shaped by your likes and playlists",
+                "Бесконечный поток из твоих лайков и плейлистов",
+            )
+            .to_string()
+        };
+        ui.label(txt_reg(
+            subtitle,
+            14.0,
+            Color32::from_rgba_unmultiplied(222, 226, 236, 185),
+        ));
+
+        ui.add_space(22.0);
+
+        // Single primary CTA (60px white circle) flanked cleanly by subtle glass action circles.
+        let play_row_w = if snap.current_track.as_ref().is_some_and(|t| !t.is_local()) {
+            if snap.personal_wave { 156.0 } else { 114.0 }
+        } else {
+            60.0
+        };
+        ui.allocate_ui_with_layout(
+            Vec2::new(play_row_w, 60.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if let Some(track) = snap.current_track.as_ref().filter(|t| !t.is_local()) {
+                    if snap.personal_wave {
+                        let disliked = icon_btn(
+                            ui,
+                            "wave_less",
+                            Icon::Close,
+                            Vec2::splat(36.0),
+                            15.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                            Color32::from_rgba_unmultiplied(240, 242, 248, 225),
+                            Color32::WHITE,
+                            18.0,
+                        )
+                        .on_hover_text(loc("Less like this", "Меньше такого"));
+                        if disliked.clicked() {
+                            audio.hide_wave_track(track.id);
                         }
-                    )
-                } else {
-                    loc(
-                        "Tuned to all your likes, playlists & mood",
-                        "Бесконечный поток из твоих лайков и плейлистов",
-                    )
-                    .to_string()
-                };
-                ui.label(txt_reg(subtitle, 13.5, Color32::from_rgba_unmultiplied(220, 222, 230, 178)));
-            });
-            if snap.wave_loading {
-                ui.add_space(10.0);
-                ui.spinner();
-            }
-            if let Some(track) = snap.current_track.as_ref().filter(|track| !track.is_local()) {
-                ui.add_space(14.0);
-                if snap.personal_wave {
-                    let disliked = icon_btn(
-                        ui,
-                        "wave_less",
-                        Icon::Close,
-                        Vec2::splat(36.0),
-                        15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                        Color32::WHITE,
-                        Color32::WHITE,
-                        18.0,
-                    )
-                    .on_hover_text(loc("Less like this", "Меньше такого"));
-                    if disliked.clicked() {
-                        audio.hide_wave_track(track.id);
-                    }
-                    let liked = hub.liked_ids.contains(&track.id);
-                    if icon_btn(
-                        ui,
-                        "wave_like",
-                        if liked { Icon::HeartFilled } else { Icon::Heart },
-                        Vec2::splat(36.0),
-                        15.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                        Color32::WHITE,
-                        Color32::WHITE,
-                        18.0,
-                    )
-                    .on_hover_text(loc("Like", "Нравится"))
-                    .clicked()
-                    {
-                        hub.toggle_like(track);
-                    }
-                } else {
-                    let from_track = ui
-                        .add_enabled_ui(!snap.wave_loading, |ui| {
-                            icon_btn(
-                                ui,
-                                "wave_from_track",
-                                Icon::Sparkles,
-                                Vec2::splat(36.0),
-                                16.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                                Color32::WHITE,
-                                Color32::WHITE,
-                                18.0,
-                            )
-                        })
-                        .inner
-                        .on_hover_text(loc("Start from this track", "Моя волна из текущего трека"));
-                    if from_track.clicked() {
-                        audio.start_personal_wave(Some(track.id));
                     }
                 }
-            }
-        });
+                let play_r = ui
+                    .add_enabled_ui(!snap.wave_loading, |ui| {
+                        circle_play_btn(
+                            ui,
+                            "my_wave_play",
+                            wave_playing,
+                            60.0,
+                            Color32::from_rgb(246, 246, 248),
+                            Color32::from_rgb(13, 14, 18),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(if wave_playing {
+                        loc("Pause Wave", "Пауза волны")
+                    } else {
+                        loc("Play Wave", "Включить волну")
+                    });
+                if play_r.clicked() {
+                    if snap.personal_wave {
+                        audio.toggle_play_pause();
+                    } else {
+                        audio.start_personal_wave(None);
+                    }
+                }
+                if let Some(track) = snap.current_track.as_ref().filter(|t| !t.is_local()) {
+                    if snap.personal_wave {
+                        let liked = hub.liked_ids.contains(&track.id);
+                        if icon_btn(
+                            ui,
+                            "wave_like",
+                            if liked { Icon::HeartFilled } else { Icon::Heart },
+                            Vec2::splat(36.0),
+                            15.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                            Color32::WHITE,
+                            Color32::WHITE,
+                            18.0,
+                        )
+                        .on_hover_text(loc("Like", "Нравится"))
+                        .clicked()
+                        {
+                            hub.toggle_like(track);
+                        }
+                    } else {
+                        let from_track = ui
+                            .add_enabled_ui(!snap.wave_loading, |ui| {
+                                icon_btn(
+                                    ui,
+                                    "wave_from_track",
+                                    Icon::Sparkles,
+                                    Vec2::splat(36.0),
+                                    16.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                                    Color32::from_rgba_unmultiplied(240, 242, 248, 225),
+                                    Color32::WHITE,
+                                    18.0,
+                                )
+                            })
+                            .inner
+                            .on_hover_text(loc("Start from this track", "Моя волна из текущего трека"));
+                        if from_track.clicked() {
+                            audio.start_personal_wave(Some(track.id));
+                        }
+                    }
+                }
+            },
+        );
+        if snap.wave_loading {
+            ui.add_space(6.0);
+            ui.spinner();
+        }
 
-        ui.add_space(28.0);
+        ui.add_space(24.0);
 
-        // Borderless monochrome frosted glass pills (zero red neon!).
+        // Centered minimal non-button segmented text controls (ZERO bordered pill walls!).
         let mut filter = snap.wave_filter;
         let mut filter_changed = false;
-        let seg_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-        let seg_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
-        let seg_active = Color32::from_rgba_unmultiplied(255, 255, 255, 52);
+        let char_labels: Vec<&str> = rc_core::WaveCharacter::ALL
+            .iter()
+            .map(|c| if is_ru { c.label_ru() } else { c.label_en() })
+            .collect();
+        let mood_labels: Vec<&str> = rc_core::WaveMood::ALL
+            .iter()
+            .map(|m| if is_ru { m.label_ru() } else { m.label_en() })
+            .collect();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for ch in rc_core::WaveCharacter::ALL {
-                let active = filter.character == ch;
-                let lbl = if is_ru { ch.label_ru() } else { ch.label_en() };
+        // Exact measured centering so the segmented bar is pixel-centered on both EN and RU.
+        let seg_w_id = egui::Id::unique("my_wave_seg_measured_w");
+        let measured_w: f32 = ui
+            .ctx()
+            .data(|d| d.get_temp(seg_w_id))
+            .unwrap_or(if is_ru { 580.0 } else { 490.0 });
+        let lead = ((inner.width() - measured_w) * 0.5).max(0.0);
+        let seg_resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if lead > 2.0 && !compact {
+                ui.add_space(lead);
+            }
+            let row_start = ui.cursor().left();
+            for (i, ch) in rc_core::WaveCharacter::ALL.iter().enumerate() {
+                let active = filter.character == *ch;
                 let r = pill_btn(
                     ui,
-                    ("wave_char", ch as u8),
-                    lbl,
+                    ("wave_char", *ch as u8),
+                    char_labels[i],
                     None,
-                    Vec2::new(0.0, 30.0),
-                    if active { seg_active } else { seg_bg },
-                    seg_hover,
-                    if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(235, 236, 242, 200) },
+                    Vec2::new(0.0, 28.0),
+                    if active {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                    if active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(214, 218, 228, 185)
+                    },
                     None,
-                    15.0,
+                    14.0,
                 );
                 if r.clicked() && !active {
-                    filter.character = ch;
+                    filter.character = *ch;
                     filter_changed = true;
                 }
             }
-            ui.add_space(12.0);
-            for mood in rc_core::WaveMood::ALL {
-                let active = filter.mood == mood;
-                let lbl = if is_ru { mood.label_ru() } else { mood.label_en() };
+            let (div_r, _) = ui.allocate_exact_size(Vec2::new(17.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(
+                Rect::from_center_size(div_r.center(), Vec2::new(1.0, 14.0)),
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+            );
+            for (i, mood) in rc_core::WaveMood::ALL.iter().enumerate() {
+                let active = filter.mood == *mood;
                 let r = pill_btn(
                     ui,
-                    ("wave_mood", mood as u8),
-                    lbl,
+                    ("wave_mood", *mood as u8),
+                    mood_labels[i],
                     None,
-                    Vec2::new(0.0, 30.0),
-                    if active { seg_active } else { seg_bg },
-                    seg_hover,
-                    if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(235, 236, 242, 200) },
+                    Vec2::new(0.0, 28.0),
+                    if active {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                    if active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(214, 218, 228, 185)
+                    },
                     None,
-                    15.0,
+                    14.0,
                 );
                 if r.clicked() && !active {
-                    filter.mood = mood;
+                    filter.mood = *mood;
                     filter_changed = true;
                 }
             }
+            (ui.cursor().left() - row_start).max(120.0)
         });
+        let actual_w = seg_resp.inner;
+        if (actual_w - measured_w).abs() > 1.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(seg_w_id, actual_w));
+            ui.ctx().request_repaint();
+        }
 
         if filter_changed {
             audio.set_wave_filter(filter);
@@ -371,42 +462,15 @@ fn render_home_page(
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(txt_bold(tr("home.discover"), 24.0, vis.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if hub.loading_home {
-                        ui.spinner();
-                    }
-                    if ui
-                        .add_enabled_ui(!hub.loading_home, |ui| {
-                            icon_btn(
-                                ui,
-                                "home_refresh",
-                                Icon::Refresh,
-                                Vec2::splat(36.0),
-                                22.0,
-                                Color32::TRANSPARENT,
-                                vis.surface_hover,
-                                vis.text_secondary,
-                                vis.text_primary,
-                                6.0,
-                            )
-                            .on_hover_text(loc("Refresh home shelves", "Обновить подборки"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        hub.refresh_initial_library();
-                    }
-                });
-            });
-            ui.add_space(22.0);
-
+            // Open DIRECTLY into the live edge-to-edge "Моя волна" stage (zero redundant heading!).
             draw_my_wave_banner(ui, hub, audio, snap, vis);
-            ui.add_space(20.0);
 
-            // Yandex Music–inspired 3-column Quick Access Liquid Glass tiles (recent likes / history).
+            Frame::new()
+                .inner_margin(Margin::symmetric(28, 0))
+                .show(ui, |ui| {
+            ui.add_space(12.0);
+
+            // Borderless Yandex Music–inspired 3-column Quick Access tiles (zero wireframe borders!).
             if !vis.is_classic {
                 let quick: Vec<Track> = if !hub.history.is_empty() {
                     hub.history.iter().take(6).cloned().collect()
@@ -416,7 +480,7 @@ fn render_home_page(
                 if !quick.is_empty() {
                     let avail_w = ui.available_width();
                     let cols = if avail_w >= 860.0 { 3 } else if avail_w >= 540.0 { 2 } else { 1 };
-                    let gap = 12.0;
+                    let gap = 14.0;
                     let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
                     let row_h = 64.0;
                     for chunk in quick.chunks(cols) {
@@ -439,21 +503,9 @@ fn render_home_page(
                                         255,
                                         255,
                                         255,
-                                        (16.0 + hov_t * 20.0) as u8,
+                                        (10.0 + hov_t * 16.0) as u8,
                                     );
-                                    let rim = Color32::from_rgba_unmultiplied(
-                                        255,
-                                        255,
-                                        255,
-                                        (26.0 + hov_t * 36.0) as u8,
-                                    );
-                                    p.rect_filled(rect, CornerRadius::same(16), bg);
-                                    p.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(16),
-                                        Stroke::new(1.0, rim),
-                                        egui::StrokeKind::Inside,
-                                    );
+                                    p.rect_filled(rect, CornerRadius::same(14), bg);
                                 }
                                 let inner = rect.shrink(8.0);
                                 let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -747,7 +799,8 @@ fn render_home_page(
                     }
                 }
             }
-            ui.add_space(28.0);
+            ui.add_space(120.0);
+            });
         });
 }
 
@@ -967,7 +1020,7 @@ fn render_feed_page(
                     });
                 }
             }
-            ui.add_space(96.0);
+            ui.add_space(120.0);
         });
 }
 

@@ -317,14 +317,14 @@ impl RustsoundApp {
         let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
         let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
         let mut theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
-        let migrated_v4: bool = storage.get_json("ui_yandex_glass_v2").unwrap_or(false);
+        let migrated_v4: bool = storage.get_json("ui_yandex_glass_v3").unwrap_or(false);
         if !migrated_v4 {
-            // One-time upgrade to the calm unified Yandex Music × Liquid Glass style (and disable
-            // the legacy separate black `linked_player` OS window!).
+            // One-time upgrade to the full-bleed Apple Liquid Glass × Yandex Music layout
+            // (floating top glass tab bar, full-bleed My Wave hero, borderless shelves, overlay player).
             theme.mode = UiMode::CustomGlassStudio;
             theme.studio = crate::theme::CustomStudioConfig::preset_obsidian_arc();
             let _ = storage.set_json("ui_theme_state_v2", &theme);
-            let _ = storage.set_json("ui_yandex_glass_v2", &true);
+            let _ = storage.set_json("ui_yandex_glass_v3", &true);
         }
         theme.studio.sanitize();
         theme.studio.update_amoled_palette();

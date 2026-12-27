@@ -109,27 +109,120 @@ impl RustsoundApp {
             self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
         }
 
-        // 2. Frosted 40px Glass Top Header
-        // True full-bleed living backdrop to y=0: borderless transparent header strip!
-        Panel::top("glass_top_bar")
-            .exact_size(54.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(20, 8)),
-            )
-            .show(root_ui, |ui| {
+        // True full-bleed living backdrop to y=0: floating Apple Liquid Glass header bar!
+        // Content (hero aurora on Home, scrolled album rows on all pages) literally flows beneath it.
+        let top_screen = ctx.content_rect();
+        Area::new(Id::unique("gl_overlay_top_bar"))
+            .order(Order::Foreground)
+            .fixed_pos(top_screen.min)
+            .show(ctx, |ui| {
+                let bar_rect = Rect::from_min_size(
+                    top_screen.min,
+                    Vec2::new(top_screen.width(), 60.0),
+                );
+                // Delicate top-down scrim so bright scrolled art never clashes with white header icons.
+                let mut scrim = egui::Mesh::default();
+                let top_col = Color32::from_rgba_unmultiplied(10, 11, 16, 148);
+                let bot_col = Color32::from_rgba_unmultiplied(10, 11, 16, 0);
+                let s_rect = Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.right(), bar_rect.bottom() + 14.0));
+                scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.left_top(), uv: Pos2::ZERO, color: top_col });
+                scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.right_top(), uv: Pos2::ZERO, color: top_col });
+                scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.right_bottom(), uv: Pos2::ZERO, color: bot_col });
+                scrim.vertices.push(egui::epaint::Vertex { pos: s_rect.left_bottom(), uv: Pos2::ZERO, color: bot_col });
+                scrim.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                ui.painter().add(scrim);
+
+                let inner_bar = bar_rect.shrink2(Vec2::new(24.0, 10.0));
+                ui.allocate_exact_size(bar_rect.size(), Sense::hover());
                 let drag_resp = ui.interact(
-                    ui.max_rect(),
+                    bar_rect,
                     Id::unique("glass_hdr_drag"),
                     Sense::click_and_drag(),
                 );
                 let mut hdr_ctrl_busy = false;
+                let mut hdr_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_bar));
 
-                ui.horizontal_centered(|ui| {
+                // Center floating Apple Liquid Glass tab bar capsule!
+                let nav_items: &[(NavPage, &str)] = &[
+                    (NavPage::Home, loc("Home", "Главная")),
+                    (NavPage::Feed, loc("Feed", "Лента")),
+                    (NavPage::Reels, loc("Reels", "Рилсы")),
+                    (NavPage::Friends, loc("Friends", "Друзья")),
+                    (NavPage::Library, loc("Library", "Медиатека")),
+                    (NavPage::Stats, loc("Stats", "Итоги")),
+                ];
+                if inner_bar.width() >= 900.0 && s.dock_position == DockPos::Top {
+                    let pill_w = 500.0_f32.min(inner_bar.width() - 480.0);
+                    let pill_h = 38.0;
+                    let pill_rect = Rect::from_center_size(
+                        Pos2::new(inner_bar.center().x, inner_bar.center().y),
+                        Vec2::new(pill_w.max(360.0), pill_h),
+                    );
+                    // Soft ambient levitation shadow beneath the floating crystal pill.
+                    hdr_ui.painter().rect_filled(
+                        pill_rect.translate(Vec2::new(0.0, 6.0)).expand(2.0),
+                        CornerRadius::same(21),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 68),
+                    );
+                    let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                        0x00A1_7A0E_0008,
+                        19.0,
+                        accent,
+                        0.32,
+                    );
+                    lp.blur_amount = 0.72;
+                    lp.refraction = 1.35;
+                    lp.dispersion = 0.85;
+                    lp.bevel_px = 18.0;
+                    lp.rim_intensity = 0.90;
+                    crate::gpu_glass::paint_liquid_glass_rect(ctx, hdr_ui.painter(), pill_rect, lp);
+                    let mut nu = hdr_ui.new_child(egui::UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(6.0, 4.0))));
+                    nu.horizontal_centered(|ui| {
+                        let item_w = ui.available_width() / nav_items.len() as f32;
+                        for &(nav, label) in nav_items {
+                            let active = self.hub.page == nav;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(item_w, 30.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let hov_t = ui.ctx().animate_bool_responsive(resp.id, resp.hovered() && !active);
+                            if active {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(15),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                                );
+                            } else if hov_t > 0.02 {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(15),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hov_t) as u8),
+                                );
+                            }
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                if active {
+                                    crate::fonts::font_semibold(12.5)
+                                } else {
+                                    crate::fonts::font_medium(12.5)
+                                },
+                                if active {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgba_unmultiplied(220, 224, 232, 200)
+                                },
+                            );
+                            hdr_ctrl_busy |= resp.hovered() || resp.is_pointer_button_down_on();
+                            if resp.clicked() {
+                                self.hub.navigate_to(nav);
+                            }
+                        }
+                    });
+                }
+
+                hdr_ui.horizontal_centered(|ui| {
                     let (cr, _) = ui.allocate_exact_size(Vec2::new(30.0, 21.0), Sense::hover());
                     draw_brand_logo(ctx, ui.painter(), cr, text_primary);
                     ui.add_space(4.0);
@@ -192,54 +285,35 @@ impl RustsoundApp {
                             });
                     }
 
-                    ui.add_space(14.0);
-                    let sw = (ui.available_width() - 320.0).clamp(180.0, 380.0);
-                    let search_pos = ui.cursor().min;
-                    let search_glass_rect = Rect::from_min_size(search_pos, Vec2::new(sw, 34.0));
-                    if self.glass_gpu_enabled {
-                        let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                            0x00A1_7A0E_0005,
+                    // Keep compact search input cleanly on the left only when the centered pill tab bar isn't covering center.
+                    if inner_bar.width() < 900.0 || s.dock_position != DockPos::Top {
+                        ui.add_space(12.0);
+                        let sw = (ui.available_width() - 300.0).clamp(150.0, 280.0);
+                        let s_out = sc_search_box(
+                            ui,
+                            &mut self.hub.search_query,
+                            &tr("search.placeholder_short"),
+                            sw,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                            text_primary,
+                            text_secondary,
                             17.0,
-                            accent,
-                            0.32,
                         );
-                        lp.bevel_px = 14.0;
-                        lp.rim_intensity = 1.15;
-                        crate::gpu_glass::paint_liquid_glass_rect(
-                            ctx,
-                            ui.painter(),
-                            search_glass_rect,
-                            lp,
-                        );
-                    }
-                    let s_out = sc_search_box(
-                        ui,
-                        &mut self.hub.search_query,
-                        &tr("search.placeholder_short"),
-                        sw,
-                        if self.glass_gpu_enabled {
-                            Color32::TRANSPARENT
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
-                        },
-                        text_primary,
-                        text_secondary,
-                        17.0,
-                    );
-                    hdr_ctrl_busy |= s_out.focused || ui.rect_contains_pointer(s_out.rect);
-                    if s_out.changed {
-                        self.hub.notify_search_edited();
-                        self.hub.search_anchor_rect = Some(s_out.rect);
-                    } else if s_out.focused {
-                        self.hub.search_anchor_rect = Some(s_out.rect);
-                        if !self.hub.recent_searches.is_empty()
-                            || self.hub.search_query.trim().chars().count() >= 2
-                        {
-                            self.hub.show_search_preview = true;
+                        hdr_ctrl_busy |= s_out.focused || ui.rect_contains_pointer(s_out.rect);
+                        if s_out.changed {
+                            self.hub.notify_search_edited();
+                            self.hub.search_anchor_rect = Some(s_out.rect);
+                        } else if s_out.focused {
+                            self.hub.search_anchor_rect = Some(s_out.rect);
+                            if !self.hub.recent_searches.is_empty()
+                                || self.hub.search_query.trim().chars().count() >= 2
+                            {
+                                self.hub.show_search_preview = true;
+                            }
                         }
-                    }
-                    if s_out.submitted {
-                        self.hub.run_search();
+                        if s_out.submitted {
+                            self.hub.run_search();
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -264,6 +338,58 @@ impl RustsoundApp {
                         hdr_ctrl_busy |= mini_r.hovered() || mini_r.is_pointer_button_down_on();
                         if mini_r.clicked() {
                             self.toggle_mini_player(ctx);
+                        }
+
+                        let set_r = icon_btn(
+                            ui,
+                            "gl_settings_top",
+                            Icon::Settings,
+                            Vec2::splat(28.0),
+                            14.0,
+                            if self.hub.page == NavPage::Settings {
+                                surface_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                            surface_hover,
+                            if self.hub.page == NavPage::Settings {
+                                Color32::WHITE
+                            } else {
+                                text_secondary
+                            },
+                            text_primary,
+                            14.0,
+                        )
+                        .on_hover_text(tr("nav.settings"));
+                        hdr_ctrl_busy |= set_r.hovered() || set_r.is_pointer_button_down_on();
+                        if set_r.clicked() {
+                            self.hub.navigate_to(NavPage::Settings);
+                        }
+
+                        let srch_r = icon_btn(
+                            ui,
+                            "gl_search_top",
+                            Icon::Search,
+                            Vec2::splat(28.0),
+                            14.0,
+                            if self.hub.page == NavPage::Search {
+                                surface_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                            surface_hover,
+                            if self.hub.page == NavPage::Search {
+                                Color32::WHITE
+                            } else {
+                                text_secondary
+                            },
+                            text_primary,
+                            14.0,
+                        )
+                        .on_hover_text(tr("nav.search"));
+                        hdr_ctrl_busy |= srch_r.hovered() || srch_r.is_pointer_button_down_on();
+                        if srch_r.clicked() {
+                            self.hub.navigate_to(NavPage::Search);
                         }
 
                         let ed_r = icon_btn(
@@ -330,7 +456,7 @@ impl RustsoundApp {
             });
 
         let bounds = Rect::from_min_max(
-            Pos2::new(ctx.content_rect().left(), ctx.content_rect().top() + 42.0),
+            Pos2::new(ctx.content_rect().left(), ctx.content_rect().top() + 60.0),
             ctx.content_rect().max,
         );
 
@@ -365,98 +491,76 @@ impl RustsoundApp {
 
             match p_cfg.dock {
                 DockEdge::Bottom | DockEdge::Top => {
+                    // Overlay floating Liquid Glass player dock so colorful album covers
+                    // physically SCROLL RIGHT BEHIND the frosted capsule!
+                    let screen = ctx.content_rect();
+                    let cap_w = (screen.width() - 48.0).clamp(540.0, 1140.0);
+                    let cap_h = 74.0_f32;
+                    let bar_radius = 28.0_f32;
                     let is_bottom = p_cfg.dock == DockEdge::Bottom;
-                    let outer_pad_y = capsule_padding_y;
-                    let panel_id = if is_bottom {
-                        "glass_player_dock_b"
+                    let anchor = if is_bottom {
+                        Align2::CENTER_BOTTOM
                     } else {
-                        "glass_player_dock_t"
+                        Align2::CENTER_TOP
                     };
-                    let panel = if is_bottom {
-                        Panel::bottom(panel_id)
-                    } else {
-                        Panel::top(panel_id)
-                    };
-                    panel
-                        .exact_size(desired_h + outer_pad_y * 2.0)
-                        .resizable(false)
-                        .show_separator_line(false)
-                        .frame(Frame::NONE)
-                        .show(root_ui, |ui| {
-                            let full_rect = ui.max_rect();
-                            let avail_w = full_rect.width();
-                            let max_cap_w = (avail_w - 28.0).max(0.0);
-                            let cap_w = if let Some(ext) = p_cfg.custom_extent {
-                                ext.max(520.0).min(max_cap_w)
-                            } else {
-                                max_cap_w.min(1380.0)
-                            };
-                            let cap_x = full_rect.center().x - cap_w * 0.5;
-                            let cap_y = full_rect.top() + outer_pad_y * 0.5;
+                    let offset_y = if is_bottom { -18.0 } else { 66.0 };
+                    Area::new(Id::unique("gl_overlay_player_dock"))
+                        .order(Order::Foreground)
+                        .anchor(anchor, Vec2::new(0.0, offset_y))
+                        .show(ctx, |ui| {
                             let cap_rect = Rect::from_min_size(
-                                Pos2::new(cap_x, cap_y),
-                                Vec2::new(cap_w, desired_h),
+                                ui.cursor().min,
+                                Vec2::new(cap_w, cap_h),
                             );
-                            let centered = true;
-                            let card_shadow = egui::Shadow::NONE;
-                            let bar_radius = 24.0_f32;
-
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
-                                let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
-                                    0x00A1_7A0E_0010,
-                                    bar_radius,
-                                    accent,
-                                    0.40,
-                                );
-                                lp.blur_amount = 0.72;
-                                lp.refraction = 1.65;
-                                lp.dispersion = 1.25;
-                                lp.bevel_px = 26.0;
-                                lp.rim_intensity = 1.35;
-                                crate::gpu_glass::paint_liquid_glass_rect(
-                                    ctx,
-                                    ui.painter(),
-                                    cap_rect,
-                                    lp,
-                                );
-                                let frame_resp = Frame::new()
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(if show_edit { cap_stroke } else { Stroke::NONE })
-                                    .corner_radius(CornerRadius::same(bar_radius as u8))
-                                    .shadow(card_shadow)
-                                    .inner_margin(Margin::symmetric(20, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.set_height(ui.available_height());
-                                        self.draw_yandex_liquid_player_bar(
-                                            ui,
-                                            snap,
-                                            text_primary,
-                                            text_secondary,
-                                            surface_hover,
-                                            accent,
-                                        );
-                                    })
-                                    .response;
-                                self.attach_panel_context_menu(
-                                    &frame_resp,
-                                    PanelKind::Player,
-                                    &mut layout_changed,
-                                );
-                            });
-
-                            self.attach_edge_resize_handles(
-                                ui,
-                                ctx,
-                                PanelKind::Player,
-                                cap_rect,
-                                bounds,
-                                p_cfg.dock,
-                                centered,
+                            // Soft ambient levitation shadow beneath the floating crystal dock.
+                            ui.painter().rect_filled(
+                                cap_rect.translate(Vec2::new(0.0, 10.0)).expand(2.0),
+                                CornerRadius::same((bar_radius + 2.0) as u8),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 92),
+                            );
+                            let mut lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                                0x00A1_7A0E_0010,
+                                bar_radius,
                                 accent,
-                                show_edit,
+                                0.30,
+                            );
+                            lp.blur_amount = 0.78;
+                            lp.refraction = 1.45;
+                            lp.dispersion = 0.88;
+                            lp.bevel_px = 24.0;
+                            lp.rim_intensity = 0.96;
+                            lp.saturation = 1.24;
+                            crate::gpu_glass::paint_liquid_glass_rect(
+                                ctx,
+                                ui.painter(),
+                                cap_rect,
+                                lp,
+                            );
+                            let frame_resp = Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(if show_edit { cap_stroke } else { Stroke::NONE })
+                                .corner_radius(CornerRadius::same(bar_radius as u8))
+                                .inner_margin(Margin::symmetric(20, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width((cap_w - 40.0).max(200.0));
+                                    ui.set_height((cap_h - 16.0).max(40.0));
+                                    self.draw_yandex_liquid_player_bar(
+                                        ui,
+                                        snap,
+                                        text_primary,
+                                        text_secondary,
+                                        surface_hover,
+                                        accent,
+                                    );
+                                })
+                                .response;
+                            self.attach_panel_context_menu(
+                                &frame_resp,
+                                PanelKind::Player,
+                                &mut layout_changed,
                             );
                         });
+                    let _ = (capsule_r, cap_fill, desired_h, capsule_padding_y);
                 }
                 DockEdge::Left | DockEdge::Right => {
                     let is_left = p_cfg.dock == DockEdge::Left;
@@ -607,13 +711,13 @@ impl RustsoundApp {
                             0x00A1_7A0E_0020,
                             22.0,
                             accent,
-                            0.36,
+                            0.34,
                         );
                         lp.blur_amount = 0.72;
-                        lp.refraction = 1.65;
-                        lp.dispersion = 1.15;
-                        lp.bevel_px = 26.0;
-                        lp.rim_intensity = 1.30;
+                        lp.refraction = 1.35;
+                        lp.dispersion = 0.85;
+                        lp.bevel_px = 22.0;
+                        lp.rim_intensity = 0.92;
                         crate::gpu_glass::paint_liquid_glass_rect(
                             ctx,
                             ui.painter(),
@@ -746,6 +850,9 @@ impl RustsoundApp {
                     if response.drag_stopped() {
                         self.save_theme();
                     }
+                }
+                DockPos::Top if ctx.content_rect().width() >= 900.0 => {
+                    // Navigation lives inside the centered floating Apple Liquid Glass tab bar pill in gl_overlay_top_bar.
                 }
                 DockPos::Top | DockPos::Bottom => {
                     let is_top = s.dock_position == DockPos::Top;
@@ -902,14 +1009,20 @@ impl RustsoundApp {
             );
         }
 
-        // 7. Central Content Area
+        // 7. Central Content Area (Home bleeds edge-to-edge straight from y=0 behind the floating glass header!)
         let center_fill = Color32::TRANSPARENT;
+        let center_margin = if self.hub.page == NavPage::Home {
+            Margin::ZERO
+        } else {
+            Margin {
+                left: (gap + 14).min(30),
+                right: (gap + 14).min(30),
+                top: 66,
+                bottom: 0,
+            }
+        };
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(center_fill)
-                    .inner_margin(Margin::symmetric((gap + 8).min(30), 12)),
-            )
+            .frame(Frame::new().fill(center_fill).inner_margin(center_margin))
             .show(root_ui, |ui| {
                 if show_edit {
                     ui.painter().rect_stroke(
