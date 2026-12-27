@@ -45,7 +45,7 @@ pub(super) fn draw_borderless_track_tile(
             let rnd = if vis.is_classic {
                 4.0
             } else {
-                (vis.card_rounding * 0.7).max(6.0)
+                vis.card_rounding.clamp(10.0, 16.0)
             };
             let art_rect = draw_artwork(
                 ui,
@@ -55,6 +55,12 @@ pub(super) fn draw_borderless_track_tile(
                 rnd,
                 vis.wave_accent,
                 is_playing,
+            );
+            ui.painter().rect_stroke(
+                art_rect,
+                CornerRadius::same(rnd as u8),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+                egui::StrokeKind::Inside,
             );
             let resp = ui.interact(
                 art_rect,
@@ -133,7 +139,7 @@ pub(super) fn draw_borderless_track_tile(
                     } else {
                         Icon::Heart
                     },
-                    if liked { SC_ORANGE } else { Color32::WHITE },
+                    if liked { vis.accent } else { Color32::WHITE },
                 );
             }
             let mut handled = false;

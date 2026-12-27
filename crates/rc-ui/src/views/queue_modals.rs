@@ -335,7 +335,7 @@ pub fn render_interactive_queue(
                                         egui::Button::new(txt_med(
                                             short_t,
                                             12.0,
-                                            if is_cur { SC_ORANGE } else { text_primary },
+                                            if is_cur { accent } else { text_primary },
                                         ))
                                         .frame(false),
                                     )
@@ -719,7 +719,7 @@ pub fn render_sleep_timer_popup(
                             )
                         }
                     };
-                    ui.label(txt_reg(status_txt, 11.5, SC_ORANGE));
+                    ui.label(txt_reg(status_txt, 11.5, Color32::from_rgb(245, 245, 247)));
                     ui.add_space(10.0);
 
                     for mins in [15u32, 30, 45, 60] {

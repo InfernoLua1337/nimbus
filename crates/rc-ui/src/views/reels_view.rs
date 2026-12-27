@@ -4,7 +4,6 @@ use crate::icons::Icon;
 use crate::images::ImageStore;
 use crate::kit::{contrast_fg, icon_btn, pill_btn, sc_scrubber};
 use crate::state::DataHub;
-use crate::theme::SC_ORANGE;
 use crate::widgets::{draw_artwork, format_time_secs};
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2,
@@ -30,11 +29,7 @@ pub fn render_reels_page(
         hub.load_reels(false);
     }
 
-    let brand_hi = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
+    let brand_hi = accent;
 
     // Handle Up/Down keyboard navigation inside Reels
     let mut step_delta: i32 = 0;
@@ -404,13 +399,13 @@ pub fn render_reels_page(
                             Vec2::splat(38.0),
                             18.0,
                             if liked {
-                                Color32::from_rgba_unmultiplied(255, 85, 0, 44)
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 36)
                             } else {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                             },
                             Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                            if liked { SC_ORANGE } else { text_primary },
-                            SC_ORANGE,
+                            if liked { brand_hi } else { text_primary },
+                            brand_hi,
                             19.0,
                         )
                         .on_hover_text(loc("Like", "Лайк"))
@@ -444,13 +439,13 @@ pub fn render_reels_page(
                             Vec2::splat(38.0),
                             18.0,
                             if reposted {
-                                Color32::from_rgba_unmultiplied(255, 85, 0, 44)
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 36)
                             } else {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                             },
                             Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                            if reposted { SC_ORANGE } else { text_primary },
-                            SC_ORANGE,
+                            if reposted { brand_hi } else { text_primary },
+                            brand_hi,
                             19.0,
                         )
                         .on_hover_text(loc("Repost", "Репост"))

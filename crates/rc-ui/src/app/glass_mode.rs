@@ -114,26 +114,23 @@ impl RustsoundApp {
         }
 
         // 2. Frosted 40px Glass Top Header
-        let hdr_alpha = match self.glass_layout.background_mode {
-            GlassBackgroundMode::TransparentDesktop => 222,
-            GlassBackgroundMode::AcrylicGlass => 226,
-            GlassBackgroundMode::Wallpaper => 235,
-        };
+        let hdr_alpha = 204u8;
         Panel::top("glass_top_bar")
-            .exact_size(40.0)
+            .exact_size(48.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        s.bg_tint[0],
-                        s.bg_tint[1],
-                        s.bg_tint[2],
-                        hdr_alpha,
-                    ))
+                    .fill(Color32::from_rgba_unmultiplied(14, 15, 19, hdr_alpha))
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(18, 0)),
             )
             .show(root_ui, |ui| {
+                let top_rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [top_rect.left_bottom(), top_rect.right_bottom()],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                );
                 let drag_resp = ui.interact(
                     ui.max_rect(),
                     Id::unique("glass_hdr_drag"),
@@ -205,16 +202,16 @@ impl RustsoundApp {
                     }
 
                     ui.add_space(14.0);
-                    let sw = (ui.available_width() - 410.0).clamp(130.0, 300.0);
+                    let sw = (ui.available_width() - 320.0).clamp(160.0, 340.0);
                     let s_out = sc_search_box(
                         ui,
                         &mut self.hub.search_query,
                         &tr("search.placeholder_short"),
                         sw,
-                        surface_btn,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
                         text_primary,
                         text_secondary,
-                        8.0,
+                        17.0,
                     );
                     hdr_ctrl_busy |= s_out.focused || ui.rect_contains_pointer(s_out.rect);
                     if s_out.changed {
@@ -617,7 +614,7 @@ impl RustsoundApp {
 
         // 5. Glass Navigation Dock (Left / IconsOnlyLeft / Right / Top / Bottom — draggable in Edit Mode!)
         let sidebar_inset = s.sidebar_inset.clamp(0.0, 22.0) as i8;
-        let dock_radius = s.card_rounding.clamp(8.0, 12.0) as u8;
+        let _dock_radius = s.card_rounding.clamp(12.0, 18.0) as u8;
         if self.active_nav_drag.is_none() {
             match s.dock_position {
                 DockPos::Left | DockPos::IconsOnlyLeft => {
@@ -639,9 +636,12 @@ impl RustsoundApp {
                     .frame(Frame::NONE)
                     .show(root_ui, |ui| {
                         let rail_rect = ui.max_rect();
-                        let _ = rail_rect;
+                        ui.painter().line_segment(
+                            [rail_rect.right_top(), rail_rect.right_bottom()],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                        );
                         let resp = Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(10, 10, 12, 232))
+                            .fill(Color32::from_rgba_unmultiplied(15, 16, 20, 210))
                             .stroke(if show_edit {
                                 edit_stroke
                             } else {

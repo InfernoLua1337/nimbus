@@ -4,7 +4,6 @@ use crate::icons::Icon;
 use crate::images::ImageStore;
 use crate::kit::{contrast_fg, icon_btn, pill_btn};
 use crate::state::DataHub;
-use crate::theme::SC_ORANGE;
 use crate::widgets::{draw_artwork, format_time_ms};
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui, Vec2};
 use rc_audio::AudioEngine;
@@ -26,11 +25,7 @@ pub fn render_friends_page(
 ) {
     let tab_id = ui.scope_id().with("friends_tab_idx");
     let mut tab_idx: usize = ui.data(|d| d.get_temp(tab_id).unwrap_or(0));
-    let brand_hi = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
+    let brand_hi = accent;
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {

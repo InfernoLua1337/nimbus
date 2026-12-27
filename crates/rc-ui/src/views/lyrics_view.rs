@@ -273,11 +273,7 @@ pub fn render_lyrics_panel(
         ui.add_space(8.0);
     }
 
-    let glow_col = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
+    let glow_col = accent;
 
     if loading {
         ui.vertical_centered(|ui| {
@@ -745,11 +741,7 @@ fn draw_whisper_controls(
     }
 
     let mut act = LyricsUiAction::None;
-    let bg = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
+    let bg = accent;
     let Some(error) = &whisper.error else {
         return act;
     };
@@ -1097,7 +1089,7 @@ pub fn render_zen_fullscreen(
                                     prog,
                                     snap.buffered_fraction,
                                     bar_w,
-                                    if accent == Color32::WHITE { SC_ORANGE } else { accent },
+                                    accent,
                                 ) {
                                     audio.seek_fraction(sf);
                                 }

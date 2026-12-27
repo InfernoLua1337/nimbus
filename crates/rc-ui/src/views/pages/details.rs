@@ -370,7 +370,7 @@ pub(super) fn render_track_hero_page(
                             },
                             Some(Icon::Repost),
                             Vec2::new(104.0, 30.0),
-                            if reposted { SC_ORANGE } else { vis.surface_btn },
+                            if reposted { vis.accent } else { vis.surface_btn },
                             vis.surface_hover,
                             if reposted {
                                 Color32::WHITE

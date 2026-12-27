@@ -2,7 +2,6 @@ use crate::fonts::{font_bold, font_medium, txt_bold, txt_med, txt_reg};
 use crate::i18n::{is_russian, loc, tr};
 use crate::icons::Icon;
 use crate::kit::{contrast_fg, pill_btn};
-use crate::theme::SC_ORANGE;
 use egui::{Color32, CornerRadius, Frame, Margin, ScrollArea, Stroke, Ui, Vec2};
 use image::{Rgba, RgbaImage};
 use rc_core::{StatsPeriod, StatsSummary, Storage, compute_stats};
@@ -105,11 +104,7 @@ pub fn render_stats_page(
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
     // Строгая фирменная палитра: белый + фирменный оранжевый (или пользовательский акцент, если кастомный)
-    let brand_hi = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
+    let brand_hi = accent;
 
     ScrollArea::vertical()
         .id_salt("stats_wrapped_scroll")

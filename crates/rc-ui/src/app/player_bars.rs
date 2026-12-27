@@ -216,8 +216,8 @@ impl RustsoundApp {
                         13.5,
                         Color32::TRANSPARENT,
                         hover_bg,
-                        if liked { SC_ORANGE } else { text_secondary },
-                        if liked { SC_ORANGE } else { text_primary },
+                        if liked { scrubber_accent } else { text_secondary },
+                        if liked { scrubber_accent } else { text_primary },
                         6.0,
                     )
                     .clicked()
@@ -276,7 +276,7 @@ impl RustsoundApp {
         text_primary: Color32,
         text_secondary: Color32,
         surface_btn: Color32,
-        surface_hover: Color32,
+        _surface_hover: Color32,
         btn_round: f32,
     ) {
         let row_height = self.theme.studio.sidebar_row_height.clamp(30.0, 48.0);
@@ -335,13 +335,11 @@ impl RustsoundApp {
                 Pos2::new(target_rect.left(), final_y),
                 Vec2::new(target_rect.width(), final_h),
             );
-            let cr = CornerRadius::same(btn_round as u8);
-            ui.painter().rect_filled(pill_rect, cr, crate::kit::lerp_color(surface_hover, accent, 0.18));
-            ui.painter().rect_stroke(
+            let cr = CornerRadius::same(14);
+            ui.painter().rect_filled(
                 pill_rect,
                 cr,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                egui::StrokeKind::Inside,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             );
         }
 
@@ -830,8 +828,8 @@ impl RustsoundApp {
                         14.0,
                         Color32::TRANSPARENT,
                         hover_bg,
-                        if liked { SC_ORANGE } else { text_secondary },
-                        if liked { SC_ORANGE } else { text_primary },
+                        if liked { scrubber_accent } else { text_secondary },
+                        if liked { scrubber_accent } else { text_primary },
                         6.0,
                     )
                     .clicked()
