@@ -620,6 +620,7 @@ pub fn render_settings_view(
                             ui,
                             &mut theme.studio.font_preset,
                             &[
+                                (crate::theme::FontPreset::GolosText, "Golos Text"),
                                 (crate::theme::FontPreset::Inter, "Inter"),
                                 (crate::theme::FontPreset::Manrope, "Manrope"),
                                 (crate::theme::FontPreset::Onest, "Onest"),

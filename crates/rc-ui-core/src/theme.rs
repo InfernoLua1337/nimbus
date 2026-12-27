@@ -9,8 +9,10 @@ use std::io::{Read, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum FontPreset {
-    /// Inter (4 веса — максимально близок к Söhne на сайте SoundCloud)
+    /// Golos Text (4 веса — эталонная резкая кириллица для интерфейсов)
     #[default]
+    GolosText,
+    /// Inter (4 веса — максимально близок к Söhne на сайте SoundCloud)
     Inter,
     /// Manrope (мягкий современный геометрический гротеск)
     Manrope,
@@ -31,6 +33,7 @@ impl FontPreset {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::GolosText => "Golos Text",
             Self::Inter => "Inter (SoundCloud)",
             Self::Manrope => "Manrope",
             Self::Onest => "Onest",
@@ -300,7 +303,7 @@ impl CustomStudioConfig {
             button_rounding: 12.0,
             panel_gap: 16.0,
             card_density: CardDensity::Grid,
-            font_preset: FontPreset::Inter,
+            font_preset: FontPreset::GolosText,
             font_scale: 1.0,
             custom_font_path: None,
             wave_style: WaveStyle::ClassicBars,

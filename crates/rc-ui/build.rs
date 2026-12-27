@@ -15,6 +15,10 @@ fn main() {
         "Onest-Regular.ttf",
         "Onest-SemiBold.ttf",
         "Onest-Bold.ttf",
+        "GolosText-Regular.ttf",
+        "GolosText-Medium.ttf",
+        "GolosText-SemiBold.ttf",
+        "GolosText-Bold.ttf",
     ] {
         let data = match fs::read(fonts.join(name)) {
             Ok(data) => data,

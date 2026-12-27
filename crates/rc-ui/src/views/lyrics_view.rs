@@ -79,15 +79,20 @@ pub fn render_lyrics_panel(
         }
     }
 
+    let is_light_l = ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("rc_is_light_theme"))).unwrap_or(false) && !compact;
+    let lyr_fg = if is_light_l { Color32::from_rgb(18, 22, 32) } else { Color32::WHITE };
+    let lyr_sub = if is_light_l { Color32::from_rgb(88, 96, 114) } else { Color32::from_rgb(165, 170, 184) };
+    let lyr_card_fill = if is_light_l { Color32::from_rgba_unmultiplied(15, 23, 42, 10) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 10) };
+    let lyr_card_stroke = if is_light_l { Color32::from_rgba_unmultiplied(15, 23, 42, 20) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 22) };
     if !compact {
         ui.horizontal(|ui| {
-            ui.label(txt_bold(loc("Lyrics", "Текст песни"), 22.0, Color32::WHITE));
+            ui.label(txt_bold(loc("Lyrics", "Текст песни"), 22.0, lyr_fg));
             ui.add_space(10.0);
             ui.add(
                 egui::Label::new(txt_reg(
                     format!("{} — {}", track.user.display_name(), track.title),
                     13.0,
-                    Color32::from_rgb(165, 170, 184),
+                    lyr_sub,
                 ))
                 .truncate(),
             );
@@ -96,8 +101,8 @@ pub fn render_lyrics_panel(
         // Clean Track Identifier + Version Switcher (zero AI/Whisper labels anywhere!)
         ui.add_space(8.0);
         Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+            .fill(lyr_card_fill)
+            .stroke(Stroke::new(1.0, lyr_card_stroke))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
@@ -414,13 +419,20 @@ pub fn render_lyrics_panel(
                     let card_alpha = (13.0 * act_t).round() as u8;
                     let stroke_alpha = (24.0 * act_t).round() as u8;
 
+                    let active_bg = if is_light_l {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, (16.0 * act_t).round() as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, card_alpha)
+                    };
+                    let active_st = if is_light_l {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, (28.0 * act_t).round() as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)
+                    };
                     let resp = Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, card_alpha))
+                        .fill(active_bg)
                         .stroke(if stroke_alpha > 0 {
-                            Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
-                            )
+                            Stroke::new(1.0, active_st)
                         } else {
                             Stroke::NONE
                         })
@@ -433,12 +445,18 @@ pub fn render_lyrics_panel(
                                     &line.text,
                                     font_sz,
                                     fills,
-                                    Color32::WHITE,
-                                    glow_col,
+                                    lyr_fg,
+                                    if is_light_l { lyr_sub } else { glow_col },
                                 );
                                 ui.add(egui::Label::new(job).wrap().selectable(false));
                             } else {
-                                let color = if is_past {
+                                let color = if is_light_l {
+                                    if is_past {
+                                        Color32::from_rgba_unmultiplied(20, 26, 40, 96)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(20, 26, 40, 168)
+                                    }
+                                } else if is_past {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 78)
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 142)

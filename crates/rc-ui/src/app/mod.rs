@@ -399,6 +399,11 @@ impl RustsoundApp {
         theme.saved_presets = crate::theme::CustomStudioConfig::all_builtin_presets();
         theme.studio.sanitize();
         theme.studio.widgets.show_ambient_glow = true;
+        if !storage.get_json::<bool>("ui_golos_default_v1").unwrap_or(false) {
+            theme.studio.font_preset = FontPreset::GolosText;
+            let _ = storage.set_json("ui_golos_default_v1", &true);
+            let _ = storage.set_json("ui_theme_state_v2", &theme);
+        }
         let discord_enabled: bool = storage.get_json("discord_rpc").unwrap_or(true);
         let language: LanguageSetting = storage.get_json("ui_language_v1").unwrap_or_default();
         let lang_dir = storage.paths().root.join("lang");

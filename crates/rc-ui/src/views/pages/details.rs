@@ -907,17 +907,181 @@ pub(super) fn render_artist_page(
                 });
             });
 
-            ui.add_space(22.0);
-            if !artist.top_tracks.is_empty() {
-                ui.label(txt_bold("Популярные треки", 18.0, vis.text_primary));
-                ui.add_space(12.0);
-                draw_track_collection(ui, &artist.top_tracks, hub, audio, snap, images, vis);
-                ui.add_space(22.0);
+            ui.add_space(20.0);
+            // Structured profile sections: Uploaded vs Playlists vs Likes vs Reposts vs Friends!
+            let is_me_prof = matches!(&hub.auth, crate::state::AuthPhase::Authenticated(me) if me.id == artist.profile.id);
+            let tab_id = egui::Id::unique(("profile_section_tab", artist.profile.id));
+            let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0);
+            let labels: Vec<&str> = if is_me_prof {
+                vec![
+                    loc("Uploaded", "Выложено"),
+                    loc("Playlists", "Плейлисты"),
+                    loc("Likes", "Лайки"),
+                    loc("Reposts", "Репосты"),
+                    loc("Friends", "Друзья"),
+                ]
+            } else {
+                vec![
+                    loc("Uploaded", "Выложено"),
+                    loc("Playlists", "Плейлисты"),
+                ]
+            };
+            if active_tab >= labels.len() {
+                active_tab = 0;
             }
-            if !artist.playlists.is_empty() {
-                ui.label(txt_bold("Плейлисты и альбомы", 18.0, vis.text_primary));
-                ui.add_space(12.0);
-                draw_borderless_playlist_row(ui, 888, &artist.playlists, hub, images, vis);
+            let bar_w = if is_me_prof {
+                (ui.available_width()).clamp(320.0, 560.0)
+            } else {
+                260.0
+            };
+            let is_light_p = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_is_light_theme")))
+                .unwrap_or(false);
+            let bar_r = ui.allocate_exact_size(Vec2::new(bar_w, 36.0), Sense::hover()).0;
+            ui.painter().rect_filled(
+                bar_r,
+                CornerRadius::same(18),
+                if is_light_p {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 16)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                },
+            );
+            let (clicked_tab, _) = crate::kit::liquid_sliding_pill_bar(
+                ui,
+                ("prof_tabs_slide", artist.profile.id),
+                bar_r.shrink2(Vec2::new(3.0, 3.0)),
+                &labels,
+                Some(active_tab),
+                13.0,
+                if is_light_p {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 232)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                },
+                vis.text_primary,
+                vis.text_secondary,
+                !hub.prefs.performance_profile.is_lite(),
+            );
+            if let Some(ci) = clicked_tab {
+                active_tab = ci;
+                ui.ctx().data_mut(|d| d.insert_temp(tab_id, active_tab));
+            }
+            ui.add_space(16.0);
+
+            match active_tab {
+                0 => {
+                    if !artist.top_tracks.is_empty() {
+                        draw_track_collection(ui, &artist.top_tracks, hub, audio, snap, images, vis);
+                    } else {
+                        ui.label(txt_reg(
+                            loc("No uploaded tracks yet", "Выложенных треков пока нет"),
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    }
+                }
+                1 => {
+                    let pls: Vec<rc_core::Playlist> = if is_me_prof && artist.playlists.is_empty() {
+                        hub.playlists.clone()
+                    } else {
+                        artist.playlists.clone()
+                    };
+                    if !pls.is_empty() {
+                        draw_borderless_playlist_row(ui, 888, &pls, hub, images, vis);
+                    } else {
+                        ui.label(txt_reg(
+                            loc("No playlists yet", "Плейлистов пока нет"),
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    }
+                }
+                2 if is_me_prof => {
+                    if !hub.likes.is_empty() {
+                        let likes_copy = hub.likes.clone();
+                        draw_track_collection(ui, &likes_copy, hub, audio, snap, images, vis);
+                    } else {
+                        ui.label(txt_reg(
+                            loc("No liked tracks yet", "Лайкнутых треков пока нет"),
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    }
+                }
+                3 if is_me_prof => {
+                    let mut seen = std::collections::HashSet::new();
+                    let reposts: Vec<rc_core::Track> = hub
+                        .likes
+                        .iter()
+                        .chain(hub.history.iter())
+                        .chain(hub.reels_tracks.iter())
+                        .filter(|t| hub.reposted_ids.contains(&t.id) && seen.insert(t.id))
+                        .cloned()
+                        .collect();
+                    if !reposts.is_empty() {
+                        draw_track_collection(ui, &reposts, hub, audio, snap, images, vis);
+                    } else {
+                        ui.label(txt_reg(
+                            loc("No reposts yet", "Репостов пока нет"),
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    }
+                }
+                4 if is_me_prof => {
+                    let mut seen_u = std::collections::HashSet::new();
+                    let friends: Vec<_> = hub
+                        .friend_activity
+                        .iter()
+                        .map(|t| t.user.clone())
+                        .filter(|u| u.id != 0 && seen_u.insert(u.id))
+                        .collect();
+                    if !friends.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+                            for u in friends {
+                                let card = Frame::new()
+                                    .fill(vis.surface_btn)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            crate::widgets::draw_artwork(
+                                                ui,
+                                                images,
+                                                u.avatar_hq().as_deref(),
+                                                40.0,
+                                                20.0,
+                                                vis.accent,
+                                                false,
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.label(txt_semi(u.display_name(), 13.0, vis.text_primary));
+                                        });
+                                    });
+                                let clk = ui
+                                    .interact(
+                                        card.response.rect,
+                                        egui::Id::unique(("prof_friend", u.id)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if clk.clicked() {
+                                    hub.open_artist(u.id);
+                                }
+                            }
+                        });
+                    } else {
+                        ui.label(txt_reg(
+                            loc("No friends activity yet — open Friends tab to load", "Пока нет данных о друзьях — открой вкладку «Друзья»"),
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    }
+                }
+                _ => {}
             }
             ui.add_space(120.0);
         });

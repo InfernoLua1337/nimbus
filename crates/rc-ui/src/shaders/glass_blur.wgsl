@@ -106,11 +106,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color: vec3<f32>;
     if (is_light) {
         color = mix(vec3<f32>(0.915, 0.928, 0.956), vec3<f32>(0.972, 0.976, 0.988), clamp(1.0 - uv.y * 0.8, 0.0, 1.0));
-        color = mix(color, vec3<f32>(0.80, 0.84, 0.92), lobe1 * (0.38 + music_pulse * 0.12));
-        color = mix(color, vec3<f32>(0.86, 0.84, 0.92), lobe2 * 0.34);
-        color = mix(color, vec3<f32>(0.82, 0.88, 0.92), lobe3 * 0.28);
-        color += vec3<f32>(1.0) * (silk * (0.10 + music_pulse * 0.08));
-        color += vec3<f32>(0.72, 0.78, 0.92) * (ptr_glow * 0.055);
+        color = mix(color, vec3<f32>(0.78, 0.83, 0.93), lobe1 * (0.42 + music_pulse * 0.14));
+        color = mix(color, vec3<f32>(0.85, 0.82, 0.93), lobe2 * 0.36);
+        color = mix(color, vec3<f32>(0.80, 0.88, 0.93), lobe3 * 0.30);
+        color += vec3<f32>(1.0) * (silk * (0.12 + music_pulse * 0.10));
+        // Visible crisp cool-slate halo around cursor on Light theme
+        color = mix(color, vec3<f32>(0.62, 0.70, 0.88), ptr_glow * 0.24);
     } else {
         // Sleek deep charcoal-graphite obsidian palette (Apple Music Dark / Linear feel)
         color = mix(vec3<f32>(0.032, 0.034, 0.044), vec3<f32>(0.056, 0.060, 0.078), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
@@ -126,11 +127,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.bg_tint.a > 0.005) {
         let ca = clamp(u.bg_tint.a, 0.0, 1.0);
         let luma_c = dot(u.bg_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
-        let rich = mix(vec3<f32>(luma_c), u.bg_tint.rgb, 0.85);
-        let cover_bloom = lobe1 * 0.55 + lobe2 * 0.35 + 0.18;
+        let rich = mix(vec3<f32>(luma_c), u.bg_tint.rgb, 0.90);
+        let cover_bloom = lobe1 * 0.55 + lobe2 * 0.35 + 0.20;
         if (is_light) {
-            let pastel = mix(vec3<f32>(0.94), rich, 0.38);
-            color = mix(color, pastel, ca * cover_bloom * 0.26);
+            let pastel = mix(vec3<f32>(0.88), rich, 0.62);
+            color = mix(color, pastel, ca * cover_bloom * 0.44);
         } else {
             color += rich * (ca * cover_bloom * 0.19);
         }

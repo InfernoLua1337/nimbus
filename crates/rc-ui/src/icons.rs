@@ -188,6 +188,26 @@ fn wordmark_char_color(_idx: usize, alpha_mul: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, a)
 }
 
+/// Builds an egui `LayoutJob` for the `Nimbus` wordmark with explicit adaptive tint (works on Light & Dark!).
+pub fn nimbus_wordmark_job_tinted(
+    font_size: f32,
+    color: Color32,
+    uppercase: bool,
+) -> egui::text::LayoutJob {
+    let text = if uppercase { "NIMBUS" } else { "Nimbus" };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: crate::fonts::font_bold(font_size),
+            color,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 /// Builds an egui `LayoutJob` for the `Nimbus` wordmark,
 /// with optional left-to-right sweep reveal (`sweep_progress: 0.0..=1.0`).
 pub fn rustsound_wordmark_job(

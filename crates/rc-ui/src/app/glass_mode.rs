@@ -251,7 +251,7 @@ impl RustsoundApp {
                     let (cr, _) = ui.allocate_exact_size(Vec2::new(30.0, 21.0), Sense::hover());
                     draw_brand_logo(ctx, ui.painter(), cr, text_primary);
                     ui.add_space(4.0);
-                    ui.label(rustsound_wordmark_job(14.0, 1.0, 1.0, false));
+                    ui.label(crate::icons::nimbus_wordmark_job_tinted(14.0, text_primary, false));
                     ui.add_space(12.0);
 
                     // Dedicated floating Liquid Glass Back / Forward navigation capsule (crisp & visible!)
@@ -597,10 +597,10 @@ impl RustsoundApp {
 
         let dragging_kind = self.active_panel_drag.as_ref().map(|d| d.kind);
 
-        // 3. Player Capsule / Bar (skipped inside main window when detached into its own OS viewport)
+        // 3. Player Capsule / Bar (ALWAYS stays visible inside main window when Dynamic Island is on!)
         if p_cfg.visible
             && !self.linked_player_visible
-            && !p_cfg.detached
+            && (!p_cfg.detached || p_cfg.dynamic_island)
             && p_cfg.dock != DockEdge::Free
             && dragging_kind != Some(PanelKind::Player)
         {
@@ -1396,33 +1396,52 @@ impl RustsoundApp {
                                                         .iter()
                                                         .rposition(|l| l.time_secs <= pos)
                                                         .unwrap_or(0);
-                                                    let start = cur_idx.saturating_sub(1);
-                                                    let end = (start + 4).min(tl.synced.len());
-                                                    for (li, line) in tl.synced[start..end].iter().enumerate() {
-                                                        let abs_i = start + li;
-                                                        let is_cur = abs_i == cur_idx;
-                                                        let col = if is_cur {
-                                                            text_primary
-                                                        } else {
-                                                            Color32::from_rgba_unmultiplied(
-                                                                text_primary.r(),
-                                                                text_primary.g(),
-                                                                text_primary.b(),
-                                                                128,
-                                                            )
-                                                        };
-                                                        let txt_l = if line.text.trim().is_empty() { "♪" } else { line.text.as_str() };
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                if is_cur {
-                                                                    txt_bold(txt_l, 14.0, col)
-                                                                } else {
-                                                                    txt_med(txt_l, 13.0, col)
-                                                                },
-                                                            )
-                                                            .wrap(),
+                                                    // Smoothly animated continuous scroll & fade between lines!
+                                                    let line_h = 34.0_f32;
+                                                    let anim_id = Id::unique("np_side_lyr_scroll_idx");
+                                                    let prev_idx = ui.ctx().data(|d| d.get_temp::<f32>(anim_id)).unwrap_or(cur_idx as f32);
+                                                    let dt_l = ui.ctx().input(|i| i.unstable_dt).clamp(0.001, 0.05);
+                                                    let smooth_idx = prev_idx + (cur_idx as f32 - prev_idx) * (1.0 - (-dt_l * 7.5).exp());
+                                                    if (smooth_idx - cur_idx as f32).abs() > 0.005 {
+                                                        crate::anim::request_paced_repaint(ui.ctx());
+                                                    }
+                                                    ui.ctx().data_mut(|d| d.insert_temp(anim_id, smooth_idx));
+
+                                                    let view_h = 128.0_f32;
+                                                    let (vr, _) = ui.allocate_exact_size(
+                                                        Vec2::new(ui.available_width(), view_h),
+                                                        Sense::hover(),
+                                                    );
+                                                    let vp = ui.painter_at(vr);
+                                                    let start = cur_idx.saturating_sub(2);
+                                                    let end = (cur_idx + 4).min(tl.synced.len());
+                                                    for (abs_i, line) in tl.synced.iter().enumerate().take(end).skip(start) {
+                                                        let dist = (abs_i as f32 - smooth_idx).abs();
+                                                        let y_off = (abs_i as f32 - smooth_idx) * line_h + view_h * 0.36;
+                                                        let alpha_f = (1.0 - dist * 0.42).clamp(0.18, 1.0);
+                                                        let col = Color32::from_rgba_unmultiplied(
+                                                            text_primary.r(),
+                                                            text_primary.g(),
+                                                            text_primary.b(),
+                                                            (255.0 * alpha_f) as u8,
                                                         );
-                                                        ui.add_space(4.0);
+                                                        let txt_l = if line.text.trim().is_empty() { "♪" } else { line.text.as_str() };
+                                                        let f_id = if dist < 0.45 {
+                                                            crate::fonts::font_bold(14.0)
+                                                        } else {
+                                                            crate::fonts::font_medium(13.0)
+                                                        };
+                                                        let galley = vp.layout(
+                                                            txt_l.to_string(),
+                                                            f_id,
+                                                            col,
+                                                            vr.width(),
+                                                        );
+                                                        vp.galley(
+                                                            Pos2::new(vr.left(), vr.top() + y_off),
+                                                            galley,
+                                                            Color32::WHITE,
+                                                        );
                                                     }
                                                 } else if let Some(ref plain) = tl.plain && !plain.is_empty() {
                                                     for line in plain.lines().filter(|l| !l.trim().is_empty()).take(4) {

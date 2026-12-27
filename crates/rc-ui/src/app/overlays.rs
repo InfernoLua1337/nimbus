@@ -53,27 +53,54 @@ impl RustsoundApp {
         let lyrics_t = self.anims.value(AnimSlot::LyricsDrawer, if self.lyrics_open { 1.0 } else { 0.0 });
         if (self.lyrics_open || lyrics_t > 0.01) && !self.mini_mode && !self.zen_mode {
             let snap_lyr = self.audio.snapshot();
+            let hydrated_lyr: Option<rc_core::Track> = snap_lyr.current_track.as_ref().map(|tr_raw| {
+                if tr_raw.title.trim().is_empty() || tr_raw.user.username.trim().is_empty() {
+                    self.hub
+                        .likes
+                        .iter()
+                        .chain(self.hub.history.iter())
+                        .chain(self.hub.reels_tracks.iter())
+                        .find(|c| c.id == tr_raw.id)
+                        .cloned()
+                        .or_else(|| {
+                            ctx.data(|d| {
+                                d.get_temp::<std::collections::HashMap<u64, rc_core::Track>>(
+                                    Id::unique("rc_hydrated_tracks"),
+                                )
+                                .and_then(|m| m.get(&tr_raw.id).cloned())
+                            })
+                        })
+                        .unwrap_or_else(|| tr_raw.clone())
+                } else {
+                    tr_raw.clone()
+                }
+            });
+            let mut snap_lyr_view = snap_lyr.clone();
+            snap_lyr_view.current_track = hydrated_lyr.clone();
             if self.lyrics_open
-                && let Some(ref trk) = snap_lyr.current_track
+                && let Some(ref trk) = hydrated_lyr
             {
                 self.hub.ensure_lyrics_for_track(trk, false);
             }
+            let is_light_lyr = self.theme.classic_variant == crate::theme::ClassicVariant::Light
+                && self.theme.mode == crate::theme::UiMode::CustomGlassStudio;
             let w = (screen.width() - 48.0).min(680.0);
             let h = (screen.height() - 150.0).clamp(320.0, 580.0);
             let slide_y = (1.0 - lyrics_t) * 36.0;
             let mut lyr_action = LyricsUiAction::None;
-            // Crisp dim scrim behind Lyrics so covers underneath never distract or blur text!
+            // Adaptive subtle dim scrim matching active theme (no pitch-black wash on Light mode!)
             Area::new(Id::unique("rc_lyrics_scrim"))
                 .order(Order::Foreground)
                 .interactable(self.lyrics_open)
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let (sr, sresp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                    ui.painter().rect_filled(
-                        sr,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(5, 7, 12, (168.0 * lyrics_t.clamp(0.0, 1.0)) as u8),
-                    );
+                    let scrim_col = if is_light_lyr {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, (58.0 * lyrics_t.clamp(0.0, 1.0)) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(5, 7, 12, (148.0 * lyrics_t.clamp(0.0, 1.0)) as u8)
+                    };
+                    ui.painter().rect_filled(sr, CornerRadius::ZERO, scrim_col);
                     if self.lyrics_open && sresp.clicked() {
                         self.lyrics_open = false;
                     }
@@ -91,18 +118,24 @@ impl RustsoundApp {
                         offset: [0, 18],
                         blur: 40,
                         spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * lyrics_t) as u8),
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (if is_light_lyr { 52.0 } else { 150.0 } * lyrics_t) as u8),
                     }.as_shape(lyr_rect, CornerRadius::same(20)));
-                    // Rich opaque frosted obsidian slab — razor-sharp typography, zero cover bleed!
-                    ui.painter().rect_filled(
-                        lyr_rect,
-                        CornerRadius::same(20),
-                        Color32::from_rgba_unmultiplied(12, 14, 20, (236.0 * lyrics_t) as u8),
-                    );
+                    // Adaptive opaque frosted panel — crisp on BOTH New Dark and New Light!
+                    let panel_fill = if is_light_lyr {
+                        Color32::from_rgba_unmultiplied(247, 249, 253, (244.0 * lyrics_t) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(12, 14, 20, (238.0 * lyrics_t) as u8)
+                    };
+                    let panel_rim = if is_light_lyr {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    };
+                    ui.painter().rect_filled(lyr_rect, CornerRadius::same(20), panel_fill);
                     ui.painter().rect_stroke(
                         lyr_rect,
                         CornerRadius::same(20),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        Stroke::new(1.0, panel_rim),
                         egui::StrokeKind::Inside,
                     );
                     Frame::new()
@@ -120,9 +153,9 @@ impl RustsoundApp {
                                         Vec2::splat(26.0),
                                         13.0,
                                         Color32::TRANSPARENT,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                                        Color32::from_rgb(165, 170, 184),
-                                        Color32::WHITE,
+                                        if is_light_lyr { Color32::from_rgba_unmultiplied(15, 23, 42, 18) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 24) },
+                                        if is_light_lyr { Color32::from_rgb(72, 82, 102) } else { Color32::from_rgb(165, 170, 184) },
+                                        if is_light_lyr { Color32::from_rgb(18, 22, 32) } else { Color32::WHITE },
                                         6.0,
                                     )
                                     .clicked()
@@ -156,7 +189,7 @@ impl RustsoundApp {
                             };
                             lyr_action = render_lyrics_panel(
                                 ui,
-                                &snap_lyr,
+                                &snap_lyr_view,
                                 &self.audio,
                                 self.hub.current_lyrics.as_ref(),
                                 self.hub.lyrics_loading,
@@ -183,41 +216,64 @@ impl RustsoundApp {
         render_close_confirm_modal(ctx, &mut self.close_ask_open, &self.audio);
 
         if !self.hub.toasts.is_empty() {
+            let is_light_t = self.theme.classic_variant == crate::theme::ClassicVariant::Light
+                && self.theme.mode == crate::theme::UiMode::CustomGlassStudio;
+            // Sleek centered pill above bottom player bar (never covers "Сейчас играет" header!).
             Area::new(Id::unique("rc_toasts"))
                 .order(Order::Tooltip)
                 .interactable(false)
-                .default_width(340.0)
-                .anchor(Align2::RIGHT_TOP, Vec2::new(-20.0, 64.0))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -96.0))
                 .show(ctx, |ui| {
-                    ui.set_max_width(390.0);
-                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                        for toast in &self.hub.toasts {
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        for toast in self.hub.toasts.iter().rev().take(2) {
                             let age = toast.created.elapsed().as_secs_f32();
-                            let entry = (toast.entered.elapsed().as_secs_f32() / 0.2).clamp(0.0, 1.0);
-                            let exit = ((4.0 - age) / 0.28).clamp(0.0, 1.0);
+                            let entry = (toast.entered.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                            let exit = ((3.0 - age) / 0.28).clamp(0.0, 1.0);
                             let opacity = (entry * entry * (3.0 - 2.0 * entry)) * exit;
                             if entry < 1.0 || exit < 1.0 {
                                 crate::anim::request_paced_repaint(ctx);
                             } else {
-                                ctx.request_repaint_after(std::time::Duration::from_secs_f32((3.72 - age).max(0.0)));
+                                ctx.request_repaint_after(std::time::Duration::from_secs_f32((2.72 - age).max(0.0)));
                             }
+                            let clean = toast
+                                .text
+                                .replace("Related tracks: ", "")
+                                .replace("Stations based on ", "");
+                            let bg = if is_light_t {
+                                Color32::from_rgba_unmultiplied(248, 250, 254, 244)
+                            } else {
+                                Color32::from_rgba_unmultiplied(22, 26, 36, 238)
+                            };
+                            let rim = if is_light_t {
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 24)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+                            };
+                            let fg = if is_light_t {
+                                Color32::from_rgb(18, 22, 32)
+                            } else {
+                                Color32::from_rgb(245, 247, 252)
+                            };
                             ui.scope(|ui| {
                                 ui.set_opacity(opacity);
-                                ui.add_space((1.0 - entry) * 5.0);
+                                ui.add_space((1.0 - entry) * 6.0);
                                 Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(20, 24, 34, 232))
-                            .stroke(Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                            ))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(16, 10))
-                            .show(ui, |ui| {
-                                ui.set_max_width(360.0);
-                                ui.label(txt_med(&toast.text, 13.0, Color32::WHITE));
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0, rim))
+                                    .corner_radius(CornerRadius::same(18))
+                                    .inner_margin(Margin::symmetric(16, 8))
+                                    .shadow(egui::epaint::Shadow {
+                                        offset: [0, 6],
+                                        blur: 18,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light_t { 26 } else { 88 }),
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(380.0);
+                                        ui.label(txt_med(clean, 13.0, fg));
+                                    });
                             });
-                            });
-                            ui.add_space(5.0);
+                            ui.add_space(6.0);
                         }
                     });
                 });

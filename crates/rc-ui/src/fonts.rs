@@ -17,6 +17,11 @@ const ONEST_REGULAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Onest-Reg
 const ONEST_SEMIBOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Onest-SemiBold.ttf"));
 const ONEST_BOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Onest-Bold.ttf"));
 
+const GOLOS_REGULAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/GolosText-Regular.ttf"));
+const GOLOS_MEDIUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/GolosText-Medium.ttf"));
+const GOLOS_SEMIBOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/GolosText-SemiBold.ttf"));
+const GOLOS_BOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/GolosText-Bold.ttf"));
+
 type FontCacheKey = (FontPreset, Option<String>);
 static FONT_DEFS_CACHE: OnceLock<Mutex<HashMap<FontCacheKey, FontDefinitions>>> = OnceLock::new();
 static WIN_FONT_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<FontData>>>>> = OnceLock::new();
@@ -58,6 +63,14 @@ fn build_font_definitions(preset: FontPreset, custom_path: Option<&str>) -> Font
     let mut defs = FontDefinitions::default();
 
     let weights: Option<[Arc<FontData>; 4]> = match preset {
+        FontPreset::GolosText => cached_static_font(GOLOS_REGULAR).and_then(|reg| {
+            Some([
+                reg,
+                cached_static_font(GOLOS_MEDIUM)?,
+                cached_static_font(GOLOS_SEMIBOLD)?,
+                cached_static_font(GOLOS_BOLD)?,
+            ])
+        }),
         FontPreset::Inter => cached_static_font(INTER_REGULAR).and_then(|reg| {
             Some([
                 reg,
