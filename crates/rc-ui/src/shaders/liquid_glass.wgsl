@@ -168,14 +168,14 @@ fn sample_scene(screen_px: vec2<f32>, is_light: bool) -> vec3<f32> {
                 let c_bot = mix(unpack_rgb(tile.corners.z), unpack_rgb(tile.corners.w), tuv.x);
                 let c_tile = mix(c_top, c_bot, tuv.y);
                 let luma = dot(c_tile, vec3<f32>(0.299, 0.587, 0.114));
-                let calm = mix(vec3<f32>(luma), c_tile, 0.65);
-                let toned = select(calm * 0.48, mix(vec3<f32>(0.90), calm, 0.36), is_light);
+                let calm = mix(vec3<f32>(luma), c_tile, 0.88);
+                let toned = select(calm * 0.68, mix(vec3<f32>(0.92), calm, 0.50), is_light);
                 acc_col += toned * w;
                 acc_w += w;
             }
         }
         if (acc_w > 0.001) {
-            base = mix(base, acc_col / max(acc_w, 1.0), clamp(acc_w * select(0.52, 0.32, is_light), 0.0, 0.52));
+            base = mix(base, acc_col / max(acc_w, 1.0), clamp(acc_w * select(0.76, 0.48, is_light), 0.0, 0.78));
         }
     }
     return base;
@@ -208,23 +208,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let delta = theta_i - asin(sin(theta_i) / 1.5);
     let bend_mag = clamp(h * 0.6 * tan(delta) * 2.4, 0.0, 1.0);
 
-    let refr_px = -f.n * (bend_mag * u.refraction_strength * (22.0 + hov * 4.0));
-    let disp = u.dispersion * 3.8 * bend_mag;
+    let refr_px = -f.n * (bend_mag * u.refraction_strength * (32.0 + hov * 6.0));
+    let disp = u.dispersion * 5.2 * bend_mag;
 
     let cr = sample_scene(screen_px + refr_px - f.n * disp, is_light).r;
     let cg = sample_scene(screen_px + refr_px, is_light).g;
     let cb = sample_scene(screen_px + refr_px + f.n * disp, is_light).b;
     var glass = vec3<f32>(cr, cg, cb);
 
-    // 2. Luminous `liqui-design` crystal tone compression (airy frosted Dark, pearl Light — never black slabs!)
+    // 2. Luminous `liqui-design` crystal tone compression — vivid refracted bevel, calm crisp center!
+    let center_calm = smoothstep(0.0, 1.0, t_depth);
     if (is_light) {
-        glass = tone_compress(glass, 0.18, 0.06);
-        glass = mix(glass, vec3<f32>(0.99, 0.995, 1.0), 0.50);
+        glass = tone_compress(glass, 0.16, 0.05);
+        glass = mix(glass, vec3<f32>(0.99, 0.995, 1.0), mix(0.28, 0.54, center_calm));
     } else {
-        glass = tone_compress(glass, 0.08, 0.18);
-        // Luminous cool smoked-crystal tint matching Apple HIG Dark glass
-        glass = mix(glass, vec3<f32>(0.165, 0.185, 0.245), 0.42);
+        glass = tone_compress(glass, 0.07, 0.16);
+        // Edge bends vivid cover colors; interior stays cool smoked-crystal for sharp white text
+        glass = mix(glass, vec3<f32>(0.155, 0.175, 0.235), mix(0.18, 0.46, center_calm));
     }
+    // Subtle caustic edge glint amplifying light right where the slab curves over artwork
+    glass += vec3<f32>(1.0) * (bend_mag * (1.0 - center_calm) * select(0.12, 0.20, is_light));
 
     // 3. Exact `liqui-design` dual-arc directional rim lighting + crisp 1px highlight + 4px inner glow!
     let angle = acos(clamp(abs(f.n.y), 0.0, 1.0));

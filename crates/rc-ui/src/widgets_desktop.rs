@@ -229,7 +229,7 @@ pub fn render_detached_player_capsule(
     }
 
     let id = ViewportId::from_hash_of("rustsound_detached_player_capsule");
-    let title = "Rustsound — Player Capsule";
+    let title = "Nimbus — Player Capsule";
     let near_top = cfg.detached_pos[1] <= 18.0;
     let island_mode = cfg.dynamic_island || near_top;
 
@@ -345,7 +345,7 @@ pub fn render_detached_player_capsule(
                     .current_track
                     .as_ref()
                     .map(|t| t.title.chars().take(28).collect::<String>())
-                    .unwrap_or_else(|| "Rustsound".to_string());
+                    .unwrap_or_else(|| "Nimbus".to_string());
                 let artist_str = snap
                     .current_track
                     .as_ref()
@@ -586,7 +586,7 @@ fn render_now_playing_widget(
     images: &mut ImageStore,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Now Playing";
+    const TITLE: &str = "Nimbus — Now Playing";
     let id = ViewportId::from_hash_of("rustsound_widget_now_playing");
     let vb = widget_viewport_builder(TITLE, cfg);
     let mut dirty = false;
@@ -644,7 +644,7 @@ fn render_now_playing_widget(
                                 .current_track
                                 .as_ref()
                                 .map(|t| t.title.chars().take(24).collect::<String>())
-                                .unwrap_or_else(|| "Rustsound".to_string());
+                                .unwrap_or_else(|| "Nimbus".to_string());
                             ui.label(txt_bold(title, 13.0, Color32::WHITE));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_btn(
@@ -745,7 +745,7 @@ fn render_lyrics_widget(
     current_line: Option<&str>,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Lyrics";
+    const TITLE: &str = "Nimbus — Lyrics";
     let id = ViewportId::from_hash_of("rustsound_widget_lyrics");
     let vb = widget_viewport_builder(TITLE, cfg);
     let mut dirty = false;
@@ -835,7 +835,7 @@ fn render_visualizer_widget(
     snap: &PlaybackSnapshot,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Visualizer";
+    const TITLE: &str = "Nimbus — Visualizer";
     let id = ViewportId::from_hash_of("rustsound_widget_visualizer");
     let vb = widget_viewport_builder(TITLE, cfg);
     let mut dirty = false;
@@ -915,7 +915,7 @@ fn render_stats_widget(
     stats: &StatsSummary,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Monthly Stats";
+    const TITLE: &str = "Nimbus — Monthly Stats";
     let id = ViewportId::from_hash_of("rustsound_widget_stats");
     let vb = widget_viewport_builder(TITLE, cfg);
     let mut dirty = false;

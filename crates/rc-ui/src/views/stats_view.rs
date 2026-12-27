@@ -541,13 +541,13 @@ pub fn export_wrapped_card_png(
         }
     };
 
-    // Orange -> White stripe
+    // Calm silver-accent stripe matching Nimbus aesthetic
     for x in 80..380 {
         let t = ((x - 80) as f32 / 300.0).clamp(0.0, 1.0);
-        let r = 255u8;
-        let g = (85.0 + (255.0 - 85.0) * t) as u8;
-        let b = (0.0 + 255.0 * t) as u8;
-        draw_rect(&mut img, x, 92, 1, 8, Rgba([r, g, b, 255]));
+        let r = (accent.r() as f32 + (255.0 - accent.r() as f32) * t * 0.65) as u8;
+        let g = (accent.g() as f32 + (255.0 - accent.g() as f32) * t * 0.65) as u8;
+        let b = (accent.b() as f32 + (255.0 - accent.b() as f32) * t * 0.65) as u8;
+        draw_rect(&mut img, x, 92, 1, 6, Rgba([r, g, b, 255]));
     }
 
     draw_rect(&mut img, 80, 160, 440, 220, Rgba([255, 255, 255, 16]));
@@ -571,9 +571,9 @@ pub fn export_wrapped_card_png(
             bar_w,
             26,
             if i == 0 {
-                Rgba([255, 85, 0, 240])
+                Rgba([accent.r(), accent.g(), accent.b(), 245])
             } else {
-                Rgba([255, 255, 255, 220])
+                Rgba([255, 255, 255, 200])
             },
         );
     }
@@ -581,18 +581,18 @@ pub fn export_wrapped_card_png(
     draw_bitmap_text(
         &mut img,
         80,
-        56,
-        "RUSTSOUND WRAPPED",
+        52,
+        "NIMBUS WRAPPED",
         4,
         Rgba([255, 255, 255, 255]),
     );
     draw_bitmap_text(
         &mut img,
         80,
-        114,
-        &period_label.to_ascii_uppercase(),
+        110,
+        period_label,
         3,
-        Rgba([205, 208, 218, 230]),
+        Rgba([205, 210, 222, 230]),
     );
     draw_bitmap_text(
         &mut img,
@@ -600,7 +600,7 @@ pub fn export_wrapped_card_png(
         205,
         &format!("{} MIN", stats.total_minutes),
         6,
-        Rgba([255, 85, 0, 255]),
+        Rgba([255, 255, 255, 255]),
     );
     draw_bitmap_text(
         &mut img,
@@ -608,7 +608,7 @@ pub fn export_wrapped_card_png(
         285,
         "LISTENED",
         3,
-        Rgba([200, 205, 218, 220]),
+        Rgba([196, 202, 216, 220]),
     );
     draw_bitmap_text(
         &mut img,
@@ -624,31 +624,26 @@ pub fn export_wrapped_card_png(
         285,
         &format!("STREAK {}D", stats.longest_streak_days),
         3,
-        Rgba([255, 255, 255, 220]),
+        Rgba([196, 202, 216, 220]),
     );
     draw_bitmap_text(
         &mut img,
         140,
-        455,
+        452,
         "TOP ARTISTS",
         3,
         Rgba([255, 255, 255, 230]),
     );
     for (i, art) in stats.top_artists.iter().take(5).enumerate() {
-        let ty = 492 + (i as u32) * 120;
-        let line = format!(
-            "#{} {} ({}X)",
-            i + 1,
-            art.artist.to_ascii_uppercase(),
-            art.plays
-        );
+        let ty = 486 + (i as u32) * 120;
+        let line = format!("#{} {} ({}×)", i + 1, art.artist, art.plays);
         draw_bitmap_text(
             &mut img,
             140,
             ty,
-            &line.chars().take(32).collect::<String>(),
-            2,
-            Rgba([240, 242, 248, 240]),
+            &line.chars().take(42).collect::<String>(),
+            3,
+            Rgba([242, 244, 250, 245]),
         );
     }
 
@@ -720,42 +715,34 @@ pub fn render_share_track_card(
     draw_bitmap_text(
         &mut img,
         344,
-        86,
-        "RUSTSOUND",
+        82,
+        "NIMBUS",
         3,
         Rgba([255, 255, 255, 255]),
     );
     draw_bitmap_text(
         &mut img,
         344,
-        142,
-        &title
-            .to_ascii_uppercase()
-            .chars()
-            .take(26)
-            .collect::<String>(),
+        138,
+        &title.chars().take(34).collect::<String>(),
         3,
         Rgba([255, 255, 255, 255]),
     );
     draw_bitmap_text(
         &mut img,
         344,
-        186,
-        &artist
-            .to_ascii_uppercase()
-            .chars()
-            .take(32)
-            .collect::<String>(),
+        184,
+        &artist.chars().take(40).collect::<String>(),
         2,
-        Rgba([170, 174, 188, 255]),
+        Rgba([176, 182, 196, 255]),
     );
     draw_bitmap_text(
         &mut img,
         344,
-        222,
+        220,
         &format!("AT {}", timestamp_str),
         2,
-        Rgba([255, 85, 0, 255]),
+        Rgba([224, 230, 244, 255]),
     );
 
     // Waveform bars on bottom-right
@@ -790,7 +777,114 @@ pub fn render_share_track_card(
     img
 }
 
-/// Minimal 5x7 crisp bitmap font renderer for ASCII text on exported PNG cards.
+/// Crisp anti-aliased Segoe UI text renderer (full Cyrillic + Latin support via Win32 GDI).
+/// Falls back to the 5x7 ASCII bitmap font on non-Windows targets.
+#[cfg(target_os = "windows")]
+fn draw_bitmap_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32, col: Rgba<u8>) {
+    if text.is_empty() || x >= img.width() || y >= img.height() {
+        return;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
+        CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
+        FW_BOLD, FW_SEMIBOLD, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+
+    let font_px = ((scale as f32) * 9.5).clamp(18.0, 72.0).round() as i32;
+    let bw = (img.width() - x).max(1) as i32;
+    let bh = (font_px * 2).min((img.height() - y) as i32).max(1);
+    let weight = if scale >= 4 { FW_BOLD } else { FW_SEMIBOLD } as i32;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+
+    unsafe {
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bw,
+                biHeight: -bh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if hbm.is_null() || bits.is_null() {
+            DeleteDC(hdc);
+            return;
+        }
+        let old_bm = SelectObject(hdc, hbm);
+        let hf = CreateFontW(
+            -font_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET (full Cyrillic)
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            face.as_ptr(),
+        );
+        let old_f = if !hf.is_null() { SelectObject(hdc, hf) } else { std::ptr::null_mut() };
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, 0x00FF_FFFF);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: bw,
+            bottom: bh,
+        };
+        DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rc, 0x0000_0020 | 0x0000_0800); // DT_SINGLELINE | DT_NOPREFIX
+
+        let buf = std::slice::from_raw_parts(bits as *const u8, (bw * bh * 4) as usize);
+        let src_a = col[3] as f32 / 255.0;
+        for py in 0..bh as u32 {
+            let iy = y + py;
+            if iy >= img.height() {
+                break;
+            }
+            for px in 0..bw as u32 {
+                let ix = x + px;
+                if ix >= img.width() {
+                    break;
+                }
+                let off = ((py * bw as u32 + px) * 4) as usize;
+                let cov = buf[off].max(buf[off + 1]).max(buf[off + 2]) as f32 / 255.0;
+                let a = cov * src_a;
+                if a > 0.004 {
+                    let dst = img.get_pixel(ix, iy);
+                    let mix = |s: u8, d: u8| ((s as f32 * a) + (d as f32 * (1.0 - a))) as u8;
+                    img.put_pixel(ix, iy, Rgba([mix(col[0], dst[0]), mix(col[1], dst[1]), mix(col[2], dst[2]), 255]));
+                }
+            }
+        }
+
+        if !old_f.is_null() {
+            SelectObject(hdc, old_f);
+        }
+        if !hf.is_null() {
+            DeleteObject(hf);
+        }
+        SelectObject(hdc, old_bm);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn draw_bitmap_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32, col: Rgba<u8>) {
     let mut cx = x;
     for ch in text.chars() {
@@ -814,6 +908,7 @@ fn draw_bitmap_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32,
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn ascii_5x7(c: char) -> [u8; 7] {
     let up = c.to_uppercase().next().unwrap_or(c);
     match up {

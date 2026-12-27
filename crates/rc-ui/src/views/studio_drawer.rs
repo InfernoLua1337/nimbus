@@ -570,16 +570,41 @@ fn draw_type_wave_tab(
     ui.label(txt_semi("Гарнитура шрифта", 12.5, text_s));
     ui.add_space(6.0);
     let previous_font = s.font_preset;
-    egui::ComboBox::from_id_salt("st_font_family")
-        .selected_text(if s.font_preset.is_available() { s.font_preset.title() } else { "Segoe UI" })
-        .show_ui(ui, |ui| {
-            for choice in [FontPreset::Inter, FontPreset::Manrope, FontPreset::Onest,
-                FontPreset::SegoeUi, FontPreset::Bahnschrift, FontPreset::Calibri, FontPreset::Consolas] {
-                if choice.is_available() {
-                    ui.selectable_value(&mut s.font_preset, choice, choice.title());
-                }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        for choice in [
+            FontPreset::Inter,
+            FontPreset::Manrope,
+            FontPreset::Onest,
+            FontPreset::SegoeUi,
+            FontPreset::Bahnschrift,
+            FontPreset::Calibri,
+            FontPreset::Consolas,
+        ] {
+            if !choice.is_available() {
+                continue;
             }
-        });
+            let active = s.font_preset == choice;
+            let bg = if active { accent } else { seg_bg };
+            let fg = if active { crate::kit::contrast_fg(accent) } else { text_p };
+            if pill_btn(
+                ui,
+                ("st_font_pill", choice as u8),
+                choice.title(),
+                None,
+                Vec2::new(82.0, 28.0),
+                bg,
+                if active { accent } else { seg_active },
+                fg,
+                None,
+                11.5,
+            )
+            .clicked()
+            {
+                s.font_preset = choice;
+            }
+        }
+    });
     if s.font_preset != previous_font {
         st.fonts_dirty = true;
         changed = true;

@@ -4,7 +4,7 @@ use crate::icons::{Icon, draw_brand_logo, draw_icon};
 use crate::kit::{contrast_fg, icon_btn};
 use egui::{
     Align, Align2, Area, Color32, Context, CornerRadius, CursorIcon, Frame, Id, Key, Layout,
-    Margin, Order, ScrollArea, Sense, Stroke, Vec2,
+    Margin, Order, ScrollArea, Sense, Vec2,
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -12,7 +12,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     (
         Icon::Flame,
-        "Rustsound 1.2.1 · Рилсы",
+        "Nimbus 1.2.1 · Рилсы",
         "Листай колёсиком или стрелками. Новые рекомендации подгружаются заранее. Обновление сохраняет список недавних треков, чтобы они не вернулись в следующую подборку.",
     ),
     (
@@ -22,7 +22,7 @@ pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     ),
     (
         Icon::Shield,
-        "Rustsound 1.2.0 — автоподхват аккаунта и экран входа SoundCloud",
+        "Nimbus 1.2.0 — автоподхват аккаунта и экран входа SoundCloud",
         "Автоматический подхват аккаунта SoundCloud из установленных браузеров, экран входа 1-в-1 с сайтом SoundCloud, быстрый вход по cookie и настройка обхода/прокси прямо на экране входа.",
     ),
     (
@@ -32,7 +32,7 @@ pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     ),
     (
         Icon::Shield,
-        "Rustsound 1.1.1 — вход через SoundCloud",
+        "Nimbus 1.1.1 — вход через SoundCloud",
         "Официальная страница входа открывается во временном изолированном профиле браузера; после входа сессия подключается автоматически. Настройки обхода и прокси также применяются к этому окну.",
     ),
     (
@@ -47,7 +47,7 @@ pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     ),
     (
         Icon::Sparkles,
-        "Rustsound 1.1.0 — визуальный апгрейд и стабильность",
+        "Nimbus 1.1.0 — визуальный апгрейд и стабильность",
         "Стартовое сплеш-окно по центру с плавным раскрытием, сглаженное меню трея со шрифтом Onest, скользящая анимация плашки сайдбара и обновлённый нижний плеер без обрезки тултипов.",
     ),
     (
@@ -73,10 +73,15 @@ pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
 ];
 
 pub fn render_whats_new_modal(ctx: &Context, open: &mut bool) -> bool {
-    if !*open {
+    let anim_t = ctx.animate_bool_with_time(Id::unique("whats_new_anim"), *open, 0.18);
+    if !*open && anim_t <= 0.01 {
         return false;
     }
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    let ease = 1.0 - (1.0 - anim_t).powi(3);
+    let alpha = ease.clamp(0.0, 1.0);
+    let slide_y = (1.0 - ease) * 14.0;
+
+    if *open && ctx.input(|i| i.key_pressed(Key::Escape)) {
         *open = false;
         return true;
     }
@@ -88,10 +93,10 @@ pub fn render_whats_new_modal(ctx: &Context, open: &mut bool) -> bool {
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let r = ui.allocate_rect(screen, Sense::click());
+            let r = ui.allocate_rect(screen, if *open { Sense::click() } else { Sense::hover() });
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, 155));
-            if r.clicked() {
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, (155.0 * alpha) as u8));
+            if *open && r.clicked() {
                 *open = false;
                 closed = true;
             }
@@ -99,25 +104,32 @@ pub fn render_whats_new_modal(ctx: &Context, open: &mut bool) -> bool {
 
     Area::new(Id::unique("whats_new_modal"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, slide_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             let card_w = 456.0_f32.min(screen.width() - 48.0);
             let max_list_h = (screen.height() - 220.0).clamp(180.0, 340.0);
+            let sz_id = Id::unique("rc_whats_new_h");
+            let prev_h = ctx.data(|d| d.get_temp::<f32>(sz_id)).unwrap_or(440.0).clamp(180.0, screen.height() - 60.0);
+            let mr = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(card_w + 44.0, prev_h));
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 14],
+                blur: 36,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (140.0 * alpha) as u8),
+            }.as_shape(mr, CornerRadius::same(20)));
+            let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                0x00A1_7A0E_0089,
+                20.0,
+                Color32::from_rgb(245, 246, 250),
+                0.76 * alpha,
+            );
+            crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), mr, lp);
 
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(15, 16, 21, 244))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                ))
+            let fr = Frame::new()
+                .fill(Color32::TRANSPARENT)
                 .corner_radius(CornerRadius::same(20))
                 .inner_margin(Margin::symmetric(22, 18))
-                .shadow(egui::Shadow {
-                    offset: [0, 14],
-                    blur: 36,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                })
                 .show(ui, |ui| {
                     ui.set_width(card_w);
 
@@ -238,6 +250,7 @@ pub fn render_whats_new_modal(ctx: &Context, open: &mut bool) -> bool {
                         }
                     });
                 });
+            ctx.data_mut(|d| d.insert_temp(sz_id, fr.response.rect.height()));
         });
 
     closed

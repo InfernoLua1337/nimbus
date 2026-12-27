@@ -1,4 +1,4 @@
-use crate::fonts::{txt_bold, txt_med, txt_reg, txt_semi};
+use crate::fonts::{txt_med, txt_reg, txt_semi};
 use crate::i18n::loc;
 use crate::state::{DataHub, NavPage, PerformanceProfile};
 use crate::theme::{ClassicVariant, UiMode, UiThemeState};
@@ -50,6 +50,7 @@ pub enum PaletteCommand {
     SwitchThemeClassic(ClassicVariant),
     SwitchStudioPreset(usize),
     PlayTrack(Track),
+    SearchSoundCloud(String),
 }
 
 struct PaletteEntry {
@@ -65,19 +66,36 @@ pub fn render_command_palette(
     theme: &UiThemeState,
     accent: Color32,
 ) -> Option<PaletteCommand> {
-    if !st.open {
+    let anim_t = ctx.animate_bool_with_time(Id::unique("cmd_pal_anim"), st.open, 0.16);
+    if !st.open && anim_t <= 0.01 {
         return None;
     }
+    let ease = 1.0 - (1.0 - anim_t).powi(3);
+    let alpha = ease.clamp(0.0, 1.0);
+    let slide_y = (1.0 - ease) * -18.0;
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if st.open && ctx.input(|i| i.key_pressed(Key::Escape)) {
         st.open = false;
-        return None;
     }
 
-    let mut entries = build_static_entries(theme);
     let q = st.query.trim().to_lowercase();
+    let mut entries: Vec<PaletteEntry> = Vec::new();
 
-    // Also search user's liked tracks when query has >= 2 chars
+    // Instant SoundCloud search jump at the very top when typing!
+    if q.chars().count() >= 2 {
+        let raw_q = st.query.trim().to_string();
+        entries.push(PaletteEntry {
+            title: format!(
+                "{} «{}»",
+                loc("Search SoundCloud for", "Искать в SoundCloud:"),
+                raw_q
+            ),
+            category: loc("Search", "Поиск"),
+            cmd: PaletteCommand::SearchSoundCloud(raw_q),
+        });
+    }
+
+    // Instant local matches across Likes / History / Reels
     if q.len() >= 2 {
         let mut seen = std::collections::HashSet::new();
         for tr in hub.likes.iter().take(400).chain(hub.history.iter()).chain(hub.reels_tracks.iter()) {
@@ -90,12 +108,14 @@ pub fn render_command_palette(
                     category: loc("Track", "Трек"),
                     cmd: PaletteCommand::PlayTrack(tr.clone()),
                 });
-                if entries.len() > 60 {
+                if entries.len() > 36 {
                     break;
                 }
             }
         }
     }
+
+    entries.extend(build_static_entries(theme));
 
     let filtered: Vec<PaletteEntry> = if q.is_empty() {
         entries.into_iter().take(18).collect()
@@ -103,7 +123,9 @@ pub fn render_command_palette(
         entries
             .into_iter()
             .filter(|e| {
-                e.title.to_lowercase().contains(&q) || e.category.to_lowercase().contains(&q)
+                matches!(e.cmd, PaletteCommand::SearchSoundCloud(_))
+                    || e.title.to_lowercase().contains(&q)
+                    || e.category.to_lowercase().contains(&q)
             })
             .take(24)
             .collect()
@@ -116,40 +138,43 @@ pub fn render_command_palette(
     }
 
     let mut chosen: Option<PaletteCommand> = None;
-    ctx.input(|i| {
-        if i.key_pressed(Key::ArrowDown) && !filtered.is_empty() {
-            st.selected = (st.selected + 1) % filtered.len();
-        }
-        if i.key_pressed(Key::ArrowUp) && !filtered.is_empty() {
-            st.selected = if st.selected == 0 {
-                filtered.len() - 1
-            } else {
-                st.selected - 1
-            };
-        }
-        if i.key_pressed(Key::Enter) && !filtered.is_empty() {
-            chosen = Some(filtered[st.selected].cmd.clone());
-        }
-    });
+    if st.open {
+        ctx.input(|i| {
+            if i.key_pressed(Key::ArrowDown) && !filtered.is_empty() {
+                st.selected = (st.selected + 1) % filtered.len();
+            }
+            if i.key_pressed(Key::ArrowUp) && !filtered.is_empty() {
+                st.selected = if st.selected == 0 {
+                    filtered.len() - 1
+                } else {
+                    st.selected - 1
+                };
+            }
+            if i.key_pressed(Key::Enter) && !filtered.is_empty() {
+                chosen = Some(filtered[st.selected].cmd.clone());
+            }
+        });
+    }
 
-    // Dim backdrop
+    // Dim backdrop with smooth fade
     let screen = ctx.content_rect();
     Area::new(Id::unique("cmd_palette_backdrop"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let r = ui.allocate_rect(screen, Sense::click());
+            let r = ui.allocate_rect(screen, if st.open { Sense::click() } else { Sense::hover() });
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, 165));
-            if r.clicked() {
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, (165.0 * alpha) as u8));
+            if st.open && r.clicked() {
                 st.open = false;
             }
         });
 
     Area::new(Id::unique("cmd_palette_box"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 92.0 + slide_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             let pw = 560.0_f32.min(screen.width() - 40.0);
             let gpu_on = ctx
                 .data(|d| d.get_temp::<bool>(Id::unique("rc_glass_gpu_active")))
@@ -160,6 +185,12 @@ pub fn render_command_palette(
                 .unwrap_or(400.0)
                 .clamp(90.0, (screen.height() - 140.0).max(160.0));
             let pal_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(pw + 28.0, prev_h));
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 14],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * alpha) as u8),
+            }.as_shape(pal_rect, CornerRadius::same(18)));
             crate::gpu_glass::paint_liquid_glass_rect(
                 ctx,
                 ui.painter(),
@@ -168,36 +199,38 @@ pub fn render_command_palette(
                     0x00A1_7A0E_0050,
                     18.0,
                     accent,
-                    0.68,
+                    0.68 * alpha,
                 ),
             );
             let fr_resp = Frame::new()
                 .fill(if gpu_on {
                     Color32::TRANSPARENT
                 } else {
-                    Color32::from_rgba_unmultiplied(16, 17, 23, 246)
+                    Color32::from_rgba_unmultiplied(16, 17, 23, (246.0 * alpha) as u8)
                 })
                 .stroke(if gpu_on {
                     Stroke::NONE
                 } else {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 * alpha) as u8))
                 })
                 .corner_radius(CornerRadius::same(18))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(pw);
                     ui.horizontal(|ui| {
-                        ui.label(txt_bold("⌘", 16.0, accent));
+                        let (sr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        crate::icons::draw_icon(ui.painter(), sr, crate::icons::Icon::Search, accent);
+                        ui.add_space(6.0);
                         let te = ui.add(
                             TextEdit::singleline(&mut st.query)
                                 .hint_text(loc(
-                                    "Search commands, tracks, EQ, themes, profiles… (Esc to close)",
-                                    "Команды, треки, EQ, темы, профили… (Esc — закрыть)",
+                                    "Search tracks, SoundCloud, EQ, commands… (Esc to close)",
+                                    "Поиск треков, SoundCloud, EQ, команд… (Esc — закрыть)",
                                 ))
                                 .frame(Frame::NONE)
                                 .desired_width(ui.available_width() - 12.0),
                         );
-                        if st.just_opened {
+                        if st.just_opened && st.open {
                             te.request_focus();
                             st.just_opened = false;
                         }

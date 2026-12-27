@@ -11,7 +11,6 @@ const ONEST_REGULAR_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-
 const ONEST_SEMIBOLD_TTF: &[u8] = &[];
 #[cfg(has_tray_fonts)]
 const ONEST_SEMIBOLD_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-SemiBold.ttf");
-const LOGO_HD_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
 
 static ONEST_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -266,7 +265,7 @@ pub fn show_dark_tray_menu(
             (
                 ItemKind::Open,
                 TrayCommand::ShowWindow,
-                if ru { "Открыть приложение" } else { "Open Rustsound" },
+                if ru { "Открыть приложение" } else { "Open Nimbus" },
                 false,
             ),
             (ItemKind::Like, TrayCommand::LikeCurrentTrack, like_label, false),
@@ -350,7 +349,7 @@ pub fn show_dark_tray_menu(
             hovered: None,
             chosen: None,
             closed: false,
-            opened_at: window_animations_enabled().then(std::time::Instant::now),
+            opened_at: Some(std::time::Instant::now()),
             pixels: None,
         });
 
@@ -712,26 +711,53 @@ impl Canvas {
     }
 
     fn draw_logo_white(&mut self, rect: [i32; 4], alpha: f32) {
-        let w = (rect[2] - rect[0]).max(4) as u32;
-        let h = (rect[3] - rect[1]).max(4) as u32;
-        let Ok(img) = image::load_from_memory(LOGO_HD_PNG) else {
-            return;
+        let w = (rect[2] - rect[0]).max(4) as f32;
+        let h = (rect[3] - rect[1]).max(4) as f32;
+        let sc = (w / 64.0).min(h / 44.0);
+        let ox = (rect[0] + rect[2]) as f32 * 0.5 - 32.0 * sc;
+        let oy = (rect[1] + rect[3]) as f32 * 0.5 - 22.0 * sc;
+
+        // SDF helper for crisp anti-aliased procedural Nimbus logo (matches assets/nimbus_logo.svg)
+        let ix0 = (rect[0] - 2).max(0);
+        let iy0 = (rect[1] - 2).max(0);
+        let ix1 = (rect[2] + 2).min(self.w as i32 - 1);
+        let iy1 = (rect[3] + 2).min(self.h as i32 - 1);
+        let sd_circle = |px: f32, py: f32, cx: f32, cy: f32, r: f32| -> f32 {
+            ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt() - r
         };
-        let (sw, sh) = (img.width().max(1), img.height().max(1));
-        let sc = (w as f32 / sw as f32).min(h as f32 / sh as f32);
-        let tw = ((sw as f32 * sc).round() as u32).max(4);
-        let th = ((sh as f32 * sc).round() as u32).max(4);
-        let resized = img
-            .resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
-            .to_rgba8();
-        let ox = rect[0] + ((w - tw) / 2) as i32;
-        let oy = rect[1] + ((h - th) / 2) as i32;
-        for py in 0..th {
-            for px in 0..tw {
-                let sp = resized.get_pixel(px, py);
-                let fa = (sp[3] as f32 / 255.0) * alpha;
-                if fa > 0.004 {
-                    self.blend_px(ox + px as i32, oy + py as i32, 255, 255, 255, fa);
+        let sd_rbox = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> f32 {
+            let hx = (x1 - x0) * 0.5;
+            let hy = (y1 - y0) * 0.5;
+            let qx = (px - (x0 + hx)).abs() - hx + r;
+            let qy = (py - (y0 + hy)).abs() - hy + r;
+            (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+        };
+
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                let lx = (ix as f32 + 0.5 - ox) / sc;
+                let ly = (iy as f32 + 0.5 - oy) / sc;
+                let b1 = sd_rbox(lx, ly, 4.0, 23.0, 8.6, 36.0, 2.3);
+                let b2 = sd_rbox(lx, ly, 11.5, 16.0, 16.1, 36.0, 2.3);
+                let c_base = sd_rbox(lx, ly, 18.8, 18.0, 59.8, 36.0, 9.0);
+                let c1 = sd_circle(lx, ly, 28.5, 21.5, 11.2);
+                let c2 = sd_circle(lx, ly, 39.0, 16.2, 12.2);
+                let c3 = sd_circle(lx, ly, 50.2, 24.4, 10.6);
+                let dome = c_base.min(c1).min(c2).min(c3).max(ly - 36.0);
+                let a_bar1 = (0.5 - b1 * sc).clamp(0.0, 1.0) * 0.72;
+                let a_bar2 = (0.5 - b2 * sc).clamp(0.0, 1.0) * 0.88;
+                let a_dome = (0.5 - dome * sc).clamp(0.0, 1.0) * 0.98;
+                let cov = a_bar1.max(a_bar2).max(a_dome);
+                if cov > 0.004 {
+                    // Subtle negative-space wave notch inside the dome
+                    let wave_y = 26.2 - (((lx - 27.5) / 18.8) * std::f32::consts::TAU).sin() * 3.2;
+                    let in_wave = if (27.5..=46.3).contains(&lx) {
+                        (1.6 - (ly - wave_y).abs()).max(0.0) / 1.6
+                    } else {
+                        0.0
+                    };
+                    let fa = cov * (1.0 - in_wave * 0.42 * a_dome) * alpha;
+                    self.blend_px(ix, iy, 255, 255, 255, fa);
                 }
             }
         }
@@ -1038,7 +1064,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
     canvas.fill_round_rect(card_rect, 18.0 * scale, [16, 20, 30, 244]);
     canvas.stroke_round_rect_inside(card_rect, 18.0 * scale, 1.0 * scale.max(1.0), [255, 255, 255, 34]);
 
-    // 2. Header: crisp Rustsound logo + title + current-version pill
+    // 2. Header: crisp Nimbus vector logo + title
     let logo_rc = [
         header_rect[0],
         header_rect[1] + px(6.0),
@@ -1056,7 +1082,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
                 header_rect[2] - px(58.0),
                 header_rect[3],
             ],
-            "Rustsound",
+            "Nimbus",
             14.5 * scale,
             true,
             [242, 244, 248],
@@ -1237,15 +1263,6 @@ fn tray_alpha(opened_at: Option<std::time::Instant>) -> u8 {
     let Some(opened_at) = opened_at else { return 255 };
     let t = (opened_at.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
     (255.0 * (1.0 - (1.0 - t).powi(2))).round() as u8
-}
-
-unsafe fn window_animations_enabled() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
-    let mut enabled = 1i32;
-    unsafe {
-        SystemParametersInfoW(0x1042, 0, (&mut enabled as *mut i32).cast(), 0);
-    }
-    enabled != 0
 }
 
 unsafe fn monitor_dpi(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {

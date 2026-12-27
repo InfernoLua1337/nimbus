@@ -964,6 +964,9 @@ impl RustsoundApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
                 self.cmd_palette.toggle();
             }
+            if !ctx.egui_wants_keyboard_input() && i.key_pressed(egui::Key::Slash) {
+                self.cmd_palette.toggle();
+            }
             if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P) {
                 toggle_perf_hud = true;
             }
@@ -2196,6 +2199,11 @@ impl eframe::App for RustsoundApp {
                 }
                 PaletteCommand::PlayTrack(tr) => {
                     self.audio.play_queue(vec![tr], 0);
+                }
+                PaletteCommand::SearchSoundCloud(q) => {
+                    self.hub.search_query = q;
+                    self.hub.run_search();
+                    self.hub.navigate_to(NavPage::Search);
                 }
             }
         }

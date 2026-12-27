@@ -401,41 +401,62 @@ pub fn render_interactive_queue(
 
 /// Modal: Add Track to Existing Playlist OR Create a New Playlist on SoundCloud!
 pub fn render_add_to_playlist_modal(ctx: &Context, hub: &mut DataHub, accent: Color32) {
-    let Some(track) = hub.add_to_playlist_track.clone() else {
-        return;
-    };
-    let screen = ctx.content_rect();
-    let w = 420.0_f32.min(screen.width() - 32.0);
-    let pos = Pos2::new(screen.center().x - w * 0.5, screen.center().y - 210.0);
-
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        hub.add_to_playlist_track = None;
+    let is_open = hub.add_to_playlist_track.is_some();
+    let anim_t = ctx.animate_bool_with_time(Id::unique("rc_atp_anim"), is_open, 0.16);
+    if !is_open && anim_t <= 0.01 {
         return;
     }
+    let last_id = Id::unique("rc_atp_last_track");
+    let track = if let Some(t) = hub.add_to_playlist_track.clone() {
+        ctx.data_mut(|d| d.insert_temp(last_id, t.clone()));
+        t
+    } else if let Some(t) = ctx.data(|d| d.get_temp::<Track>(last_id)) {
+        t
+    } else {
+        return;
+    };
+    let ease = 1.0 - (1.0 - anim_t).powi(3);
+    let alpha = ease.clamp(0.0, 1.0);
+    let slide_y = (1.0 - ease) * 14.0;
     let screen = ctx.content_rect();
+    let w = 420.0_f32.min(screen.width() - 32.0);
+    let pos = Pos2::new(screen.center().x - w * 0.5, screen.center().y - 210.0 + slide_y);
+
+    if is_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        hub.add_to_playlist_track = None;
+    }
     let scrim = Area::new(Id::unique("rc_add_to_pl_scrim"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
+            let (r, resp) = ui.allocate_exact_size(
+                screen.size(),
+                if is_open { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha((128.0 * alpha) as u8));
             resp
         })
         .inner;
-    if scrim.clicked() {
+    if is_open && scrim.clicked() {
         hub.add_to_playlist_track = None;
-        return;
     }
     Area::new(Id::unique("rc_add_to_pl_modal"))
         .order(Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             let modal_rect = egui::Rect::from_min_size(pos, Vec2::new(w, 420.0));
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 14],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (125.0 * alpha) as u8),
+            }.as_shape(modal_rect, CornerRadius::same(16)));
             let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                 0x00A1_7A0E_0081,
                 16.0,
                 accent,
-                0.72,
+                0.72 * alpha,
             );
             crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), modal_rect, lp);
             Frame::new()
@@ -661,12 +682,14 @@ pub fn render_sleep_timer_popup(
     open: &mut bool,
     anchor: Option<egui::Rect>,
 ) {
-    if !*open {
+    let anim_t = ctx.animate_bool_with_time(Id::unique("rc_sleep_anim"), *open, 0.15);
+    if !*open && anim_t <= 0.01 {
         return;
     }
-    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    let ease = 1.0 - (1.0 - anim_t).powi(3);
+    let alpha = ease.clamp(0.0, 1.0);
+    if *open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *open = false;
-        return;
     }
     let screen = ctx.content_rect();
     let anchor = anchor.unwrap_or_else(|| {
@@ -676,21 +699,29 @@ pub fn render_sleep_timer_popup(
     let max_right = (screen.right() - 8.0).max(min_right);
     let right = (anchor.right() + 8.0).clamp(min_right, max_right);
     let below = anchor.center().y < screen.center().y;
+    let slide = (1.0 - ease) * if below { -10.0 } else { 10.0 };
     let (align, offset_y) = if below {
-        (egui::Align2::RIGHT_TOP, anchor.bottom() - screen.top() + 9.0)
+        (egui::Align2::RIGHT_TOP, anchor.bottom() - screen.top() + 9.0 + slide)
     } else {
-        (egui::Align2::RIGHT_BOTTOM, anchor.top() - screen.bottom() - 9.0)
+        (egui::Align2::RIGHT_BOTTOM, anchor.top() - screen.bottom() - 9.0 + slide)
     };
     Area::new(Id::unique("rc_sleep_timer_pop"))
         .order(Order::Foreground)
         .anchor(align, Vec2::new(right - screen.right(), offset_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             let pop_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(260.0, 220.0));
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 26,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * alpha) as u8),
+            }.as_shape(pop_rect, CornerRadius::same(16)));
             let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                 0x00A1_7A0E_0082,
                 16.0,
                 Color32::from_rgb(245, 246, 250),
-                0.72,
+                0.72 * alpha,
             );
             crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), pop_rect, lp);
             Frame::new()
@@ -816,38 +847,50 @@ pub fn render_sleep_timer_popup(
 
 /// Modal shown when `CloseBehavior::AskEveryTime` is enabled and user clicks `✕`.
 pub fn render_close_confirm_modal(ctx: &Context, open: &mut bool, _audio: &Arc<AudioEngine>) {
-    if !*open {
+    let anim_t = ctx.animate_bool_with_time(Id::unique("rc_close_ask_anim"), *open, 0.16);
+    if !*open && anim_t <= 0.01 {
         return;
     }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    let ease = 1.0 - (1.0 - anim_t).powi(3);
+    let alpha = ease.clamp(0.0, 1.0);
+    let slide_y = (1.0 - ease) * 12.0;
+    if *open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *open = false;
-        return;
     }
     let screen = ctx.content_rect();
     let scrim = Area::new(Id::unique("rc_close_ask_scrim"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
+            let (r, resp) = ui.allocate_exact_size(
+                screen.size(),
+                if *open { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha((128.0 * alpha) as u8));
             resp
         })
         .inner;
-    if scrim.clicked() {
+    if *open && scrim.clicked() {
         *open = false;
-        return;
     }
-    let pos = Pos2::new(screen.center().x - 180.0, screen.center().y - 90.0);
+    let pos = Pos2::new(screen.center().x - 180.0, screen.center().y - 90.0 + slide_y);
     Area::new(Id::unique("rc_close_ask_modal"))
         .order(Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             let mr = egui::Rect::from_min_size(pos, Vec2::new(360.0, 176.0));
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 14],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (125.0 * alpha) as u8),
+            }.as_shape(mr, CornerRadius::same(16)));
             let lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
                 0x00A1_7A0E_0083,
                 16.0,
                 Color32::from_rgb(245, 246, 250),
-                0.76,
+                0.76 * alpha,
             );
             crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), mr, lp);
             Frame::new()
@@ -857,7 +900,7 @@ pub fn render_close_confirm_modal(ctx: &Context, open: &mut bool, _audio: &Arc<A
                 .show(ui, |ui| {
                     ui.set_width(324.0);
                     ui.label(txt_bold(
-                        loc("Close Rustsound?", "Закрыть Rustsound?"),
+                        loc("Close Nimbus?", "Закрыть Nimbus?"),
                         16.0,
                         Color32::WHITE,
                     ));

@@ -96,38 +96,99 @@ pub fn draw_smooth_radial_glow(
     );
 }
 
-/// Draws the razor-sharp aspect-ratio-preserving Rustsound logo snapped to physical pixels.
-pub fn draw_brand_logo(ctx: &Context, painter: &Painter, rect: Rect, tint: Color32) {
-    let ppp = ctx.pixels_per_point().max(1.0);
-    let phys_w = (rect.width() * ppp).round() as u32;
-    let phys_h = (rect.height() * ppp).round() as u32;
-    if let Some(tex) = get_brand_logo_texture(ctx, phys_w, phys_h) {
-        let [tw, th] = tex.resolution();
-        let scale = (rect.width() / tw as f32).min(rect.height() / th as f32);
-        let draw_w = tw as f32 * scale;
-        let draw_h = th as f32 * scale;
-        let c = rect.center();
-        let min_x = ((c.x - draw_w * 0.5) * ppp).round() / ppp;
-        let min_y = ((c.y - draw_h * 0.5) * ppp).round() / ppp;
-        let fitted = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(draw_w, draw_h));
-        painter.image(
-            tex.id(),
-            fitted,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            tint,
-        );
-    } else {
-        draw_soundcloud_cloud(painter, rect, tint);
+/// Draws the razor-sharp procedural vector Nimbus logo (matches `assets/nimbus_logo.svg`).
+/// Infinite DPI sharpness via GPU vector primitives: 2 rising harmonic bars + sculpted cloud dome
+/// + subtle glass crown highlight + negative-space soundwave notch.
+pub fn draw_brand_logo(_ctx: &Context, painter: &Painter, rect: Rect, tint: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let scale = (w / 64.0).min(h / 44.0);
+    let ox = rect.center().x - 32.0 * scale;
+    let oy = rect.center().y - 22.0 * scale;
+    let pt = |x: f32, y: f32| Pos2::new(ox + x * scale, oy + y * scale);
+    let alpha_mul = |a: f32| {
+        Color32::from_rgba_unmultiplied(
+            tint.r(),
+            tint.g(),
+            tint.b(),
+            ((tint.a() as f32) * a).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+
+    // 1. Two rising left harmonic audio bars morphing into the cloud
+    painter.rect_filled(
+        Rect::from_min_size(pt(4.0, 23.0), Vec2::new(4.6 * scale, 13.0 * scale)),
+        CornerRadius::same((2.3 * scale).max(1.0).round() as u8),
+        alpha_mul(0.70),
+    );
+    painter.rect_filled(
+        Rect::from_min_size(pt(11.5, 16.0), Vec2::new(4.6 * scale, 20.0 * scale)),
+        CornerRadius::same((2.3 * scale).max(1.0).round() as u8),
+        alpha_mul(0.86),
+    );
+
+    // 2. Sculpted Nimbus cloud dome (soft pill base + left lobe + center crown + right lobe)
+    let base_col = alpha_mul(0.98);
+    painter.rect_filled(
+        Rect::from_min_max(pt(18.8, 18.0), pt(59.8, 36.0)),
+        CornerRadius::same((9.0 * scale).max(2.0).round() as u8),
+        base_col,
+    );
+    painter.circle_filled(pt(28.5, 21.5), 11.2 * scale, base_col);
+    painter.circle_filled(pt(39.0, 16.2), 12.2 * scale, base_col);
+    painter.circle_filled(pt(50.2, 24.4), 10.6 * scale, base_col);
+    // Flatten bottom edge cleanly at y = 36
+    painter.rect_filled(
+        Rect::from_min_max(pt(18.8, 25.0), pt(50.5, 36.0)),
+        CornerRadius::same((6.0 * scale).max(1.0).round() as u8),
+        base_col,
+    );
+
+    // 3. Crisp upper crown rim highlight (glassy feel)
+    if scale >= 0.35 {
+        let hi_col = alpha_mul(0.92);
+        let rim_pts = [
+            pt(29.8, 10.6),
+            pt(33.5, 7.2),
+            pt(38.6, 5.8),
+            pt(43.8, 6.8),
+            pt(47.8, 9.8),
+        ];
+        painter.add(Shape::line(
+            rim_pts.to_vec(),
+            Stroke::new((1.8 * scale).max(0.9), hi_col),
+        ));
     }
+
+    // 4. Negative-space soundwave notch inside the cloud (works on both light & dark tints)
+    let is_light_tint =
+        (tint.r() as u16 * 3 + tint.g() as u16 * 6 + tint.b() as u16) > 1280;
+    let notch_col = if is_light_tint {
+        Color32::from_rgba_unmultiplied(12, 16, 26, (tint.a() as f32 * 0.38) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 248, 255, (tint.a() as f32 * 0.55) as u8)
+    };
+    let wave: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let t = i as f32 / 12.0;
+            let x = 27.5 + t * 18.8;
+            let y = 26.2 - (t * std::f32::consts::TAU).sin() * 3.2;
+            pt(x, y)
+        })
+        .collect();
+    painter.add(Shape::line(
+        wave,
+        Stroke::new((2.8 * scale).max(1.1), notch_col),
+    ));
 }
 
-/// Pure crisp white color for the unified `Rustsound` wordmark.
+/// Pure crisp white color for the unified `Nimbus` wordmark.
 fn wordmark_char_color(_idx: usize, alpha_mul: f32) -> Color32 {
     let a = (255.0 * alpha_mul.clamp(0.0, 1.0)) as u8;
     Color32::from_rgba_unmultiplied(255, 255, 255, a)
 }
 
-/// Builds an egui `LayoutJob` for the smooth `Rust` (muted red) -> `sound` (white) wordmark,
+/// Builds an egui `LayoutJob` for the `Nimbus` wordmark,
 /// with optional left-to-right sweep reveal (`sweep_progress: 0.0..=1.0`).
 pub fn rustsound_wordmark_job(
     font_size: f32,
@@ -135,7 +196,7 @@ pub fn rustsound_wordmark_job(
     sweep_progress: f32,
     uppercase: bool,
 ) -> egui::text::LayoutJob {
-    let text = if uppercase { "RUSTSOUND" } else { "Rustsound" };
+    let text = if uppercase { "NIMBUS" } else { "Nimbus" };
     let mut job = egui::text::LayoutJob::default();
     let total = text.chars().count().max(1) as f32;
     let font_id = crate::fonts::font_bold(font_size);

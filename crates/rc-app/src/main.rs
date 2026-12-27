@@ -157,7 +157,7 @@ fn main() {
         }
 
         let mut viewport = egui::ViewportBuilder::default()
-            .with_title("Rustsound")
+            .with_title("Nimbus")
             .with_inner_size(initial_size)
             .with_min_inner_size([560.0, 460.0])
             .with_decorations(false)
@@ -183,7 +183,7 @@ fn main() {
         let mut preopened_storage = preopened_storage;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             eframe::run_native(
-                "Rustsound",
+                "Nimbus",
                 native_options,
                 Box::new(move |cc| {
                     let hwnd = rc_ui::win_dwm::extract_hwnd(cc);
@@ -225,7 +225,7 @@ fn main() {
             startup_log(stage, init_error.as_deref().unwrap_or(&reason));
             if let Some(error) = init_error {
                 show_startup_error(&format!(
-                    "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                    "Не удалось открыть Nimbus.\n\n{error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
                 ));
             } else if !warp_mode {
                 let next_stage = if safe_mode { "--safe-warp" } else { "--safe" };

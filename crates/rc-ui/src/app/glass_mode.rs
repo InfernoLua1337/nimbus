@@ -333,6 +333,75 @@ impl RustsoundApp {
                             self.hub.go_forward();
                         }
                     });
+                    // Easily reachable floating Liquid Glass quick-search pill right next to Back/Forward!
+                    if inner_bar.width() >= 1120.0 && s.dock_position == DockPos::Top {
+                        ui.add_space(8.0);
+                        let sp_w = (inner_bar.width() - 960.0).clamp(112.0, 168.0);
+                        let sp_rect = ui.allocate_exact_size(Vec2::new(sp_w, 32.0), Sense::click()).0;
+                        let sp_resp = ui.interact(sp_rect, Id::unique("gl_quick_search_pill"), Sense::click());
+                        let sp_hov = ctx.animate_bool_responsive(Id::unique("gl_quick_search_hov"), sp_resp.hovered());
+                        ui.painter().add(egui::epaint::Shadow {
+                            offset: [0, 6],
+                            blur: 14,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, if is_light { 22 } else { 68 }),
+                        }.as_shape(sp_rect, CornerRadius::same(16)));
+                        let mut sp_lp = crate::gpu_glass::LiquidGlassParams::obsidian_panel(
+                            0x00A1_7A0E_000C,
+                            16.0,
+                            accent,
+                            0.60,
+                        );
+                        sp_lp.bevel_px = 14.0;
+                        sp_lp.hover_t = sp_hov;
+                        sp_lp.saturation = 0.84;
+                        crate::gpu_glass::paint_liquid_glass_rect(ctx, ui.painter(), sp_rect, sp_lp);
+                        let ic_r = Rect::from_center_size(
+                            Pos2::new(sp_rect.left() + 16.0, sp_rect.center().y),
+                            Vec2::splat(13.5),
+                        );
+                        draw_icon(
+                            ui.painter(),
+                            ic_r,
+                            Icon::Search,
+                            text_secondary.lerp_to_gamma(text_primary, sp_hov),
+                        );
+                        ui.painter().text(
+                            Pos2::new(sp_rect.left() + 30.0, sp_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            loc("Search…", "Поиск…"),
+                            crate::fonts::font_medium(12.5),
+                            text_secondary.lerp_to_gamma(text_primary, sp_hov * 0.7),
+                        );
+                        if sp_w >= 138.0 {
+                            let badge = Rect::from_center_size(
+                                Pos2::new(sp_rect.right() - 26.0, sp_rect.center().y),
+                                Vec2::new(36.0, 18.0),
+                            );
+                            ui.painter().rect_filled(
+                                badge,
+                                CornerRadius::same(6),
+                                if is_light {
+                                    Color32::from_rgba_unmultiplied(18, 24, 38, 16)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                },
+                            );
+                            ui.painter().text(
+                                badge.center(),
+                                Align2::CENTER_CENTER,
+                                "Ctrl+K",
+                                crate::fonts::font_medium(9.5),
+                                text_secondary,
+                            );
+                        }
+                        hdr_ctrl_busy |= sp_resp.hovered() || sp_resp.is_pointer_button_down_on();
+                        if sp_resp.clicked() {
+                            self.cmd_palette.toggle();
+                        }
+                        sp_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(loc("Quick search (Ctrl+K or /)", "Быстрый поиск (Ctrl+K или /)"));
+                    }
                     if gm_active {
                         ui.add_space(8.0);
                         Frame::new()

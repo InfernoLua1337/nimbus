@@ -44,8 +44,35 @@ fn sound_presets(ui: &mut Ui, storage: &Storage, cfg: &mut DspConfig) -> bool {
         ui.add(egui::TextEdit::singleline(&mut state.name).hint_text(loc("Preset name","Название")).char_limit(48).desired_width(130.0));
         let name = state.name.trim().to_owned();
         let idx = state.rows.iter().position(|v| v.0 == name);
-        let write = ui.add_enabled(!name.is_empty(), egui::Button::new(if idx.is_some() { loc("Update","Обновить") } else { loc("Save","Сохранить") })).clicked();
-        let delete = ui.add_enabled(idx.is_some(),egui::Button::new(loc("Delete","Удалить"))).clicked();
+        let save_lbl = if idx.is_some() { loc("Update", "Обновить") } else { loc("Save", "Сохранить") };
+        let write = !name.is_empty()
+            && pill_btn(
+                ui,
+                "dsp_preset_save",
+                save_lbl,
+                None,
+                Vec2::new(92.0, 26.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                Color32::WHITE,
+                None,
+                11.5,
+            )
+            .clicked();
+        let delete = idx.is_some()
+            && pill_btn(
+                ui,
+                "dsp_preset_del",
+                loc("Delete", "Удалить"),
+                None,
+                Vec2::new(76.0, 26.0),
+                Color32::from_rgba_unmultiplied(255, 76, 96, 36),
+                Color32::from_rgba_unmultiplied(255, 76, 96, 58),
+                Color32::from_rgb(255, 160, 172),
+                None,
+                11.5,
+            )
+            .clicked();
         if write || delete {
             let mut rows = state.rows.clone();
             if delete {
@@ -62,8 +89,18 @@ fn sound_presets(ui: &mut Ui, storage: &Storage, cfg: &mut DspConfig) -> bool {
         ui.label(&state.message);
     });
     ui.horizontal_wrapped(|ui| {
-        changed |= ui.checkbox(&mut cfg.auto_headroom, loc("Auto headroom", "Защита от перегруза")).changed();
-        if cfg.auto_headroom { ui.label(format!("−{:.1} dB",cfg.headroom_db())); }
+        changed |= toggle_row_with_help(
+            ui,
+            "dsp_auto_headroom",
+            loc("Auto headroom", "Защита от перегруза"),
+            loc("Lowers preamp automatically when EQ boosts risk clipping.", "Автоматически снижает предусиление при подъёме EQ, чтобы не было перегруза."),
+            &mut cfg.auto_headroom,
+            Color32::from_rgb(245, 246, 250),
+            Color32::from_rgb(220, 224, 234),
+        );
+        if cfg.auto_headroom {
+            ui.label(txt_med(format!("−{:.1} dB", cfg.headroom_db()), 11.5, Color32::from_rgb(176, 182, 198)));
+        }
     });
     ui.data_mut(|d| d.insert_temp(key,state));
     changed
@@ -88,6 +125,19 @@ pub fn render_dsp_drawer(
         .ctx()
         .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_glass_gpu_active")))
         .unwrap_or(false);
+    // Apply unified Liquid Glass widget style inside the drawer so ComboBox/DragValue/Slider match.
+    {
+        let st = ui.style_mut();
+        st.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+        st.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+        st.visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+        st.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+        st.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+        st.visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
+        st.visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
+        st.visuals.widgets.active.corner_radius = CornerRadius::same(9);
+        st.visuals.selection.bg_fill = c32_with_alpha(accent, 72);
+    }
     Frame::new()
         .fill(if gpu_on {
             Color32::TRANSPARENT
@@ -248,10 +298,11 @@ pub fn render_dsp_drawer(
                         ui.label(loc("Lower Q widens the band", "Чем ниже Q, тем шире полоса. Двойной щелчок по графику сбрасывает усиление."));
                         let (rect,resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(),132.0),Sense::click_and_drag());
                         let p = ui.painter_at(rect);
-                        p.rect_filled(rect,6.0,Color32::from_gray(21));
+                        p.rect_filled(rect,10.0,Color32::from_rgba_unmultiplied(12, 16, 24, 190));
+                        p.rect_stroke(rect,10.0,Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
                         for j in 1..4 {
                             let y=rect.top()+rect.height()*j as f32/4.0;
-                            p.line_segment([Pos2::new(rect.left(),y),Pos2::new(rect.right(),y)],Stroke::new(1.0,Color32::from_gray(57)));
+                            p.line_segment([Pos2::new(rect.left(),y),Pos2::new(rect.right(),y)],Stroke::new(1.0,Color32::from_rgba_unmultiplied(255, 255, 255, 22)));
                         }
                         let points: Vec<_> = (0..10).map(|i| Pos2::new(rect.left()+rect.width()*(cfg.eq_centers[i]/20.0).log10()/3.0,rect.center().y-cfg.eq_gains_db[i]*rect.height()/24.0)).collect();
                         let key = resp.id.with("active");
