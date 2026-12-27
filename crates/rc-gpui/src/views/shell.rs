@@ -1,55 +1,74 @@
 use crate::app::RustsoundGpuiApp;
+use crate::assets::icon_svg;
 use crate::text_input::ActiveTextField;
-use crate::theme::GpuiPalette;
-use crate::views::{action_pill, artwork_box, format_time_secs, text_box_display};
-use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
-use rc_audio::{PlayState, PlaybackSnapshot, PlaybackStage, RepeatMode};
-use rc_ui_core::i18n::{loc, tr};
-use rc_ui_core::prefs::NavPage;
-use rc_ui_core::theme::UiMode;
+use crate::theme::{GpuiPalette, rgba_u8};
+use crate::views::{artwork_box, format_time_secs, glass_capsule, icon_btn};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px};
+use rc_audio::{PlaybackSnapshot, RepeatMode};
+use rc_ui_core::i18n::loc;
+use rc_ui_core::prefs::{NavPage, NowPlayingSide};
 
+/// Borderless Nimbus top bar with floating Liquid Glass capsules:
+/// Left: Nimbus mark + back/forward + Search pill · Center: pill navigation · Right: utilities + window controls.
 pub fn render_topbar(
     app: &mut RustsoundGpuiApp,
     pal: &GpuiPalette,
     cx: &mut Context<RustsoundGpuiApp>,
 ) -> AnyElement {
+    let cur_page = app.hub.page;
     let can_back = app.hub.can_go_back();
     let can_fwd = app.hub.can_go_forward();
-    let search_focused = app.active_field == ActiveTextField::Search;
-    let is_glass = app.theme.mode == UiMode::CustomGlassStudio;
+    let transp = rgba_u8(0, 0, 0, 0);
 
-    div()
-        .h(px(44.0))
-        .w_full()
-        .px(px(12.0))
-        .bg(pal.topbar_bg)
-        .border_b_1()
-        .border_color(pal.border)
+    let nav_items = [
+        (NavPage::Home, loc("Home", "Главная")),
+        (NavPage::Feed, loc("Feed", "Лента")),
+        (NavPage::Reels, loc("Reels", "Рилсы")),
+        (NavPage::Friends, loc("Friends", "Друзья")),
+        (NavPage::Library, loc("Library", "Медиатека")),
+        (NavPage::Stats, loc("Stats", "Итоги")),
+    ];
+
+    // Left cluster: Nimbus wordmark + history capsule + Search Ctrl+K pill
+    let left = div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.start_window_move();
-        })
+        .gap(px(8.0))
         .child(
             div()
+                .id("brand_home")
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
+                .px(px(4.0))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hub.navigate_to(NavPage::Home);
+                    cx.notify();
+                }))
+                .child(icon_svg("icons/nimbus.svg").w(px(26.0)).h(px(18.0)).text_color(pal.text_primary))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(pal.sc_orange)
-                        .child("Rustsound"),
-                )
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child("Nimbus"),
+                ),
+        )
+        .child(
+            glass_capsule(pal, 999.0)
+                .px(px(4.0))
+                .py(px(3.0))
+                .gap(px(2.0))
                 .child(
-                    action_pill(
+                    icon_btn(
                         "tb_back",
-                        "←",
-                        pal.surface,
-                        if can_back { pal.text_primary } else { pal.text_secondary },
-                        pal,
+                        "icons/back.svg",
+                        26.0,
+                        14.0,
+                        if can_back { pal.text_primary } else { pal.text_muted },
+                        transp,
+                        pal.surface_hover,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.hub.go_back();
@@ -57,12 +76,14 @@ pub fn render_topbar(
                     })),
                 )
                 .child(
-                    action_pill(
+                    icon_btn(
                         "tb_fwd",
-                        "→",
-                        pal.surface,
-                        if can_fwd { pal.text_primary } else { pal.text_secondary },
-                        pal,
+                        "icons/forward.svg",
+                        26.0,
+                        14.0,
+                        if can_fwd { pal.text_primary } else { pal.text_muted },
+                        transp,
+                        pal.surface_hover,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.hub.go_forward();
@@ -71,220 +92,546 @@ pub fn render_topbar(
                 ),
         )
         .child(
-            div()
-                .w(px(340.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
+            glass_capsule(pal, 999.0)
+                .id("tb_search_pill")
+                .w(px(196.0))
+                .h(px(34.0))
+                .px(px(12.0))
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.glass_elevated))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.command_palette_open = true;
+                    this.active_field = ActiveTextField::CommandPalette;
+                    cx.notify();
+                }))
                 .child(
-                    text_box_display(
-                        "topbar_search",
-                        &app.hub.search_query,
-                        loc("Search tracks, artists or SoundCloud URL…", "Поиск треков, артистов или ссылка SoundCloud…"),
-                        search_focused,
-                        false,
-                        pal,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_field = ActiveTextField::Search;
-                        cx.notify();
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(icon_svg("icons/search.svg").size(px(14.0)).text_color(pal.text_secondary))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_secondary)
+                                .child(loc("Search…", "Поиск…")),
+                        ),
                 )
                 .child(
-                    action_pill("tb_go_search", "🔍", pal.surface, pal.text_primary, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.hub.submit_search();
-                            cx.notify();
-                        })),
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(pal.surface)
+                        .text_xs()
+                        .text_color(pal.text_muted)
+                        .child("Ctrl+K"),
                 ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    action_pill("tb_cmd_k", "Ctrl+K", pal.surface, pal.text_secondary, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.command_palette_open = !this.command_palette_open;
-                            if this.command_palette_open {
-                                this.active_field = ActiveTextField::CommandPalette;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    action_pill(
-                        "tb_studio",
-                        if is_glass { "Glass Studio" } else { "Classic" },
-                        if is_glass { pal.sc_orange } else { pal.surface },
-                        if is_glass { pal.accent_fg } else { pal.text_primary },
-                        pal,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.studio_drawer_open = !this.studio_drawer_open;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    action_pill("tb_zen", "Zen", pal.surface, pal.text_primary, pal)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_zen_mode(!this.zen_mode, window);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    action_pill("tb_mini", "Mini", pal.surface, pal.text_primary, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mini_mode = !this.mini_mode;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    action_pill("win_min", "—", pal.surface, pal.text_primary, pal)
-                        .on_click(|_, window, _| window.minimize_window()),
-                )
-                .child(
-                    action_pill("win_max", "□", pal.surface, pal.text_primary, pal)
-                        .on_click(|_, window, _| window.zoom_window()),
-                )
-                .child(
-                    action_pill("win_close", "✕", pal.surface, pal.err_red, pal)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.handle_close_request(window, cx);
-                        })),
-                ),
-        )
-        .into_any_element()
-}
+        );
 
-pub fn render_sidebar(
-    app: &mut RustsoundGpuiApp,
-    snap: &PlaybackSnapshot,
-    pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
-) -> AnyElement {
-    let cur_page = app.hub.page;
-    let nav_items = [
-        (NavPage::Home, "⌂", tr("nav.home")),
-        (NavPage::Feed, "◉", tr("nav.feed")),
-        (NavPage::Reels, "⚡", tr("nav.reels")),
-        (NavPage::Friends, "☺", tr("nav.friends")),
-        (NavPage::Library, "♫", tr("nav.library")),
-        (NavPage::Search, "⌕", tr("nav.search")),
-        (NavPage::Stats, "▤", tr("nav.stats")),
-        (NavPage::Settings, "⚙", tr("nav.settings")),
-    ];
-
-    let mut sb = div()
-        .w(px(210.0))
-        .h_full()
-        .flex_shrink_0()
-        .p(px(12.0))
-        .bg(pal.sidebar_bg)
-        .border_r_1()
-        .border_color(pal.border)
-        .flex()
-        .flex_col()
-        .justify_between();
-
-    let mut top = div().flex().flex_col().gap(px(4.0));
-    for (page, icon, label) in nav_items {
+    // Center cluster: floating Liquid Glass pill navigation bar
+    let mut center_nav = glass_capsule(pal, 999.0)
+        .px(px(5.0))
+        .py(px(4.0))
+        .gap(px(2.0));
+    for (page, label) in nav_items {
         let active = cur_page == page;
-        top = top.child(
+        center_nav = center_nav.child(
             div()
-                .id(("sb_nav", page as usize))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(pal.btn_rounding))
-                .bg(if active { pal.card_hover } else { pal.sidebar_bg })
-                .text_sm()
+                .id(("top_nav", page as usize))
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded(px(999.0))
+                .bg(if active { pal.glass_elevated } else { transp })
+                .text_xs()
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(if active { pal.text_primary } else { pal.text_secondary })
                 .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .hover(move |s| {
+                    if !active {
+                        s.bg(pal.surface).text_color(pal.text_primary)
+                    } else {
+                        s
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.images.cancel_stale_fetches();
                     this.hub.navigate_to(page);
                     cx.notify();
                 }))
-                .child(icon)
                 .child(label),
         );
     }
 
-    top = top.child(
-        div()
-            .mt(px(10.0))
-            .child(
-                action_pill(
-                    "sb_wave",
-                    if snap.personal_wave {
-                        loc("Personal Wave · ON", "Моя Волна · ВКЛ")
-                    } else {
-                        loc("Start Personal Wave", "Запустить Мою Волну")
-                    },
-                    if snap.personal_wave { pal.sc_orange } else { pal.surface },
-                    if snap.personal_wave { pal.accent_fg } else { pal.text_primary },
-                    pal,
+    // Right cluster: utility capsule (Dynamic Island, Settings, My Profile) + clean window controls
+    let settings_active = cur_page == NavPage::Settings;
+    let island_on = app.island_enabled;
+    let right = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            glass_capsule(pal, 999.0)
+                .px(px(5.0))
+                .py(px(3.0))
+                .gap(px(3.0))
+                .child(
+                    icon_btn(
+                        "tb_island",
+                        "icons/island.svg",
+                        28.0,
+                        15.0,
+                        if island_on { pal.accent } else { pal.text_secondary },
+                        if island_on { pal.accent_soft } else { transp },
+                        pal.surface_hover,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_dynamic_island(cx);
+                        cx.notify();
+                    })),
                 )
-                .w_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let seed = this.audio.current_track().map(|t| t.id);
-                    this.audio.start_personal_wave(seed);
-                    cx.notify();
-                })),
+                .child(
+                    icon_btn(
+                        "tb_settings",
+                        "icons/settings.svg",
+                        28.0,
+                        15.0,
+                        if settings_active { pal.text_primary } else { pal.text_secondary },
+                        if settings_active { pal.surface_hover } else { transp },
+                        pal.surface_hover,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.navigate_to(NavPage::Settings);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    icon_btn(
+                        "tb_profile",
+                        "icons/user.svg",
+                        28.0,
+                        15.0,
+                        pal.text_secondary,
+                        transp,
+                        pal.surface_hover,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let rc_ui_core::hub::AuthPhase::Authenticated(ref me) = this.hub.auth {
+                            this.hub.open_artist(me.id);
+                        } else {
+                            this.hub.navigate_to(NavPage::Friends);
+                        }
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    icon_btn(
+                        "win_min",
+                        "icons/minimize.svg",
+                        28.0,
+                        14.0,
+                        pal.text_secondary,
+                        transp,
+                        pal.surface_hover,
+                    )
+                    .on_click(|_, window, _| window.minimize_window()),
+                )
+                .child(
+                    icon_btn(
+                        "win_max",
+                        "icons/maximize.svg",
+                        28.0,
+                        12.0,
+                        pal.text_secondary,
+                        transp,
+                        pal.surface_hover,
+                    )
+                    .on_click(|_, window, _| window.zoom_window()),
+                )
+                .child(
+                    icon_btn(
+                        "win_close",
+                        "icons/close.svg",
+                        28.0,
+                        14.0,
+                        pal.text_secondary,
+                        transp,
+                        rgba_u8(232, 17, 35, 220),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.handle_close_request(window, cx);
+                    })),
+                ),
+        );
+
+    div()
+        .h(px(58.0))
+        .w_full()
+        .px(px(16.0))
+        .bg(pal.topbar_bg)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        })
+        .child(left)
+        .child(center_nav)
+        .child(right)
+        .into_any_element()
+}
+
+/// Spotify-style Liquid Glass «Сейчас играет» side panel (Right default / Left / Hidden).
+pub fn render_now_playing_panel(
+    app: &mut RustsoundGpuiApp,
+    snap: &PlaybackSnapshot,
+    pal: &GpuiPalette,
+    cx: &mut Context<RustsoundGpuiApp>,
+) -> AnyElement {
+    let cur = snap.current_track.clone();
+    let art = app
+        .images
+        .get_or_load_current_track(cur.as_ref().and_then(|t| t.best_artwork_url()).as_deref());
+    let transp = rgba_u8(0, 0, 0, 0);
+    let acc = pal.accent_rgb;
+
+    let mut panel = div()
+        .w(px(292.0))
+        .h_full()
+        .flex_shrink_0()
+        .mx(px(10.0))
+        .mb(px(10.0))
+        .p(px(16.0))
+        .rounded(px(22.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.glass_rim)
+        .shadow(vec![
+            gpui::BoxShadow {
+                color: rgba_u8(0, 0, 0, if pal.is_light { 24 } else { 96 }).into(),
+                offset: gpui::point(px(0.0), px(14.0)),
+                blur_radius: px(36.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: rgba_u8(255, 255, 255, if pal.is_light { 185 } else { 44 }).into(),
+                offset: gpui::point(px(0.0), px(1.0)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ])
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .overflow_hidden();
+
+    // Header
+    panel = panel.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_primary)
+                    .child(loc("Now playing", "Сейчас играет")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        icon_btn(
+                            "np_zen",
+                            "icons/zen.svg",
+                            26.0,
+                            13.0,
+                            pal.text_secondary,
+                            transp,
+                            pal.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_zen_mode(true, window);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        icon_btn(
+                            "np_close",
+                            "icons/close.svg",
+                            26.0,
+                            13.0,
+                            pal.text_secondary,
+                            transp,
+                            pal.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.prefs.now_playing_side = NowPlayingSide::Hidden;
+                            this.hub.save_prefs();
+                            cx.notify();
+                        })),
+                    ),
             ),
     );
 
-    let bottom = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            action_pill(
-                "sb_queue_btn",
-                format!(
-                    "{} ({})",
-                    loc("Queue", "Очередь"),
-                    snap.queue.len()
-                ),
-                if app.queue_open { pal.card_hover } else { pal.surface },
-                pal.text_primary,
-                pal,
+    if let Some(ref tr) = cur {
+        let liked = app.hub.liked_ids.contains(&tr.id);
+        let tr_like = tr.clone();
+        let tr_hero = tr.clone();
+        let tr_vibe = tr.clone();
+        let artist_id = tr.user.id;
+        let artist_name = tr.user.display_name().to_string();
+
+        // Large cover + title/artist/heart
+        panel = panel
+            .child(
+                div()
+                    .id("np_cover")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_zen_mode(true, window);
+                        cx.notify();
+                    }))
+                    .child(artwork_box(art, 258.0, 16.0, pal)),
             )
-            .w_full()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.queue_open = !this.queue_open;
-                cx.notify();
-            })),
-        )
-        .child(
-            action_pill(
-                "sb_perf_hud",
-                if app.hub.prefs.perf_hud_open {
-                    "Perf HUD: ON"
-                } else {
-                    "Perf HUD (Ctrl+Shift+P)"
-                },
-                pal.surface,
-                pal.text_secondary,
-                pal,
-            )
-            .w_full()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.hub.prefs.perf_hud_open = !this.hub.prefs.perf_hud_open;
-                this.hub.save_prefs();
-                cx.notify();
-            })),
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("np_meta")
+                            .flex_1()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hub.open_track_hero(tr_hero.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(tr.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .child(artist_name.clone()),
+                            ),
+                    )
+                    .child(
+                        icon_btn(
+                            "np_heart",
+                            if liked { "icons/heart_filled.svg" } else { "icons/heart.svg" },
+                            32.0,
+                            18.0,
+                            if liked { pal.heart_red } else { pal.text_secondary },
+                            transp,
+                            pal.surface_hover,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hub.toggle_like(&tr_like);
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        // Cover-accented Lyrics preview card
+        let lyrics_bg = if pal.is_light {
+            rgba_u8(acc[0], acc[1], acc[2], 36)
+        } else {
+            rgba_u8(acc[0], acc[1], acc[2], 44)
+        };
+        let mut lyr_body = div().flex().flex_col().gap(px(5.0));
+        if let Some(ref lyr) = app.hub.current_lyrics {
+            if !lyr.synced.is_empty() {
+                let active_idx = lyr
+                    .synced
+                    .iter()
+                    .rposition(|l| snap.position_secs + lyr.offset_secs >= l.time_secs)
+                    .unwrap_or(0);
+                let start = active_idx.saturating_sub(1);
+                let end = (active_idx + 3).min(lyr.synced.len());
+                for idx in start..end {
+                    let is_cur = idx == active_idx;
+                    lyr_body = lyr_body.child(
+                        div()
+                            .text_sm()
+                            .font_weight(if is_cur { FontWeight::BOLD } else { FontWeight::NORMAL })
+                            .text_color(if is_cur { pal.text_primary } else { pal.text_secondary })
+                            .child(lyr.synced[idx].text.clone()),
+                    );
+                }
+            } else if let Some(ref plain) = lyr.plain {
+                let snippet: String = plain.lines().take(3).collect::<Vec<_>>().join("\n");
+                lyr_body = lyr_body.child(div().text_xs().text_color(pal.text_secondary).child(snippet));
+            } else {
+                lyr_body = lyr_body.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child(loc("Lyrics not found", "Текст не найден")),
+                );
+            }
+        } else {
+            lyr_body = lyr_body.child(
+                div()
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(if app.hub.lyrics_loading {
+                        loc("Searching lyrics…", "Поиск текста…")
+                    } else {
+                        loc("Open lyrics", "Нажми, чтобы загрузить текст")
+                    }),
+            );
+        }
+
+        panel = panel.child(
+            div()
+                .id("np_lyrics_card")
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(lyrics_bg)
+                .border_1()
+                .border_color(rgba_u8(acc[0], acc[1], acc[2], 62))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.lyrics_open = true;
+                    if let Some(t) = this.audio.current_track() {
+                        this.hub.ensure_lyrics_for_track(&t);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(loc("Lyrics preview", "Предпросмотр текста")),
+                        )
+                        .child(icon_svg("icons/zen.svg").size(px(12.0)).text_color(pal.text_secondary)),
+                )
+                .child(lyr_body),
         );
 
-    sb = sb.child(top).child(bottom);
-    sb.into_any_element()
+        // About artist card
+        panel = panel.child(
+            div()
+                .id("np_artist_card")
+                .p(px(12.0))
+                .rounded(px(16.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.surface_hover))
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.hub.open_artist(artist_id);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_secondary)
+                                .child(loc("About artist", "Об исполнителе")),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(artist_name),
+                        ),
+                )
+                .child(icon_svg("icons/forward.svg").size(px(14.0)).text_color(pal.text_secondary)),
+        );
+
+        // Similar vibe button
+        panel = panel.child(
+            div()
+                .id("np_similar_vibe")
+                .h(px(36.0))
+                .rounded(px(999.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.surface_hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(7.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.audio.start_personal_wave(Some(tr_vibe.id));
+                    this.hub.push_toast(loc("Wave tuned to this vibe", "Волна настроена на этот вайб"));
+                    cx.notify();
+                }))
+                .child(icon_svg("icons/sparkle.svg").size(px(14.0)).text_color(pal.accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(loc("Similar vibe next", "Похожий вайб далее")),
+                ),
+        );
+    } else {
+        panel = panel.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(icon_svg("icons/nimbus.svg").w(px(56.0)).h(px(38.0)).text_color(pal.text_muted))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.text_secondary)
+                        .child(loc("Start playing a track", "Включи любой трек")),
+                ),
+        );
+    }
+
+    panel.into_any_element()
 }
 
+/// Centered floating Liquid Glass bottom player dock (stays visible even with Dynamic Island ON).
 pub fn render_bottom_player(
     app: &mut RustsoundGpuiApp,
     snap: &PlaybackSnapshot,
@@ -296,22 +643,36 @@ pub fn render_bottom_player(
         .images
         .get_or_load_current_track(cur.as_ref().and_then(|t| t.small_artwork_url()).as_deref());
     let playing = snap.state.is_active();
+    let transp = rgba_u8(0, 0, 0, 0);
     let prog = if snap.duration_secs > 0.1 {
         (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
 
-    // Left: current track cover + title + artist + like
-    let mut left = div().w(px(260.0)).flex().items_center().gap(px(10.0)).overflow_hidden();
-    left = left.child(artwork_box(art, 42.0, 6.0, pal));
+    // Left: cover (click -> Zen Fullscreen) + Title/Artist + red Heart
+    let mut left = div()
+        .w(px(260.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("pl_cover_zen")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_zen_mode(true, window);
+                    cx.notify();
+                }))
+                .child(artwork_box(art, 44.0, 10.0, pal)),
+        );
+
     if let Some(ref tr) = cur {
         let tr_open = tr.clone();
+        let tr_like = tr.clone();
         let artist_id = tr.user.id;
         let liked = app.hub.liked_ids.contains(&tr.id);
-        let pending = app.hub.is_like_pending(tr.id);
-        let tr_like = tr.clone();
-        let tr_pl = tr.clone();
         left = left
             .child(
                 div()
@@ -323,6 +684,7 @@ pub fn render_bottom_player(
                         div()
                             .id("pl_open_track")
                             .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -345,30 +707,19 @@ pub fn render_bottom_player(
                     ),
             )
             .child(
-                action_pill(
+                icon_btn(
                     "pl_like_btn",
-                    if pending {
-                        "…"
-                    } else if liked {
-                        "♥"
-                    } else {
-                        "♡"
-                    },
-                    pal.surface,
-                    if liked { pal.sc_orange } else { pal.text_secondary },
-                    pal,
+                    if liked { "icons/heart_filled.svg" } else { "icons/heart.svg" },
+                    30.0,
+                    16.0,
+                    if liked { pal.heart_red } else { pal.text_secondary },
+                    transp,
+                    pal.surface_hover,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.hub.toggle_like(&tr_like);
                     cx.notify();
                 })),
-            )
-            .child(
-                action_pill("pl_add_pl", "+", pal.surface, pal.text_secondary, pal)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hub.add_to_playlist_track = Some(tr_pl.clone());
-                        cx.notify();
-                    })),
             );
     } else {
         left = left.child(
@@ -379,25 +730,25 @@ pub fn render_bottom_player(
         );
     }
 
-    // Center: transport + interactive waveform/progress scrubber + playback stage badge
-    let mut center = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.0));
-
-    let mut transport = div()
+    // Center: crisp transport controls + waveform scrubber with timestamps
+    let play_fg = if pal.is_light {
+        rgba_u8(255, 255, 255, 255)
+    } else {
+        rgba_u8(12, 14, 20, 255)
+    };
+    let transport = div()
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
-            action_pill(
+            icon_btn(
                 "pl_shuffle",
-                "⇄",
-                if snap.shuffle { pal.sc_orange } else { pal.surface },
-                if snap.shuffle { pal.accent_fg } else { pal.text_secondary },
-                pal,
+                "icons/shuffle.svg",
+                28.0,
+                14.0,
+                if snap.shuffle { pal.accent } else { pal.text_secondary },
+                if snap.shuffle { pal.accent_soft } else { transp },
+                pal.surface_hover,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.audio.toggle_shuffle();
@@ -405,50 +756,63 @@ pub fn render_bottom_player(
             })),
         )
         .child(
-            action_pill("pl_prev", "⏮", pal.surface, pal.text_primary, pal)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.audio.prev_track();
-                    cx.notify();
-                })),
+            icon_btn(
+                "pl_prev",
+                "icons/prev.svg",
+                30.0,
+                15.0,
+                pal.text_primary,
+                transp,
+                pal.surface_hover,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.audio.prev_track();
+                cx.notify();
+            })),
         )
         .child(
-            action_pill(
+            icon_btn(
                 "pl_toggle",
-                if matches!(snap.state, PlayState::Loading | PlayState::Buffering) {
-                    "…"
-                } else if playing {
-                    "⏸"
-                } else {
-                    "▶"
-                },
-                pal.sc_orange,
-                pal.accent_fg,
-                pal,
+                if playing { "icons/pause.svg" } else { "icons/play.svg" },
+                38.0,
+                16.0,
+                play_fg,
+                pal.text_primary,
+                pal.text_primary,
             )
-            .w(px(36.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.audio.toggle_play_pause();
                 cx.notify();
             })),
         )
         .child(
-            action_pill("pl_next", "⏭", pal.surface, pal.text_primary, pal)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.audio.next_track();
-                    cx.notify();
-                })),
+            icon_btn(
+                "pl_next",
+                "icons/next.svg",
+                30.0,
+                15.0,
+                pal.text_primary,
+                transp,
+                pal.surface_hover,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.audio.next_track();
+                cx.notify();
+            })),
         )
         .child(
-            action_pill(
+            icon_btn(
                 "pl_repeat",
-                match snap.repeat {
-                    RepeatMode::Off => "↻",
-                    RepeatMode::All => "↻ All",
-                    RepeatMode::One => "↻ 1",
+                if snap.repeat == RepeatMode::One {
+                    "icons/repeat_one.svg"
+                } else {
+                    "icons/repeat.svg"
                 },
-                if snap.repeat != RepeatMode::Off { pal.sc_orange } else { pal.surface },
-                if snap.repeat != RepeatMode::Off { pal.accent_fg } else { pal.text_secondary },
-                pal,
+                28.0,
+                14.0,
+                if snap.repeat != RepeatMode::Off { pal.accent } else { pal.text_secondary },
+                if snap.repeat != RepeatMode::Off { pal.accent_soft } else { transp },
+                pal.surface_hover,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.audio.cycle_repeat();
@@ -456,65 +820,27 @@ pub fn render_bottom_player(
             })),
         );
 
-    if matches!(
-        snap.playback_stage,
-        PlaybackStage::WaitingNetwork
-            | PlaybackStage::DecodingAudio
-            | PlaybackStage::WaitingAudioDevice
-            | PlaybackStage::Error
-    ) {
-        let col = match snap.playback_stage {
-            PlaybackStage::Error => pal.err_red,
-            PlaybackStage::WaitingAudioDevice => pal.warn_amber,
-            _ => pal.sc_orange,
-        };
-        transport = transport.child(
-            div()
-                .ml(px(8.0))
-                .text_xs()
-                .text_color(col)
-                .child(snap.playback_stage.label_ru()),
-        );
-        if matches!(
-            snap.playback_stage,
-            PlaybackStage::Error | PlaybackStage::WaitingAudioDevice
-        ) {
-            transport = transport
-                .child(
-                    action_pill("pl_retry_cur", loc("Retry", "Повторить"), pal.surface, pal.text_primary, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.audio.retry_current_track();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    action_pill("pl_open_diag", loc("Diag", "Диаг."), pal.surface, pal.warn_amber, pal)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.hub.navigate_to(NavPage::Settings);
-                            cx.notify();
-                        })),
-                );
-        }
-    }
-
-    // Scrubber bar composed of 32 clickable segments (or live waveform peaks when available)
     let peaks_opt = cur.as_ref().and_then(|t| app.hub.waveforms.get(&t.id).cloned());
-    let mut bars = div().flex_1().h(px(18.0)).flex().items_center().gap(px(2.0));
-    let segs = 36usize;
+    let mut bars = div().flex_1().h(px(14.0)).flex().items_center().gap(px(2.0));
+    let segs = 40usize;
     for i in 0..segs {
         let frac = (i as f32 + 0.5) / segs as f32;
         let amp = peaks_opt
             .as_ref()
             .and_then(|p| p.get((i * p.len()) / segs).copied())
-            .unwrap_or(0.45)
-            .clamp(0.18, 1.0);
-        let h_px = (amp * 15.0).max(3.0);
-        let bar_col = if frac <= prog {
-            pal.sc_orange
-        } else if frac <= snap.buffered_fraction {
-            pal.text_secondary
+            .unwrap_or(0.55)
+            .clamp(0.2, 1.0);
+        let h_px = if peaks_opt.is_some() {
+            (amp * 13.0).max(3.0)
         } else {
-            pal.surface
+            4.0
+        };
+        let col = if frac <= prog {
+            pal.text_primary
+        } else if frac <= snap.buffered_fraction {
+            pal.text_muted
+        } else {
+            pal.surface_hover
         };
         let seek_frac = (i as f32) / segs as f32;
         bars = bars.child(
@@ -522,8 +848,8 @@ pub fn render_bottom_player(
                 .id(("scrub_bar", i))
                 .flex_1()
                 .h(px(h_px))
-                .rounded(px(1.5))
-                .bg(bar_col)
+                .rounded(px(2.0))
+                .bg(col)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.audio.seek_fraction(seek_frac);
@@ -532,56 +858,42 @@ pub fn render_bottom_player(
         );
     }
 
-    let scrub_row = div()
-        .w_full()
-        .max_w(px(520.0))
+    let center = div()
+        .flex_1()
+        .max_w(px(500.0))
         .flex()
+        .flex_col()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(4.0))
+        .child(transport)
         .child(
             div()
-                .text_xs()
-                .text_color(pal.text_secondary)
-                .child(format_time_secs(snap.position_secs)),
-        )
-        .child(bars)
-        .child(
-            div()
-                .text_xs()
-                .text_color(pal.text_secondary)
-                .child(format_time_secs(snap.duration_secs)),
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_xs().text_color(pal.text_secondary).child(format_time_secs(snap.position_secs)))
+                .child(bars)
+                .child(div().text_xs().text_color(pal.text_secondary).child(format_time_secs(snap.duration_secs))),
         );
 
-    center = center.child(transport).child(scrub_row);
-
-    // Right: EQ/DSP, Lyrics, Sleep Timer, Volume control
+    // Right: compact SVG action row + mute/volume
     let vol_pct = (snap.volume * 100.0).round() as u32;
     let right = div()
-        .w(px(265.0))
+        .w(px(240.0))
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(5.0))
+        .gap(px(3.0))
         .child(
-            action_pill(
-                "pl_dsp",
-                "EQ",
-                if app.dsp_open { pal.sc_orange } else { pal.surface },
-                if app.dsp_open { pal.accent_fg } else { pal.text_primary },
-                pal,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dsp_open = !this.dsp_open;
-                cx.notify();
-            })),
-        )
-        .child(
-            action_pill(
+            icon_btn(
                 "pl_lyrics",
-                "Lyrics",
-                if app.lyrics_open { pal.sc_orange } else { pal.surface },
-                if app.lyrics_open { pal.accent_fg } else { pal.text_primary },
-                pal,
+                "icons/lyrics.svg",
+                28.0,
+                15.0,
+                if app.lyrics_open { pal.accent } else { pal.text_secondary },
+                if app.lyrics_open { pal.accent_soft } else { transp },
+                pal.surface_hover,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.lyrics_open = !this.lyrics_open;
@@ -594,20 +906,33 @@ pub fn render_bottom_player(
             })),
         )
         .child(
-            action_pill(
+            icon_btn(
+                "pl_eq",
+                "icons/eq.svg",
+                28.0,
+                15.0,
+                if app.dsp_open { pal.accent } else { pal.text_secondary },
+                if app.dsp_open { pal.accent_soft } else { transp },
+                pal.surface_hover,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dsp_open = !this.dsp_open;
+                cx.notify();
+            })),
+        )
+        .child(
+            icon_btn(
                 "pl_sleep",
-                "☾",
+                "icons/sleep.svg",
+                28.0,
+                14.0,
                 if app.sleep_open || snap.sleep_mode != rc_audio::SleepTimerMode::Off {
-                    pal.sc_orange
+                    pal.accent
                 } else {
-                    pal.surface
+                    pal.text_secondary
                 },
-                if app.sleep_open || snap.sleep_mode != rc_audio::SleepTimerMode::Off {
-                    pal.accent_fg
-                } else {
-                    pal.text_primary
-                },
-                pal,
+                if app.sleep_open { pal.accent_soft } else { transp },
+                pal.surface_hover,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sleep_open = !this.sleep_open;
@@ -615,23 +940,29 @@ pub fn render_bottom_player(
             })),
         )
         .child(
-            action_pill("pl_vol_down", "−", pal.surface, pal.text_primary, pal)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.audio.adjust_volume(-0.08);
-                    cx.notify();
-                })),
+            icon_btn(
+                "pl_queue",
+                "icons/queue.svg",
+                28.0,
+                15.0,
+                if app.queue_open { pal.accent } else { pal.text_secondary },
+                if app.queue_open { pal.accent_soft } else { transp },
+                pal.surface_hover,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.queue_open = !this.queue_open;
+                cx.notify();
+            })),
         )
         .child(
-            action_pill(
+            icon_btn(
                 "pl_mute",
-                if snap.muted {
-                    "🔇".to_string()
-                } else {
-                    format!("{vol_pct}%")
-                },
-                pal.surface,
-                pal.text_primary,
-                pal,
+                if snap.muted { "icons/mute.svg" } else { "icons/volume.svg" },
+                28.0,
+                15.0,
+                pal.text_secondary,
+                transp,
+                pal.surface_hover,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.audio.toggle_mute();
@@ -639,26 +970,62 @@ pub fn render_bottom_player(
             })),
         )
         .child(
-            action_pill("pl_vol_up", "+", pal.surface, pal.text_primary, pal)
+            div()
+                .id("pl_vol_step")
+                .w(px(36.0))
+                .text_xs()
+                .text_color(pal.text_secondary)
+                .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.audio.adjust_volume(0.08);
+                    let cur_v = this.audio.snapshot().volume;
+                    let next_v = if cur_v >= 0.95 { 0.35 } else { (cur_v + 0.15).min(1.0) };
+                    this.audio.set_volume(next_v);
                     cx.notify();
-                })),
+                }))
+                .child(format!("{vol_pct}%")),
         );
 
+    // Floating centered Liquid Glass capsule dock!
     div()
-        .h(px(72.0))
         .w_full()
-        .px(px(14.0))
-        .bg(pal.player_bg)
-        .border_t_1()
-        .border_color(pal.border)
+        .pb(px(12.0))
+        .px(px(20.0))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(left)
-        .child(center)
-        .child(right)
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(1080.0))
+                .h(px(68.0))
+                .px(px(16.0))
+                .rounded(px(22.0))
+                .bg(pal.player_bg)
+                .border_1()
+                .border_color(pal.glass_rim)
+                .shadow(vec![
+                    gpui::BoxShadow {
+                        color: rgba_u8(0, 0, 0, if pal.is_light { 34 } else { 118 }).into(),
+                        offset: gpui::point(px(0.0), px(16.0)),
+                        blur_radius: px(42.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    },
+                    gpui::BoxShadow {
+                        color: rgba_u8(255, 255, 255, if pal.is_light { 200 } else { 56 }).into(),
+                        offset: gpui::point(px(0.0), px(1.0)),
+                        blur_radius: px(1.5),
+                        spread_radius: px(0.0),
+                        inset: true,
+                    },
+                ])
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(left)
+                .child(center)
+                .child(right),
+        )
         .into_any_element()
 }

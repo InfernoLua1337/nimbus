@@ -1,15 +1,17 @@
 use crate::images::GpuiImageStore;
+use crate::island::{IslandState, SharedIslandState, spawn_island_window};
 use crate::text_input::{ActiveTextField, apply_key_to_buffer};
-use crate::theme::{backdrop_appearance, palette_from_theme};
+use crate::theme::{backdrop_appearance, palette_from_theme, rgba_u8};
 use crate::views::{auth, overlays, pages, shell};
-use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*};
+use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px};
 use parking_lot::Mutex;
 use rc_audio::{AudioEngine, PlaybackSnapshot};
+use rc_core::WaveFilter;
 use rc_ui_core::anim::{AnimKind, AnimSlot, FramePacing, FrameScheduleInput, TransitionManager, compute_frame_pacing};
 use rc_ui_core::hub::{AuthPhase, CoreHub};
 use rc_ui_core::i18n::{LanguageSetting, is_russian};
 use rc_ui_core::perf::{PerfTelemetry, SupportReportContext};
-use rc_ui_core::prefs::{CloseBehavior, NavPage};
+use rc_ui_core::prefs::{CloseBehavior, NavPage, NowPlayingSide};
 use rc_ui_core::theme::{UiMode, UiThemeState};
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot};
 use std::sync::Arc;
@@ -40,6 +42,12 @@ pub struct RustsoundGpuiApp {
     pub command_palette_query: String,
     pub import_review_filter: u8,
     pub discord_enabled: bool,
+    pub wave_filter: WaveFilter,
+    pub profile_tab: u8,
+    pub mouse_pos: [f32; 2],
+    pub island_enabled: bool,
+    pub island_state: SharedIslandState,
+    island_spawned: bool,
     pub cached_output_devices: Vec<String>,
     tray_rx: Option<Receiver<TrayCommand>>,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
@@ -70,8 +78,19 @@ impl RustsoundGpuiApp {
         tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
     ) -> Self {
         let cached_output_devices = audio.list_output_devices();
+        let st = hub.api.storage();
+        let wave_filter: WaveFilter = st.get_json("wave_filter_v1").unwrap_or_default();
+        let island_enabled: bool = st.get_json("dynamic_island_enabled_v1").unwrap_or(false);
+        let mut theme = theme;
+        if !st.get_json::<bool>("ui_new_glass_v4").unwrap_or(false) {
+            theme.mode = UiMode::CustomGlassStudio;
+            let _ = st.set_json("ui_theme_state_v2", &theme);
+            let _ = st.set_json("ui_new_glass_v4", &true);
+        }
+        audio.set_wave_filter(wave_filter.clone());
         let mut anims = TransitionManager::new(hub.prefs.animations_enabled);
         anims.trigger(AnimSlot::AppReveal, 0.0, 1.0, AnimKind::AppReveal);
+        let island_state = Arc::new(Mutex::new(IslandState::default()));
         Self {
             hub,
             audio,
@@ -96,6 +115,12 @@ impl RustsoundGpuiApp {
             command_palette_query: String::new(),
             import_review_filter: 0,
             discord_enabled,
+            wave_filter,
+            profile_tab: 0,
+            mouse_pos: [680.0, 260.0],
+            island_enabled,
+            island_state,
+            island_spawned: false,
             cached_output_devices,
             tray_rx,
             tray_snapshot,
@@ -115,6 +140,76 @@ impl RustsoundGpuiApp {
         self.hub.rt.spawn_blocking(move || {
             let _ = st.set_json("ui_theme_state_v2", &theme);
         });
+    }
+
+    pub fn save_wave_filter(&self) {
+        let st = self.hub.api.storage();
+        let wf = self.wave_filter.clone();
+        self.audio.set_wave_filter(wf.clone());
+        self.hub.rt.spawn_blocking(move || {
+            let _ = st.set_json("wave_filter_v1", &wf);
+        });
+    }
+
+    pub fn toggle_dynamic_island(&mut self, cx: &mut Context<Self>) {
+        self.island_enabled = !self.island_enabled;
+        let st = self.hub.api.storage();
+        let on = self.island_enabled;
+        self.hub.rt.spawn_blocking(move || {
+            let _ = st.set_json("dynamic_island_enabled_v1", &on);
+        });
+        if self.island_enabled && !self.island_spawned {
+            self.ensure_island_window(cx);
+        }
+        self.island_state.lock().enabled = self.island_enabled;
+    }
+
+    fn ensure_island_window(&mut self, cx: &mut Context<Self>) {
+        if self.island_spawned {
+            return;
+        }
+        self.island_spawned = true;
+        spawn_island_window(cx, self.island_state.clone(), self.audio.clone());
+    }
+
+    fn sync_island_state(&mut self, snap: &PlaybackSnapshot, pal: &crate::theme::GpuiPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let (want_open, want_like) = {
+            let mut st = self.island_state.lock();
+            let o = std::mem::take(&mut st.pending_open_main);
+            let l = std::mem::take(&mut st.pending_toggle_like);
+            (o, l)
+        };
+        if want_open {
+            window.activate_window();
+            cx.activate(true);
+        }
+        if want_like
+            && let Some(tr) = self.audio.current_track()
+        {
+            self.hub.toggle_like(&tr);
+        }
+        if !self.island_enabled {
+            self.island_state.lock().enabled = false;
+            return;
+        }
+        let cur = snap.current_track.as_ref();
+        let art = self
+            .images
+            .get_or_load_current_track(cur.and_then(|t| t.small_artwork_url()).as_deref());
+        let mut st = self.island_state.lock();
+        st.enabled = true;
+        st.hide_in_fullscreen = self.hub.prefs.hide_island_in_fullscreen;
+        st.is_light = pal.is_light;
+        st.is_playing = snap.state.is_active();
+        st.is_liked = cur.is_some_and(|t| self.hub.liked_ids.contains(&t.id));
+        st.title = cur.map(|t| t.title.clone()).unwrap_or_default();
+        st.artist = cur
+            .map(|t| t.user.display_name().to_string())
+            .unwrap_or_default();
+        st.position_secs = snap.position_secs;
+        st.duration_secs = snap.duration_secs;
+        st.accent_rgb = pal.accent_rgb;
+        st.artwork = art;
     }
 
     pub fn set_zen_mode(&mut self, enable: bool, window: &mut Window) {
@@ -465,6 +560,12 @@ impl RustsoundGpuiApp {
         }
 
         // Global playback shortcuts when no text field is focused
+        if key == "/" {
+            self.command_palette_open = true;
+            self.active_field = ActiveTextField::CommandPalette;
+            cx.notify();
+            return;
+        }
         if key == "space" {
             self.audio.toggle_play_pause();
             cx.notify();
@@ -531,6 +632,9 @@ impl gpui::Render for RustsoundGpuiApp {
                 self.hub.prefs.transparent_window,
                 self.safe_mode,
             ));
+            if self.island_enabled {
+                self.ensure_island_window(cx);
+            }
         }
 
         // Save window size occasionally off UI thread
@@ -583,6 +687,7 @@ impl gpui::Render for RustsoundGpuiApp {
             self.hub.prefs.transparent_window,
             self.safe_mode,
         );
+        self.sync_island_state(&snap, &pal, window, cx);
 
         let pacing = compute_frame_pacing(FrameScheduleInput {
             monitor_hz: rc_ui_core::win_sys::monitor_refresh_hz(0),
@@ -593,7 +698,7 @@ impl gpui::Render for RustsoundGpuiApp {
             visualizer_visible: false,
             focused: true,
             hidden_or_minimized: false,
-            widgets_active: false,
+            widgets_active: self.island_enabled,
             battery_or_game_mode: false,
             ultra_lite: matches!(
                 self.hub.prefs.performance_profile,
@@ -617,19 +722,24 @@ impl gpui::Render for RustsoundGpuiApp {
         } else if self.mini_mode {
             overlays::render_mini_view(self, &snap, &pal, cx)
         } else {
+            let side = self.hub.prefs.now_playing_side;
+            let main_page = div()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .child(pages::render_active_page(self, &snap, &pal, cx));
             let mut middle = div()
                 .flex_1()
                 .w_full()
                 .overflow_hidden()
-                .flex()
-                .child(shell::render_sidebar(self, &snap, &pal, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .overflow_hidden()
-                        .child(pages::render_active_page(self, &snap, &pal, cx)),
-                );
+                .flex();
+            if side == NowPlayingSide::Left {
+                middle = middle.child(shell::render_now_playing_panel(self, &snap, &pal, cx));
+            }
+            middle = middle.child(main_page);
+            if side == NowPlayingSide::Right {
+                middle = middle.child(shell::render_now_playing_panel(self, &snap, &pal, cx));
+            }
             if self.queue_open {
                 middle = middle.child(overlays::render_queue_drawer(&snap, &pal, cx));
             }
@@ -644,17 +754,106 @@ impl gpui::Render for RustsoundGpuiApp {
         };
 
         let overlay_els = overlays::render_overlays(self, &snap, &pal, cx);
+        let acc = pal.accent_rgb;
+        let main_glow_a = if pal.is_light { 96 } else { 88 };
+        let sec_glow_a = if pal.is_light { 62 } else { 54 };
+        let cursor_glow_a = if pal.is_light { 58 } else { 42 };
+        let mx = self.mouse_pos[0];
+        let my = self.mouse_pos[1];
+
+        // Analytic D3D11 Gaussian aurora light orbs (zero hard edges, zero banding, zero extra RAM!)
+        let aura_layer = if !pal.is_legacy {
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    // Primary cover-accented upper aurora glow behind borderless hero & pill bar
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-90.0))
+                            .left(px(cur_sz[0] * 0.5 - 240.0))
+                            .w(px(480.0))
+                            .h(px(220.0))
+                            .rounded(px(240.0))
+                            .shadow(vec![gpui::BoxShadow {
+                                color: rgba_u8(acc[0], acc[1], acc[2], main_glow_a).into(),
+                                offset: gpui::point(px(0.0), px(40.0)),
+                                blur_radius: px(190.0),
+                                spread_radius: px(60.0),
+                                inset: false,
+                            }]),
+                    )
+                    // Secondary soft ambient counterweight glow
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(-110.0))
+                            .right(px(60.0))
+                            .w(px(340.0))
+                            .h(px(200.0))
+                            .rounded(px(170.0))
+                            .shadow(vec![gpui::BoxShadow {
+                                color: rgba_u8(
+                                    acc[0].saturating_add(24),
+                                    acc[1].saturating_add(14),
+                                    acc[2].saturating_add(44),
+                                    sec_glow_a,
+                                )
+                                .into(),
+                                offset: gpui::point(px(0.0), px(0.0)),
+                                blur_radius: px(170.0),
+                                spread_radius: px(40.0),
+                                inset: false,
+                            }]),
+                    )
+                    // Subtle cursor-following light halo on BOTH Dark and Light themes
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(mx - 10.0))
+                            .top(px(my - 10.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(10.0))
+                            .shadow(vec![gpui::BoxShadow {
+                                color: rgba_u8(acc[0], acc[1], acc[2], cursor_glow_a).into(),
+                                offset: gpui::point(px(0.0), px(0.0)),
+                                blur_radius: px(120.0),
+                                spread_radius: px(32.0),
+                                inset: false,
+                            }]),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         div()
-            .id("rustsound_gpui_root")
+            .id("nimbus_gpui_root")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .overflow_hidden()
+            .font_family("Golos Text")
             .bg(pal.bg)
             .text_color(pal.text_primary)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let nx = f32::from(ev.position.x);
+                let ny = f32::from(ev.position.y);
+                if (nx - this.mouse_pos[0]).abs() > 6.0 || (ny - this.mouse_pos[1]).abs() > 6.0 {
+                    this.mouse_pos = [nx, ny];
+                    if !this.theme.mode.eq(&UiMode::SoundCloudClassic) {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
+            .children(aura_layer)
             .child(content)
             .children(overlay_els)
     }

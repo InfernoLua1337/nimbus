@@ -4,8 +4,9 @@ pub mod pages;
 pub mod settings;
 pub mod shell;
 
-use crate::theme::GpuiPalette;
-use gpui::{AnyElement, ElementId, Image, Rgba, SharedString, div, img, prelude::*, px};
+use crate::assets::icon_svg;
+use crate::theme::{GpuiPalette, rgba_u8};
+use gpui::{AnyElement, ElementId, FontWeight, Image, Rgba, SharedString, div, img, prelude::*, px};
 use std::sync::Arc;
 
 pub fn format_time_secs(secs: f64) -> String {
@@ -29,6 +30,11 @@ pub fn format_compact_num(n: u64) -> String {
     }
 }
 
+pub fn clean_toast_text(raw: &str) -> String {
+    raw.replace("Related tracks: ", "")
+        .replace("Stations based on ", "")
+}
+
 pub fn artwork_box(
     art: Option<Arc<Image>>,
     size_px: f32,
@@ -41,9 +47,7 @@ pub fn artwork_box(
         .flex_shrink_0()
         .rounded(px(rounding))
         .overflow_hidden()
-        .bg(pal.surface)
-        .border_1()
-        .border_color(pal.border);
+        .bg(pal.surface);
     if let Some(image) = art {
         base.child(
             img(image)
@@ -53,14 +57,43 @@ pub fn artwork_box(
         )
         .into_any_element()
     } else {
-        base.flex()
+        base.border_1()
+            .border_color(pal.border)
+            .flex()
             .items_center()
             .justify_center()
-            .text_xs()
-            .text_color(pal.text_secondary)
-            .child("♪")
+            .child(
+                icon_svg("icons/nimbus.svg")
+                    .size(px((size_px * 0.44).clamp(16.0, 64.0)))
+                    .text_color(pal.text_muted),
+            )
             .into_any_element()
     }
+}
+
+/// Crisp circular/rounded SVG icon button with smooth hover tint.
+pub fn icon_btn(
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    btn_size: f32,
+    icon_size: f32,
+    fg: Rgba,
+    bg: Rgba,
+    hover_bg: Rgba,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(btn_size))
+        .h(px(btn_size))
+        .flex_shrink_0()
+        .rounded(px(btn_size * 0.5))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon_svg(icon_path).size(px(icon_size)).text_color(fg))
 }
 
 pub fn text_box_display(
@@ -83,11 +116,15 @@ pub fn text_box_display(
     } else {
         pal.text_primary
     };
-    let border_col = if focused { pal.sc_orange } else { pal.border };
+    let border_col = if focused {
+        rgba_u8(pal.accent_rgb[0], pal.accent_rgb[1], pal.accent_rgb[2], 180)
+    } else {
+        pal.border
+    };
     div()
         .id(id)
-        .h(px(34.0))
-        .px(px(10.0))
+        .h(px(36.0))
+        .px(px(12.0))
         .rounded(px(pal.btn_rounding))
         .bg(pal.surface)
         .border_1()
@@ -112,32 +149,68 @@ pub fn action_pill(
     fg: Rgba,
     pal: &GpuiPalette,
 ) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = if pal.is_light {
+        rgba_u8(15, 23, 42, 22)
+    } else {
+        rgba_u8(255, 255, 255, 32)
+    };
     div()
         .id(id)
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(pal.btn_rounding))
+        .px(px(13.0))
+        .py(px(7.0))
+        .rounded(px(999.0))
         .bg(bg)
         .border_1()
         .border_color(pal.border)
         .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_center()
+        .gap(px(6.0))
         .child(label.into())
 }
 
 pub fn section_card(pal: &GpuiPalette) -> gpui::Div {
     div()
         .w_full()
-        .p(px(16.0))
+        .p(px(18.0))
         .rounded(px(pal.card_rounding))
         .bg(pal.card)
         .border_1()
-        .border_color(pal.border)
+        .border_color(pal.glass_rim)
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(12.0))
+}
+
+/// Frosted Liquid Glass pill container with analytic D3D11 shadow & crisp specular rim.
+pub fn glass_capsule(pal: &GpuiPalette, radius: f32) -> gpui::Div {
+    let sh_alpha = if pal.is_light { 24 } else { 96 };
+    div()
+        .rounded(px(radius))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.glass_rim)
+        .shadow(vec![
+            gpui::BoxShadow {
+                color: rgba_u8(0, 0, 0, sh_alpha).into(),
+                offset: gpui::point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: rgba_u8(255, 255, 255, if pal.is_light { 190 } else { 52 }).into(),
+                offset: gpui::point(px(0.0), px(1.0)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ])
+        .flex()
+        .items_center()
 }

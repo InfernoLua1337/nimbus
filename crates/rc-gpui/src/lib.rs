@@ -1,5 +1,7 @@
 mod app;
+mod assets;
 mod images;
+mod island;
 mod text_input;
 mod theme;
 mod views;
@@ -98,19 +100,24 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
     )));
 
     let platform = Rc::new(WindowsPlatform::new(false)?);
-    Application::with_platform(platform).run(move |cx: &mut App| {
-        let win_w = saved_win_size[0].clamp(680.0, 1920.0);
-        let win_h = saved_win_size[1].clamp(500.0, 1200.0);
+    Application::with_platform(platform)
+        .with_assets(assets::NimbusAssets)
+        .run(move |cx: &mut App| {
+        if let Err(err) = cx.text_system().add_fonts(assets::bundled_fonts()) {
+            tracing::warn!("Failed to register bundled Golos Text fonts: {err:#}");
+        }
+        let win_w = saved_win_size[0].clamp(860.0, 2560.0);
+        let win_h = saved_win_size[1].clamp(560.0, 1440.0);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Rustsound".into()),
+                title: Some("Nimbus".into()),
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
             window_background: initial_bg,
-            window_min_size: Some(size(px(360.0), px(128.0))),
+            window_min_size: Some(size(px(400.0), px(140.0))),
             show: !start_minimized,
             focus: !start_minimized,
             ..Default::default()

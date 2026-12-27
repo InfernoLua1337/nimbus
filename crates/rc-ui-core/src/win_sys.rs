@@ -216,3 +216,82 @@ pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> bool {
 pub fn set_windows_autostart(_enabled: bool, _start_minimized: bool) -> bool {
     false
 }
+
+/// Primary monitor width in logical-ish pixels (falls back to 1920.0).
+#[cfg(target_os = "windows")]
+pub fn primary_screen_width_px() -> f32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN};
+    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    if w > 320 { w as f32 } else { 1920.0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn primary_screen_width_px() -> f32 {
+    1920.0
+}
+
+/// Returns true when the foreground window belongs to the current process.
+#[cfg(target_os = "windows")]
+pub fn is_current_process_foreground() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_current_process_foreground() -> bool {
+    true
+}
+
+/// Returns true when another application (game, browser video, etc.) occupies the full monitor.
+#[cfg(target_os = "windows")]
+pub fn is_other_app_fullscreen() -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+        GetWindowThreadProcessId,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg == GetDesktopWindow() || fg == GetShellWindow() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(fg, &mut wr) == 0 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_other_app_fullscreen() -> bool {
+    false
+}

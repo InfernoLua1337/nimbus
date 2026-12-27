@@ -69,9 +69,15 @@ pub fn render_zen_view(
         }));
     }
 
+    let zen_bg = if pal.is_light {
+        crate::theme::mix_rgb([241, 244, 250], pal.accent_rgb, 0.14)
+    } else {
+        crate::theme::mix_rgb([9, 10, 14], pal.accent_rgb, 0.12)
+    };
+
     div()
         .size_full()
-        .bg(rgba_u8(9, 10, 14, 255))
+        .bg(rgba_u8(zen_bg[0], zen_bg[1], zen_bg[2], 255))
         .p(px(28.0))
         .flex()
         .flex_col()
@@ -81,7 +87,7 @@ pub fn render_zen_view(
                 .flex()
                 .justify_between()
                 .items_center()
-                .child(div().text_sm().text_color(pal.sc_orange).child("Rustsound · Zen Karaoke"))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(pal.text_primary).child("Nimbus · Zen Karaoke"))
                 .child(
                     action_pill("zen_exit", loc("Exit Zen (Esc / F11)", "Выйти (Esc / F11)"), pal.surface, pal.text_primary, pal)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -198,7 +204,7 @@ pub fn render_mini_view(
                     div()
                         .text_sm()
                         .text_color(pal.text_primary)
-                        .child(cur.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Rustsound Mini".into())),
+                        .child(cur.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Nimbus Mini".into())),
                 )
                 .child(
                     div()
@@ -415,7 +421,7 @@ pub fn render_overlays(
                 .w(px(480.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 24, 248))
+                        .bg(pal.glass_elevated)
                         .child(
                             div()
                                 .flex()
@@ -493,7 +499,7 @@ pub fn render_overlays(
                 .w(px(440.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 24, 248))
+                        .bg(pal.glass_elevated)
                         .child(
                             div()
                                 .flex()
@@ -559,7 +565,7 @@ pub fn render_overlays(
                 .w(px(360.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 25, 248))
+                        .bg(pal.glass_elevated)
                         .child(
                             div()
                                 .flex()
@@ -653,7 +659,7 @@ pub fn render_overlays(
                 .w(px(300.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 24, 248))
+                        .bg(pal.glass_elevated)
                         .child(div().text_sm().text_color(pal.text_primary).child(match snap.sleep_mode {
                             SleepTimerMode::Off => "Таймер сна".to_string(),
                             SleepTimerMode::EndOfTrack => "Пауза в конце трека".to_string(),
@@ -698,7 +704,7 @@ pub fn render_overlays(
                 .w(px(420.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(20, 21, 27, 252))
+                        .bg(pal.glass_elevated)
                         .child(
                             div()
                                 .flex()
@@ -807,7 +813,7 @@ pub fn render_overlays(
                 .w(px(440.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 25, 252))
+                        .bg(pal.glass_elevated)
                         .child(
                             text_box_display(
                                 "cmd_k_input",
@@ -840,7 +846,7 @@ pub fn render_overlays(
                     div()
                         .p(px(12.0))
                         .rounded(px(12.0))
-                        .bg(rgba_u8(16, 17, 22, 252))
+                        .bg(pal.glass_elevated)
                         .border_1()
                         .border_color(pal.border)
                         .flex()
@@ -1116,7 +1122,7 @@ pub fn render_overlays(
                 .right(px(160.0))
                 .child(
                     section_card(pal)
-                        .bg(rgba_u8(18, 19, 25, 252))
+                        .bg(pal.glass_elevated)
                         .child(
                             div()
                                 .flex()
@@ -1198,27 +1204,30 @@ pub fn render_overlays(
         );
     }
 
-    // 11. Toasts
+    // 11. Centered bottom Liquid Glass Toasts
     if !app.hub.toasts.is_empty() {
         let mut stack = div()
             .absolute()
-            .bottom(px(82.0))
-            .right(px(20.0))
+            .bottom(px(90.0))
+            .left_0()
+            .right_0()
             .flex()
             .flex_col()
+            .items_center()
             .gap(px(6.0));
         for t in &app.hub.toasts {
             stack = stack.child(
                 div()
-                    .px(px(14.0))
+                    .px(px(16.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(rgba_u8(22, 23, 29, 246))
+                    .rounded(px(999.0))
+                    .bg(pal.glass_elevated)
                     .border_1()
-                    .border_color(pal.border)
+                    .border_color(pal.glass_rim)
                     .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(pal.text_primary)
-                    .child(t.text.clone()),
+                    .child(crate::views::clean_toast_text(&t.text)),
             );
         }
         layers.push(stack.into_any_element());

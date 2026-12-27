@@ -27,7 +27,7 @@ pub fn render_auth_screen(
                     div()
                         .text_sm()
                         .text_color(pal.sc_orange)
-                        .child("Rustsound · GPUI D3D11"),
+                        .child("Nimbus · Direct3D 11"),
                 )
                 .child(
                     action_pill(
@@ -69,8 +69,8 @@ pub fn render_auth_screen(
                         .to_string()
                 }
                 rc_core::auth::BrowserLoginStage::WaitingForSignIn => loc(
-                    "Finish signing in in the browser window Rustsound opened.",
-                    "Заверши вход в окне браузера, которое открыл Rustsound.",
+                    "Finish signing in in the browser window Nimbus opened.",
+                    "Заверши вход в окне браузера, которое открыл Nimbus.",
                 )
                 .to_string(),
                 rc_core::auth::BrowserLoginStage::SavingSession => {

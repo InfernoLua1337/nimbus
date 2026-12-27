@@ -39,16 +39,26 @@ pub fn render_settings(
             ),
     );
 
-    // 1. Design Mode & Appearance (Classic Dark/Light + Glass Studio + Transparent + Animations + FPS Limit + Profile + Language)
-    let is_classic = app.theme.mode == UiMode::SoundCloudClassic;
+    // 1. Nimbus 2-Theme System (Legacy / New Dark / New Light) + unified Appearance & Effects card
+    let is_legacy = app.theme.mode == UiMode::SoundCloudClassic;
     let is_light = app.theme.classic_variant == ClassicVariant::Light;
     let transp = app.hub.prefs.transparent_window;
     let anim_on = app.hub.prefs.animations_enabled;
     let cur_fps = app.hub.prefs.fps_limit;
-    let cur_prof = app.hub.prefs.performance_profile;
+    let np_side = app.hub.prefs.now_playing_side;
+    let island_on = app.island_enabled;
+    let hide_fs = app.hub.prefs.hide_island_in_fullscreen;
+    let time_atm = app.hub.prefs.time_atmosphere;
+    let mood_lens = app.hub.prefs.glass_mood_lens;
 
     let mut appearance = section_card(pal)
-        .child(div().text_base().text_color(pal.text_primary).child(loc("Appearance & Performance", "Оформление и производительность")))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(pal.text_primary)
+                .child(loc("Appearance & Effects", "Оформление и эффекты")),
+        )
         .child(
             div()
                 .flex()
@@ -56,14 +66,14 @@ pub fn render_settings(
                 .gap(px(8.0))
                 .child(
                     action_pill(
-                        "mode_classic_dark",
-                        "SoundCloud Classic · Dark",
-                        if is_classic && !is_light { pal.sc_orange } else { pal.surface },
-                        if is_classic && !is_light { pal.accent_fg } else { pal.text_primary },
+                        "mode_new_dark",
+                        "New · Тёмная (Liquid Glass)",
+                        if !is_legacy && !is_light { pal.accent_soft } else { pal.surface },
+                        if !is_legacy && !is_light { pal.text_primary } else { pal.text_secondary },
                         pal,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.theme.mode = UiMode::SoundCloudClassic;
+                        this.theme.mode = UiMode::CustomGlassStudio;
                         this.theme.classic_variant = ClassicVariant::Dark;
                         this.save_theme();
                         window.set_background_appearance(backdrop_appearance(
@@ -76,14 +86,14 @@ pub fn render_settings(
                 )
                 .child(
                     action_pill(
-                        "mode_classic_light",
-                        "SoundCloud Classic · Light",
-                        if is_classic && is_light { pal.sc_orange } else { pal.surface },
-                        if is_classic && is_light { pal.accent_fg } else { pal.text_primary },
+                        "mode_new_light",
+                        "New · Светлая (Liquid Glass)",
+                        if !is_legacy && is_light { pal.accent_soft } else { pal.surface },
+                        if !is_legacy && is_light { pal.text_primary } else { pal.text_secondary },
                         pal,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.theme.mode = UiMode::SoundCloudClassic;
+                        this.theme.mode = UiMode::CustomGlassStudio;
                         this.theme.classic_variant = ClassicVariant::Light;
                         this.save_theme();
                         window.set_background_appearance(backdrop_appearance(
@@ -96,14 +106,14 @@ pub fn render_settings(
                 )
                 .child(
                     action_pill(
-                        "mode_glass_studio",
-                        "Glass Studio (Obsidian / Acrylic / Mica)",
-                        if !is_classic { pal.sc_orange } else { pal.surface },
-                        if !is_classic { pal.accent_fg } else { pal.text_primary },
+                        "mode_legacy",
+                        "Legacy · SoundCloud",
+                        if is_legacy { pal.accent_soft } else { pal.surface },
+                        if is_legacy { pal.text_primary } else { pal.text_secondary },
                         pal,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.theme.mode = UiMode::CustomGlassStudio;
+                        this.theme.mode = UiMode::SoundCloudClassic;
                         this.save_theme();
                         window.set_background_appearance(backdrop_appearance(
                             &this.theme,
@@ -118,13 +128,118 @@ pub fn render_settings(
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_xs().text_color(pal.text_secondary).child("Панель «Сейчас играет»:"))
+                .child(
+                    action_pill(
+                        "np_side_right",
+                        "Справа",
+                        if np_side == rc_ui_core::prefs::NowPlayingSide::Right { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.now_playing_side = rc_ui_core::prefs::NowPlayingSide::Right;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
+                        "np_side_left",
+                        "Слева",
+                        if np_side == rc_ui_core::prefs::NowPlayingSide::Left { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.now_playing_side = rc_ui_core::prefs::NowPlayingSide::Left;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
+                        "np_side_hidden",
+                        "Скрыта",
+                        if np_side == rc_ui_core::prefs::NowPlayingSide::Hidden { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.now_playing_side = rc_ui_core::prefs::NowPlayingSide::Hidden;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
                 .gap(px(8.0))
                 .child(
                     action_pill(
+                        "set_island",
+                        if island_on { "Dynamic Island: ВКЛ" } else { "Dynamic Island: ВЫКЛ" },
+                        if island_on { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_dynamic_island(cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
+                        "set_island_fs",
+                        if hide_fs { "Скрывать Island в фуллскрине: ВКЛ" } else { "Скрывать Island в фуллскрине: ВЫКЛ" },
+                        if hide_fs { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.hide_island_in_fullscreen = !this.hub.prefs.hide_island_in_fullscreen;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
+                        "set_time_atm",
+                        if time_atm { "Атмосфера времени суток: ВКЛ" } else { "Атмосфера времени суток: ВЫКЛ" },
+                        if time_atm { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.time_atmosphere = !this.hub.prefs.time_atmosphere;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
+                        "set_mood_lens",
+                        if mood_lens { "Glass Mood Lens: ВКЛ" } else { "Glass Mood Lens: ВЫКЛ" },
+                        if mood_lens { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.prefs.glass_mood_lens = !this.hub.prefs.glass_mood_lens;
+                        this.hub.save_prefs();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_pill(
                         "set_transp",
-                        if transp { "Прозрачность окна: ВКЛ" } else { "Прозрачность окна: ВЫКЛ" },
-                        if transp { pal.ok_green } else { pal.surface },
-                        if transp { pal.accent_fg } else { pal.text_primary },
+                        if transp { "Прозрачность окна (DWM): ВКЛ" } else { "Прозрачность окна (DWM): ВЫКЛ" },
+                        if transp { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
                         pal,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -142,8 +257,8 @@ pub fn render_settings(
                     action_pill(
                         "set_anim_toggle",
                         if anim_on { "Анимации: ВКЛ" } else { "Анимации: ВЫКЛ" },
-                        if anim_on { pal.ok_green } else { pal.surface },
-                        if anim_on { pal.accent_fg } else { pal.text_primary },
+                        if anim_on { pal.accent_soft } else { pal.surface },
+                        pal.text_primary,
                         pal,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -153,6 +268,9 @@ pub fn render_settings(
                     })),
                 ),
         );
+
+    let is_classic = is_legacy;
+    let cur_prof = app.hub.prefs.performance_profile;
 
     // FPS Limit + Profile + Language row
     let mut fps_row = div()
