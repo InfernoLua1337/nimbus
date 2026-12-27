@@ -126,6 +126,8 @@ pub struct AppPrefs {
     pub glass_mood_lens: bool,
     #[serde(default)]
     pub now_playing_side: NowPlayingSide,
+    #[serde(default = "default_true_pref")]
+    pub hide_island_in_fullscreen: bool,
 }
 
 fn default_true_pref() -> bool {
@@ -161,6 +163,7 @@ impl Default for AppPrefs {
             time_atmosphere: true,
             glass_mood_lens: true,
             now_playing_side: NowPlayingSide::Right,
+            hide_island_in_fullscreen: true,
         }
     }
 }

@@ -1644,7 +1644,13 @@ impl eframe::App for RustsoundApp {
                     .storage()
                     .set_json("desktop_widgets_v1", &self.desktop_widgets);
             }
-            if detached_player_on {
+            let hide_for_self = self.glass_layout.panel(PanelKind::Player).dynamic_island
+                && !main_hidden
+                && is_focused_early;
+            let hide_for_fs = self.hub.prefs.hide_island_in_fullscreen
+                && self.glass_layout.panel(PanelKind::Player).dynamic_island
+                && crate::widgets_desktop::is_other_app_fullscreen(self.hwnd);
+            if detached_player_on && !hide_for_self && !hide_for_fs {
                 let p_mut = self.glass_layout.panel_mut(PanelKind::Player);
                 if render_detached_player_capsule(
                     ctx,
@@ -2193,10 +2199,34 @@ impl eframe::App for RustsoundApp {
             if zen_t < 0.999 {
                 root_ui.set_opacity(zen_t.clamp(0.08, 1.0));
             }
+            let mut zen_snap = snap.clone();
+            if let Some(ref tr_raw) = zen_snap.current_track
+                && (tr_raw.title.trim().is_empty() || tr_raw.user.username.trim().is_empty())
+            {
+                let found = self
+                    .hub
+                    .likes
+                    .iter()
+                    .chain(self.hub.history.iter())
+                    .chain(self.hub.reels_tracks.iter())
+                    .find(|c| c.id == tr_raw.id)
+                    .cloned()
+                    .or_else(|| {
+                        ctx.data(|d| {
+                            d.get_temp::<std::collections::HashMap<u64, rc_core::Track>>(
+                                Id::unique("rc_hydrated_tracks"),
+                            )
+                            .and_then(|m| m.get(&tr_raw.id).cloned())
+                        })
+                    });
+                if let Some(full) = found {
+                    zen_snap.current_track = Some(full);
+                }
+            }
             let lyr_act = render_zen_fullscreen(
                 root_ui,
                 ctx,
-                &snap,
+                &zen_snap,
                 &self.audio,
                 &mut self.images,
                 self.hub.current_lyrics.as_ref(),

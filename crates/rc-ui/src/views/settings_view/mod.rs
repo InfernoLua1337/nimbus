@@ -701,10 +701,10 @@ pub fn render_settings_view(
                         if toggle_row_with_help(
                             ui,
                             "app_live_island",
-                            loc("Live Listening Island (HUD)", "Остров прослушивания (HUD поверх окон)"),
+                            loc("Live Listening Island (HUD)", "Остров прослушивания (HUD вне окна)"),
                             loc(
-                                "Floats at top of screen above apps & borderless games. Note: Windows exclusive-fullscreen games bypass OS overlays.",
-                                "Плавающая капсула сверху экрана поверх программ и игр в оконном/borderless режиме. В эксклюзивном fullscreen Windows скрывает поверх-окна.",
+                                "Compact pill at top of screen when Nimbus is in background/minimized. Never blocks Nimbus's own tabs.",
+                                "Появляется сверху экрана, когда ты переключаешься из Nimbus в другое окно или сворачиваешь его. Не перекрывает само приложение.",
                             ),
                             &mut island_on,
                             text_primary,
@@ -716,13 +716,26 @@ pub fn render_settings_view(
                             p.visible = true;
                             if island_on {
                                 let sw = ui.ctx().content_rect().width().max(800.0);
-                                p.detached_pos = [((sw - 264.0) * 0.5).max(20.0), 18.0];
+                                p.detached_pos = [((sw - 280.0) * 0.5).max(20.0), 12.0];
                                 hub.push_toast(loc(
-                                    "Live Listening Island enabled at top of screen",
-                                    "Остров прослушивания включён вверху экрана",
+                                    "Dynamic Island active when outside Nimbus",
+                                    "Dynamic Island появится при переключении из Nimbus",
                                 ));
                             }
                             extras.layout_dirty = true;
+                        }
+                        if island_on {
+                            ui.add_space(6.0);
+                            if toggle_row(
+                                ui,
+                                "app_hide_island_fs",
+                                loc("Hide Island in fullscreen apps", "Скрывать Island в полноэкранных приложениях"),
+                                &mut hub.prefs.hide_island_in_fullscreen,
+                                text_primary,
+                                text_primary,
+                            ) {
+                                hub.save_prefs();
+                            }
                         }
                         ui.add_space(8.0);
                         let mut dsp_sf = audio.dsp_config();

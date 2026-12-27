@@ -213,8 +213,63 @@ fn paint_opaque_background(ctx: &Context) {
     }
 }
 
+/// Returns true if another application's foreground window covers its entire monitor (fullscreen game/video).
+pub fn is_other_app_fullscreen(own_hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg as isize == own_hwnd {
+                return false;
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(fg, &mut wr) == 0 {
+                return false;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if mon.is_null() {
+                return false;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return false;
+            }
+            let mr = mi.rcMonitor;
+            wr.left <= mr.left + 1
+                && wr.top <= mr.top + 1
+                && wr.right >= mr.right - 1
+                && wr.bottom >= mr.bottom - 1
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = own_hwnd;
+        false
+    }
+}
+
+/// Applies a crisp rounded OS window region so Dynamic Island NEVER shows black square corners!
+fn apply_island_round_region(hwnd: isize, w_px: i32, h_px: i32, rad_px: i32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        let rgn = CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, rad_px * 2, rad_px * 2);
+        if !rgn.is_null() {
+            let _ = SetWindowRgn(hwnd as *mut std::ffi::c_void, rgn, 1);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd, w_px, h_px, rad_px);
+}
+
 /// Renders the Detached Player Capsule as its own OS-level frameless transparent window
-/// outside the main Rustsound window, with automatic **Dynamic Island** collapse near the top edge.
+/// outside the main Nimbus window, with automatic **Dynamic Island** collapse near the top edge.
 #[allow(clippy::too_many_arguments)]
 pub fn render_detached_player_capsule(
     ctx: &Context,
@@ -301,29 +356,46 @@ pub fn render_detached_player_capsule(
             }
         });
 
+        let is_light_cap = ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::unique("rc_is_light_theme")))
+            .unwrap_or(false);
         let pointer_inside = vctx.input(|i| i.pointer.hover_pos().is_some());
         ctx.data_mut(|d| d.insert_temp(expand_id, pointer_inside));
 
-        let alpha = (cfg.opacity.clamp(0.45, 0.98) * 255.0) as u8;
+        let alpha = (cfg.opacity.clamp(0.55, 0.98) * 255.0) as u8;
         let corner = if island_mode && !pointer_inside {
             22
         } else {
-            cfg.rounding.clamp(14.0, 28.0) as u8
+            cfg.rounding.clamp(14.0, 26.0) as u8
+        };
+        if cap_hwnd != 0 {
+            let ppp = vctx.pixels_per_point().max(1.0);
+            let rw = (desired_size.x * ppp).round() as i32;
+            let rh = (desired_size.y * ppp).round() as i32;
+            let rr = (corner as f32 * ppp).round() as i32;
+            apply_island_round_region(cap_hwnd, rw, rh, rr);
+        }
+        let cap_fill = if is_light_cap {
+            Color32::from_rgba_unmultiplied(247, 249, 253, alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(12, 14, 20, alpha)
+        };
+        let cap_rim = if is_light_cap {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 34)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, if island_mode { 44 } else { 32 })
+        };
+        let cap_fg = if is_light_cap {
+            Color32::from_rgb(18, 22, 32)
+        } else {
+            Color32::WHITE
         };
 
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(12, 13, 18, alpha))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(
-                            accent.r(),
-                            accent.g(),
-                            accent.b(),
-                            if island_mode { 95 } else { 42 },
-                        ),
-                    ))
+                    .fill(cap_fill)
+                    .stroke(Stroke::new(1.0, cap_rim))
                     .corner_radius(CornerRadius::same(corner))
                     .inner_margin(Margin::symmetric(12, 8)),
             )
@@ -353,14 +425,25 @@ pub fn render_detached_player_capsule(
                     .unwrap_or_else(|| loc("Idle", "Пауза").to_string());
 
                 if island_mode && !pointer_inside {
+                    // Hydrate stub track title if empty
+                    let raw_title = snap
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    let title_short: String = if !raw_title.trim().is_empty() {
+                        raw_title.chars().take(18).collect()
+                    } else {
+                        "Nimbus".to_string()
+                    };
                     // Compact Dynamic Island pill: tiny cover + title + animated mini spectrum
                     ui.horizontal_centered(|ui| {
                         draw_artwork(ui, images, art_url.as_deref(), 26.0, 13.0, accent, false);
                         ui.add_space(6.0);
                         ui.label(txt_bold(
-                            title_str.chars().take(16).collect::<String>(),
+                            title_short,
                             12.0,
-                            Color32::WHITE,
+                            cap_fg,
                         ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (sr, _) =

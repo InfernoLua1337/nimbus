@@ -105,13 +105,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var color: vec3<f32>;
     if (is_light) {
-        color = mix(vec3<f32>(0.915, 0.928, 0.956), vec3<f32>(0.972, 0.976, 0.988), clamp(1.0 - uv.y * 0.8, 0.0, 1.0));
-        color = mix(color, vec3<f32>(0.78, 0.83, 0.93), lobe1 * (0.42 + music_pulse * 0.14));
-        color = mix(color, vec3<f32>(0.85, 0.82, 0.93), lobe2 * 0.36);
-        color = mix(color, vec3<f32>(0.80, 0.88, 0.93), lobe3 * 0.30);
-        color += vec3<f32>(1.0) * (silk * (0.12 + music_pulse * 0.10));
-        // Visible crisp cool-slate halo around cursor on Light theme
-        color = mix(color, vec3<f32>(0.62, 0.70, 0.88), ptr_glow * 0.24);
+        color = mix(vec3<f32>(0.905, 0.920, 0.952), vec3<f32>(0.968, 0.974, 0.988), clamp(1.0 - uv.y * 0.8, 0.0, 1.0));
+        color = mix(color, vec3<f32>(0.76, 0.81, 0.92), lobe1 * (0.44 + music_pulse * 0.16));
+        color = mix(color, vec3<f32>(0.84, 0.80, 0.92), lobe2 * 0.38);
+        color = mix(color, vec3<f32>(0.78, 0.87, 0.92), lobe3 * 0.32);
+        color += vec3<f32>(1.0) * (silk * (0.14 + music_pulse * 0.10));
+        // Unmistakable soft slate-blue halo around cursor on Light theme
+        color = mix(color, vec3<f32>(0.54, 0.64, 0.86), ptr_glow * 0.38);
     } else {
         // Sleek deep charcoal-graphite obsidian palette (Apple Music Dark / Linear feel)
         color = mix(vec3<f32>(0.032, 0.034, 0.044), vec3<f32>(0.056, 0.060, 0.078), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
@@ -120,20 +120,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color += vec3<f32>(0.036, 0.054, 0.074) * (lobe3 * (0.46 + music_pulse * 0.24));
         color += vec3<f32>(0.18, 0.20, 0.28) * (silk * (0.10 + music_pulse * 0.18));
         // Subtle compact halo near cursor
-        color += vec3<f32>(0.20, 0.23, 0.32) * (ptr_glow * 0.105);
+        color += vec3<f32>(0.20, 0.23, 0.32) * (ptr_glow * 0.13);
     }
 
     // Current playing track cover accent smoothly blended into BOTH Dark & Light themes (`u.bg_tint`).
     if (u.bg_tint.a > 0.005) {
         let ca = clamp(u.bg_tint.a, 0.0, 1.0);
         let luma_c = dot(u.bg_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
-        let rich = mix(vec3<f32>(luma_c), u.bg_tint.rgb, 0.90);
-        let cover_bloom = lobe1 * 0.55 + lobe2 * 0.35 + 0.20;
+        let rich = mix(vec3<f32>(luma_c), u.bg_tint.rgb, 0.96);
+        let cover_bloom = lobe1 * 0.55 + lobe2 * 0.35 + 0.25;
         if (is_light) {
-            let pastel = mix(vec3<f32>(0.88), rich, 0.62);
-            color = mix(color, pastel, ca * cover_bloom * 0.44);
+            let pastel = mix(vec3<f32>(0.82), rich, 0.78);
+            color = mix(color, pastel, clamp(ca * cover_bloom * 0.56, 0.0, 0.62));
         } else {
-            color += rich * (ca * cover_bloom * 0.19);
+            color += rich * (ca * cover_bloom * 0.22);
         }
     }
 

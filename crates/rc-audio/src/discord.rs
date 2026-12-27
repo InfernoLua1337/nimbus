@@ -120,7 +120,7 @@ fn valid_soundcloud_button_url(url: &str) -> bool {
 }
 
 fn track_activity(track: &Track, playing: bool, position_secs: f64, now: u64) -> Value {
-    let title = clamp_discord_field(&track.title, 120, "Rustsound");
+    let title = clamp_discord_field(&track.title, 120, "Nimbus");
     let artist = clamp_discord_field(track.user.display_name(), 96, "SoundCloud");
     let position = position_secs.max(0.0) as u64;
     let duration_secs = track.duration_ms() / 1000;
@@ -129,18 +129,18 @@ fn track_activity(track: &Track, playing: bool, position_secs: f64, now: u64) ->
         .best_artwork_url()
         .filter(|u| valid_discord_image_url(u))
         .unwrap_or_else(|| "rustsound".to_string());
-    let large_text = clamp_discord_field(&format!("{title} — {artist}"), 128, "Rustsound");
+    let large_text = clamp_discord_field(&format!("{title} — {artist} · Nimbus"), 128, "Nimbus");
 
     let mut activity = json!({
         "type": 2,
         "details": title,
         "status_display_type": 2,
-        "state": artist,
+        "state": format!("{artist} · Nimbus"),
         "assets": {
             "large_image": large_image,
             "large_text": large_text,
             "small_image": "rustsound",
-            "small_text": "Rustsound",
+            "small_text": "Nimbus",
         }
     });
 
@@ -154,9 +154,9 @@ fn track_activity(track: &Track, playing: bool, position_secs: f64, now: u64) ->
         }
     } else {
         let paused_state = clamp_discord_field(
-            &format!("{artist}  -  Paused {:02}:{:02}", position / 60, position % 60),
+            &format!("{artist} · Пауза {:02}:{:02}", position / 60, position % 60),
             120,
-            "Paused",
+            "Пауза · Nimbus",
         );
         activity["state"] = json!(paused_state);
     }

@@ -990,21 +990,30 @@ pub fn render_zen_fullscreen(
         return lyr_action;
     }
 
+    let is_light_z = ctx
+        .data(|d| d.get_temp::<bool>(Id::unique("rc_is_light_theme")))
+        .unwrap_or(false);
+    let zen_bg = if is_light_z { Color32::from_rgb(242, 245, 251) } else { Color32::from_rgb(8, 9, 13) };
+    let zen_sub = if is_light_z { Color32::from_rgb(82, 92, 112) } else { Color32::from_rgb(175, 180, 195) };
+    let zen_fg = if is_light_z { Color32::from_rgb(18, 22, 32) } else { Color32::WHITE };
+    let zen_pill_bg = if is_light_z { Color32::from_rgba_unmultiplied(15, 23, 42, 16) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 18) };
+    let zen_pill_hov = if is_light_z { Color32::from_rgba_unmultiplied(15, 23, 42, 30) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 34) };
+
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(Color32::from_rgb(8, 9, 13)))
+        .frame(Frame::new().fill(zen_bg))
         .show(root_ui, |ui| {
             let rect = ui.max_rect();
             let p = ui.painter();
 
             if !game_mode {
                 let c1 = Pos2::new(rect.left() + rect.width() * 0.27, rect.center().y);
-                draw_smooth_radial_glow(ctx, p, c1, 380.0, accent, 0.22);
+                draw_smooth_radial_glow(ctx, p, c1, 420.0, accent, if is_light_z { 0.28 } else { 0.22 });
             }
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
-                ui.label(txt_med(tr("nav.zen"), 13.0, Color32::from_rgb(175, 180, 195)));
+                ui.label(txt_med(tr("nav.zen"), 13.0, zen_sub));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(22.0);
                     if pill_btn(
@@ -1013,9 +1022,9 @@ pub fn render_zen_fullscreen(
                         loc("Exit (Esc / F11)", "Выход (Esc / F11)"),
                         Some(Icon::Close),
                         Vec2::new(150.0, 30.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                        Color32::WHITE,
+                        zen_pill_bg,
+                        zen_pill_hov,
+                        zen_fg,
                         None,
                         15.0,
                     )
@@ -1043,13 +1052,13 @@ pub fn render_zen_fullscreen(
 
                         ui.add_space(18.0);
                         if let Some(ref trk) = snap.current_track {
-                            ui.add(egui::Label::new(txt_bold(&trk.title, 21.0, Color32::WHITE)).truncate());
+                            ui.add(egui::Label::new(txt_bold(&trk.title, 21.0, zen_fg)).truncate());
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(txt_reg(
                                     trk.user.display_name(),
                                     14.5,
-                                    Color32::from_rgb(175, 182, 196),
+                                    zen_sub,
                                 ))
                                 .truncate(),
                             );
@@ -1093,7 +1102,7 @@ pub fn render_zen_fullscreen(
                                 ui.label(txt_med(
                                     format_time_secs(snap.position_secs),
                                     11.0,
-                                    Color32::from_rgb(180, 184, 196),
+                                    zen_sub,
                                 ));
                                 let bar_w = (art_sz - 84.0).max(80.0);
                                 let prog = if snap.duration_secs > 0.1 {
