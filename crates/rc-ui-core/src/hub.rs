@@ -2049,12 +2049,14 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tick = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-corehub-test-{}-{tick}",
+            "rustsound-corehub-test-{}-{tick}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();

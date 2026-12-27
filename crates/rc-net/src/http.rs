@@ -1880,7 +1880,7 @@ impl NetClient {
                         } else {
                             format!("{host}:{port}")
                         },
-                    )
+                    );
                 let has_extra = |name: &str| {
                     extra_headers
                         .iter()

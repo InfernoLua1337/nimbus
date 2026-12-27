@@ -240,7 +240,7 @@ pub struct DataHub {
     pub stream_items: Vec<FeedItem>,
     pub stream_next_href: Option<String>,
     pub likes: Vec<Track>,
-    likes_revision: u64,
+    pub(crate) likes_revision: u64,
     likes_filter_cache: Option<(u64, String, TrackSortMode, Arc<Vec<Track>>)>,
     pub likes_next_href: Option<String>,
     pub play_all_pending: Option<(u64, String, TrackSortMode)>,

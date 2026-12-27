@@ -65,10 +65,8 @@ pub fn render_lyrics_panel(
     let ultra_lite = ui.ctx().data(|data| {
         data.get_temp::<crate::state::PerformanceProfile>(Id::unique("performance_profile"))
     }) == Some(crate::state::PerformanceProfile::UltraLite);
-    let has_synced = hub
-        .current_lyrics
-        .as_ref()
-        .is_some_and(|l| l.track_id == track.id && !l.synced.is_empty());
+    let has_synced =
+        lyrics.is_some_and(|l| l.track_id == track.id && !l.synced.is_empty());
     if snap.state.is_active() && has_synced {
         let delay = if !is_focused {
             180
