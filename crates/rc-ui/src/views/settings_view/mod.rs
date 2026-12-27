@@ -1276,48 +1276,45 @@ pub fn render_settings_view(
                             }
 
                             ui.add_space(12.0);
-                            ui.label(txt_reg(loc("Performance Profile", "Профиль производительности"), 12.0, text_secondary));
-                            ui.add_space(4.0);
+                            ui.label(txt_reg(loc("Font (live preview)", "Шрифт (тест на лету)"), 13.0, text_secondary));
+                            ui.add_space(6.0);
                             if segmented_bar(
                                 ui,
-                                &mut hub.prefs.performance_profile,
+                                &mut theme.studio.font_preset,
                                 &[
-                                    (PerformanceProfile::Classic, "Classic"),
-                                    (PerformanceProfile::Lite, "Lite"),
-                                    (PerformanceProfile::UltraLite, "Ultra-Lite"),
+                                    (crate::theme::FontPreset::Inter, "Inter"),
+                                    (crate::theme::FontPreset::Manrope, "Manrope"),
+                                    (crate::theme::FontPreset::Onest, "Onest"),
                                 ],
                                 seg_bg,
                                 seg_act,
                                 text_secondary,
                                 text_primary,
-                                8.0,
+                                10.0,
                             ) {
-                                let prof = hub.prefs.performance_profile;
-                                images.set_profile(prof);
-                                crate::views::onboarding::apply_profile_to_theme(prof, theme);
-                                hub.save_prefs();
-                                hub.push_toast(format!("{}: {}", loc("Profile", "Профиль"), prof.title()));
+                                studio_drawer.fonts_dirty = true;
                                 theme_changed = true;
                             }
-                            ui.add_space(6.0);
-                            if pill_btn(
+                            ui.add_space(10.0);
+                            let mut gpu_glass_on = theme.studio.widgets.show_ambient_glow;
+                            if toggle_row(
                                 ui,
-                                "replay_onboarding",
-                                loc("Show Welcome Wizard again", "Показать экран приветствия снова"),
-                                None,
-                                Vec2::new(220.0, 28.0),
-                                seg_bg,
-                                seg_act,
+                                "settings_wgpu_glass",
+                                loc("GPU Liquid Glass shaders (wgpu)", "Шейдеры Liquid Glass (wgpu)"),
+                                &mut gpu_glass_on,
                                 text_primary,
-                                Some(card_stroke),
-                                8.0,
-                            )
-                            .clicked()
-                            {
-                                hub.prefs.onboarding_done = false;
+                                text_primary,
+                            ) {
+                                theme.studio.widgets.show_ambient_glow = gpu_glass_on;
+                                hub.prefs.performance_profile = if gpu_glass_on {
+                                    PerformanceProfile::Classic
+                                } else {
+                                    PerformanceProfile::Lite
+                                };
+                                images.set_profile(hub.prefs.performance_profile);
                                 hub.save_prefs();
+                                theme_changed = true;
                             }
-
                             ui.add_space(8.0);
                             if toggle_row(
                                 ui,

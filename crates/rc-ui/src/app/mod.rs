@@ -1044,7 +1044,13 @@ impl RustsoundApp {
             0.35
         };
 
-        let uniforms = GlassUniforms {
+            let (mx, my) = ctx
+                .input(|i| i.pointer.latest_pos())
+                .map(|p| (p.x / screen.width().max(1.0), p.y / screen.height().max(1.0)))
+                .unwrap_or((-0.5, -0.5));
+            let uniforms_frost = mx;
+            let uniforms_glow = my;
+            let uniforms = GlassUniforms {
             resolution: [screen.width().max(1.0), screen.height().max(1.0)],
             time,
             blur_strength: if is_auth { 0.85 } else { s.blur_strength },
@@ -1066,8 +1072,8 @@ impl RustsoundApp {
                 s.bg_tint[2] as f32 / 255.0,
                 if is_auth { 0.96 } else { bg_a },
             ],
-            frost_grain: if is_auth { 0.16 } else { s.frost_grain },
-            glow_intensity: if is_auth { 0.30 } else { s.glow_intensity },
+            frost_grain: uniforms_frost,
+            glow_intensity: uniforms_glow,
             bass_energy: self.smooth_bass,
             has_texture: 0.0,
             like_pulse,

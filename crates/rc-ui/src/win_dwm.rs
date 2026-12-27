@@ -204,11 +204,12 @@ pub fn init_window_dwm(hwnd: isize) {
         const WS_THICKFRAME: isize = 0x0004_0000;
         const WS_MINIMIZEBOX: isize = 0x0002_0000;
         const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+        const WS_SYSMENU: isize = 0x0008_0000;
         let handle = hwnd as *mut c_void;
         let style = GetWindowLongPtrW(handle, GWL_STYLE);
-        // Strip WS_CAPTION for frameless UI while KEEPING WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        // Strip WS_CAPTION for frameless UI while keeping WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
         // so Windows 10/11 DWM preserves native minimize / maximize / restore zoom animations!
-        let desired = (style & !WS_CAPTION) | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        let desired = (style & !WS_CAPTION) | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         let style_changed = desired != style;
         if style_changed {
             SetWindowLongPtrW(handle, GWL_STYLE, desired);

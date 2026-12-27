@@ -933,11 +933,7 @@ unsafe fn draw_antialiased_text(
         let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (tw * th * 4) as usize);
         slice.fill(0);
 
-        let face_name = if *ONEST_REGISTERED.get().unwrap_or(&false) {
-            "Onest\0"
-        } else {
-            "Segoe UI\0"
-        };
+        let face_name = "Segoe UI\0";
         let face: Vec<u16> = face_name.encode_utf16().collect();
         let hfont = CreateFontW(
             -(size_px.round() as i32),
@@ -955,7 +951,7 @@ unsafe fn draw_antialiased_text(
             1, // DEFAULT_CHARSET
             0,
             0,
-            4, // ANTIALIASED_QUALITY (clean grayscale AA without ClearType fringe!)
+            5, // CLEARTYPE_QUALITY (crisp Windows native subpixel hinting!)
             0,
             face.as_ptr(),
         );
@@ -1037,10 +1033,10 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
     let px = |v: f32| (v * scale).round() as i32;
     let mut canvas = Canvas::new(win_w as usize, win_h as usize);
 
-    // 1. Soft outer drop shadow + obsidian surface (#121318) + crisp 1px inner border
-    canvas.draw_soft_shadow(card_rect, 14.0 * scale, pad_shadow as f32, 0.24);
-    canvas.fill_round_rect(card_rect, 14.0 * scale, [22, 23, 28, 255]);
-    canvas.stroke_round_rect_inside(card_rect, 14.0 * scale, 1.0 * scale.max(1.0), [255, 255, 255, 26]);
+    // 1. Soft outer drop shadow + cool smoked obsidian glass card matching New Dark
+    canvas.draw_soft_shadow(card_rect, 18.0 * scale, pad_shadow as f32, 0.28);
+    canvas.fill_round_rect(card_rect, 18.0 * scale, [16, 20, 30, 244]);
+    canvas.stroke_round_rect_inside(card_rect, 18.0 * scale, 1.0 * scale.max(1.0), [255, 255, 255, 34]);
 
     // 2. Header: crisp Rustsound logo + title + current-version pill
     let logo_rc = [
@@ -1164,7 +1160,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
                 };
                 (bg, [242, 244, 248])
             };
-            canvas.fill_round_rect(item.rect, 10.0 * scale, fill);
+            canvas.fill_round_rect(item.rect, if item.kind == ItemKind::PlayPause { 18.0 * scale } else { 12.0 * scale }, fill);
             let cx = (item.rect[0] + item.rect[2]) as f32 * 0.5;
             let cy = (item.rect[1] + item.rect[3]) as f32 * 0.5;
             let shape = match item.kind {

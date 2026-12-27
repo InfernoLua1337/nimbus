@@ -267,7 +267,7 @@ pub struct DataHub {
     pub search_results: SearchResults,
     pub current_track_detail: Option<Arc<Track>>,
     pub current_artist: Option<Arc<ArtistPage>>,
-    current_artist_id: Option<u64>,
+    pub current_artist_id: Option<u64>,
     pub current_playlist: Option<Arc<Playlist>>,
     current_playlist_target: Option<(u64, Option<String>)>,
     playlist_filter_cache: Option<(u64, usize, String, Arc<Vec<Track>>)>,

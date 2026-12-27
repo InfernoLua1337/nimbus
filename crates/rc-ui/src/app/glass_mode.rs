@@ -385,8 +385,13 @@ impl RustsoundApp {
                             self.draw_window_controls(ui, ctx, text_secondary, surface_hover, true);
                         ui.add_space(8.0);
 
-                        // Sleek floating Liquid Glass right-actions capsule: only 3 clear actions (Mini, Settings, Search)!
-                        let act_rect = ui.allocate_exact_size(Vec2::new(102.0, 34.0), Sense::hover()).0;
+                        // Sleek floating Liquid Glass right-actions capsule: Search, Settings, Mini, and My Profile!
+                        let my_profile_id = match &self.hub.auth {
+                            AuthPhase::Authenticated(me) => Some(me.id),
+                            _ => None,
+                        };
+                        let act_w = if my_profile_id.is_some() { 136.0 } else { 102.0 };
+                        let act_rect = ui.allocate_exact_size(Vec2::new(act_w, 34.0), Sense::hover()).0;
                         ui.painter().add(egui::epaint::Shadow {
                             offset: [0, 6],
                             blur: 16,
@@ -407,6 +412,26 @@ impl RustsoundApp {
                         let mut au = ui.new_child(egui::UiBuilder::new().max_rect(act_rect.shrink2(Vec2::new(5.0, 3.0))));
                         au.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(me_id) = my_profile_id {
+                                let prof_active = self.hub.page == NavPage::Artist && self.hub.current_artist_id == Some(me_id);
+                                let prof_r = icon_btn(
+                                    ui,
+                                    "gl_my_profile_top",
+                                    Icon::User,
+                                    Vec2::splat(28.0),
+                                    14.0,
+                                    if prof_active { surface_hover } else { Color32::TRANSPARENT },
+                                    surface_hover,
+                                    if prof_active { text_primary } else { text_secondary },
+                                    text_primary,
+                                    14.0,
+                                )
+                                .on_hover_text(loc("My profile", "Мой профиль"));
+                                hdr_ctrl_busy |= prof_r.hovered() || prof_r.is_pointer_button_down_on();
+                                if prof_r.clicked() {
+                                    self.hub.open_artist(me_id);
+                                }
+                            }
                             let srch_r = icon_btn(
                                 ui,
                                 "gl_search_top",

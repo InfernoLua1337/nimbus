@@ -95,22 +95,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ribbon_d = abs(wp.y + sin(wp.x * 1.9 + t * 0.16) * 0.22 + 0.08);
     let silk = exp(-ribbon_d * ribbon_d * 10.0) * (0.55 + 0.45 * cos(wp.x * 1.2 - t * 0.12));
 
+    // Subtle audio-reactive pulsing light bloom + gentle cursor-tracking ambient aura!
+    let mx = clamp(u.frost_grain, -0.5, 1.5);
+    let my = clamp(u.glow_intensity, -0.5, 1.5);
+    let has_ptr = mx >= 0.0 && my >= 0.0;
+    let m_pt = vec2<f32>((mx - 0.5) * aspect, my - 0.5);
+    let ptr_glow = select(0.0, exp(-dot(p - m_pt, p - m_pt) * 4.2), has_ptr);
+    let music_pulse = clamp(u.bass_energy, 0.0, 1.0) * u.wave_intensity;
+
     var color: vec3<f32>;
     if (is_light) {
-        // Airy gallery pearl-ice canvas (#E7EDF7 -> #F7F9FC) with watercolor indigo & cool silver ribbons.
         color = mix(vec3<f32>(0.905, 0.928, 0.968), vec3<f32>(0.968, 0.976, 0.992), clamp(1.0 - uv.y * 0.8, 0.0, 1.0));
-        color = mix(color, vec3<f32>(0.76, 0.83, 0.96), lobe1 * 0.46);
+        color = mix(color, vec3<f32>(0.76, 0.83, 0.96), lobe1 * (0.46 + music_pulse * 0.14));
         color = mix(color, vec3<f32>(0.84, 0.80, 0.95), lobe2 * 0.40);
         color = mix(color, vec3<f32>(0.78, 0.88, 0.94), lobe3 * 0.34);
-        color += vec3<f32>(1.0, 1.0, 1.0) * (silk * 0.12);
+        color += vec3<f32>(1.0) * (silk * (0.12 + music_pulse * 0.10));
+        color += vec3<f32>(0.68, 0.78, 0.96) * (ptr_glow * 0.14);
     } else {
-        // Deep velvet obsidian-slate (#07090F -> #0E131E) with refined sculpted silk waves
-        // (contrasts cleanly with luminous frosted Liquid Glass capsules!)
         color = mix(vec3<f32>(0.028, 0.036, 0.056), vec3<f32>(0.048, 0.062, 0.098), clamp(1.0 - uv.y * 0.85, 0.0, 1.0));
-        color += vec3<f32>(0.062, 0.094, 0.195) * (lobe1 * (0.72 + bass * 0.18));
-        color += vec3<f32>(0.076, 0.062, 0.168) * (lobe2 * 0.62);
-        color += vec3<f32>(0.042, 0.088, 0.148) * (lobe3 * 0.48);
-        color += vec3<f32>(0.24, 0.30, 0.46) * (silk * (0.12 + bass * 0.07));
+        color += vec3<f32>(0.068, 0.104, 0.215) * (lobe1 * (0.72 + music_pulse * 0.55));
+        color += vec3<f32>(0.082, 0.068, 0.184) * (lobe2 * (0.62 + music_pulse * 0.38));
+        color += vec3<f32>(0.046, 0.096, 0.164) * (lobe3 * (0.48 + music_pulse * 0.28));
+        color += vec3<f32>(0.26, 0.34, 0.56) * (silk * (0.12 + music_pulse * 0.20));
+        // Whisper-soft ambient halo following the cursor lazily across the obsidian stage
+        color += vec3<f32>(0.16, 0.22, 0.38) * (ptr_glow * 0.26);
     }
 
     // Whisper-calm cover mood echo (keeps the app cohesive without turning muddy brown/red!).

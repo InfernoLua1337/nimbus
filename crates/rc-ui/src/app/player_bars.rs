@@ -463,9 +463,9 @@ impl RustsoundApp {
     ) {
         let full = ui.available_rect_before_wrap();
         let w = full.width();
-        let left_w = (w * 0.28).clamp(180.0, 310.0);
-        let right_w = (w * 0.25).clamp(170.0, 260.0);
-        let center_w = (w - left_w - right_w - 24.0).max(200.0);
+        let left_w = (w * 0.28).clamp(190.0, 320.0);
+        let right_w = (w * 0.26).clamp(185.0, 270.0);
+        let center_w = (w - left_w - right_w - 24.0).max(220.0);
 
         let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
         let center_rect = Rect::from_min_size(
@@ -477,7 +477,7 @@ impl RustsoundApp {
             Vec2::new(right_w, full.height()),
         );
 
-        // LEFT: Cover (with smooth CoverCrossfade scale!) + Title/Artist + Like
+        // LEFT: Cover + tight Title/Artist + red/white Heart neatly tucked beside title
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(left_rect)
@@ -486,7 +486,7 @@ impl RustsoundApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
                 if let Some(ref tr) = snap.current_track {
                     let cover_t = self.anims.value(AnimSlot::CoverCrossfade, 1.0);
-                    let art_sz = 48.0 * (0.90 + 0.10 * cover_t);
+                    let art_sz = 46.0 * (0.92 + 0.08 * cover_t);
                     let cov = draw_artwork(
                         ui,
                         &mut self.images,
@@ -509,10 +509,10 @@ impl RustsoundApp {
                         &self.audio,
                         snap,
                     );
-                    ui.add_space(12.0);
-                    let text_max = (left_w - 110.0).max(60.0);
+                    ui.add_space(10.0);
+                    let text_max = (left_w - 102.0).max(70.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(text_max, 42.0),
+                        Vec2::new(text_max, 38.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
@@ -526,12 +526,12 @@ impl RustsoundApp {
                                 self.hub.open_track_hero(tr.clone());
                             }
                             ui.add(
-                                egui::Label::new(txt_reg(tr.user.display_name(), 11.5, text_secondary))
+                                egui::Label::new(txt_reg(tr.user.display_name(), 12.0, text_secondary))
                                     .truncate(),
                             );
                         },
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     let liked = self.hub.liked_ids.contains(&tr.id);
                     if self.hub.is_like_pending(tr.id) {
                         ui.add(egui::Spinner::new().size(15.0));
@@ -539,150 +539,165 @@ impl RustsoundApp {
                         ui,
                         "yl_pl_like",
                         if liked { Icon::HeartFilled } else { Icon::Heart },
-                        Vec2::splat(30.0),
+                        Vec2::splat(28.0),
                         15.0,
                         Color32::TRANSPARENT,
                         hover_bg,
                         if liked { Color32::from_rgb(255, 55, 95) } else { text_secondary },
-                        text_primary,
-                        15.0,
+                        if liked { Color32::from_rgb(255, 78, 114) } else { text_primary },
+                        14.0,
                     )
                     .clicked()
                     {
                         self.hub.toggle_like(tr);
                     }
                 } else {
-                    ui.label(txt_reg(loc("Ready to play", "Выбери трек или волну"), 12.5, text_secondary));
+                    ui.label(txt_reg(loc("Ready to play", "Выбери трек или волну"), 13.0, text_secondary));
                 }
             },
         );
 
-        // CENTER: Transport buttons stacked cleanly ABOVE a wide sleek scrubber
+        // CENTER: Mathematically centered Transport Row + Scrubber on exact same vertical axis!
+        let cx = center_rect.center().x;
+        let top_row_rect = Rect::from_center_size(
+            Pos2::new(cx, center_rect.center().y - 10.0),
+            Vec2::new(194.0, 34.0),
+        );
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(center_rect)
-                .layout(Layout::top_down(Align::Center)),
+                .max_rect(top_row_rect)
+                .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.horizontal(|ui| {
-                    let row_w = 192.0;
-                    let pad = ((center_w - row_w) * 0.5).max(0.0);
-                    if pad > 0.0 {
-                        ui.add_space(pad);
-                    }
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if icon_btn(
-                        ui,
-                        "yl_shuf",
-                        Icon::Shuffle,
-                        Vec2::splat(28.0),
-                        13.5,
-                        Color32::TRANSPARENT,
-                        hover_bg,
-                        if snap.shuffle { accent } else { text_secondary },
-                        text_primary,
-                        14.0,
-                    )
-                    .clicked()
-                    {
-                        self.audio.toggle_shuffle();
-                    }
-                    if icon_btn(
-                        ui,
-                        "yl_prev",
-                        Icon::SkipBack,
-                        Vec2::splat(30.0),
-                        15.0,
-                        Color32::TRANSPARENT,
-                        hover_bg,
-                        text_primary,
-                        text_primary,
-                        15.0,
-                    )
-                    .clicked()
-                    {
-                        self.audio.prev_track();
-                    }
-                    if circle_play_btn(
-                        ui,
-                        "yl_play",
-                        snap.state.is_active(),
-                        38.0,
-                        Color32::from_rgb(248, 248, 250),
-                        Color32::from_rgb(14, 15, 19),
-                    )
-                    .clicked()
-                    {
-                        self.audio.toggle_play_pause();
-                    }
-                    if icon_btn(
-                        ui,
-                        "yl_next",
-                        Icon::SkipForward,
-                        Vec2::splat(30.0),
-                        15.0,
-                        Color32::TRANSPARENT,
-                        hover_bg,
-                        text_primary,
-                        text_primary,
-                        15.0,
-                    )
-                    .clicked()
-                    {
-                        self.audio.next_track();
-                    }
-                    if icon_btn(
-                        ui,
-                        "yl_rep",
-                        if snap.repeat == RepeatMode::One {
-                            Icon::RepeatOne
-                        } else {
-                            Icon::Repeat
-                        },
-                        Vec2::splat(28.0),
-                        13.5,
-                        Color32::TRANSPARENT,
-                        hover_bg,
-                        if snap.repeat != RepeatMode::Off {
-                            accent
-                        } else {
-                            text_secondary
-                        },
-                        text_primary,
-                        14.0,
-                    )
-                    .clicked()
-                    {
-                        self.audio.cycle_repeat();
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let scrub_w = (center_w - 88.0).clamp(80.0, 560.0);
-                    let row_w = scrub_w + 88.0;
-                    let pad = ((center_w - row_w) * 0.5).max(0.0);
-                    if pad > 0.0 {
-                        ui.add_space(pad);
-                    }
-                    ui.label(txt_reg(format_time_secs(snap.position_secs), 11.0, text_secondary));
-                    let prog = if snap.duration_secs > 0.1 {
-                        (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if icon_btn(
+                    ui,
+                    "yl_shuf",
+                    Icon::Shuffle,
+                    Vec2::splat(28.0),
+                    13.5,
+                    Color32::TRANSPARENT,
+                    hover_bg,
+                    if snap.shuffle { accent } else { text_secondary },
+                    text_primary,
+                    14.0,
+                )
+                .clicked()
+                {
+                    self.audio.toggle_shuffle();
+                }
+                if icon_btn(
+                    ui,
+                    "yl_prev",
+                    Icon::SkipBack,
+                    Vec2::splat(28.0),
+                    14.5,
+                    Color32::TRANSPARENT,
+                    hover_bg,
+                    text_primary,
+                    text_primary,
+                    14.0,
+                )
+                .clicked()
+                {
+                    self.audio.prev_track();
+                }
+                if circle_play_btn(
+                    ui,
+                    "yl_play",
+                    snap.state.is_active(),
+                    34.0,
+                    text_primary,
+                    crate::kit::contrast_fg(text_primary),
+                )
+                .clicked()
+                {
+                    self.audio.toggle_play_pause();
+                }
+                if icon_btn(
+                    ui,
+                    "yl_next",
+                    Icon::SkipForward,
+                    Vec2::splat(28.0),
+                    14.5,
+                    Color32::TRANSPARENT,
+                    hover_bg,
+                    text_primary,
+                    text_primary,
+                    14.0,
+                )
+                .clicked()
+                {
+                    self.audio.next_track();
+                }
+                if icon_btn(
+                    ui,
+                    "yl_rep",
+                    if snap.repeat == RepeatMode::One {
+                        Icon::RepeatOne
                     } else {
-                        0.0
-                    };
-                    if let Some(sf) = sc_scrubber(
-                        ui,
-                        "yl_main_scrub",
-                        prog,
-                        snap.buffered_fraction,
-                        scrub_w,
-                        accent,
-                    ) {
-                        self.audio.seek_fraction(sf);
-                    }
-                    ui.label(txt_reg(format_time_secs(snap.duration_secs), 11.0, text_secondary));
-                });
+                        Icon::Repeat
+                    },
+                    Vec2::splat(28.0),
+                    13.5,
+                    Color32::TRANSPARENT,
+                    hover_bg,
+                    if snap.repeat != RepeatMode::Off {
+                        accent
+                    } else {
+                        text_secondary
+                    },
+                    text_primary,
+                    14.0,
+                )
+                .clicked()
+                {
+                    self.audio.cycle_repeat();
+                }
+            },
+        );
+
+        let scrub_total_w = (center_w - 16.0).clamp(180.0, 480.0);
+        let time_w = 36.0;
+        let scrub_w = (scrub_total_w - time_w * 2.0 - 16.0).max(80.0);
+        let bot_row_rect = Rect::from_center_size(
+            Pos2::new(cx, center_rect.center().y + 16.0),
+            Vec2::new(scrub_total_w, 18.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(bot_row_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(time_w, 16.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.label(txt_reg(format_time_secs(snap.position_secs), 11.5, text_secondary));
+                    },
+                );
+                let prog = if snap.duration_secs > 0.1 {
+                    (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                if let Some(sf) = sc_scrubber(
+                    ui,
+                    "yl_main_scrub",
+                    prog,
+                    snap.buffered_fraction,
+                    scrub_w,
+                    accent,
+                ) {
+                    self.audio.seek_fraction(sf);
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(time_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(txt_reg(format_time_secs(snap.duration_secs), 11.5, text_secondary));
+                    },
+                );
             },
         );
 
@@ -1293,24 +1308,35 @@ impl RustsoundApp {
         snap: &PlaybackSnapshot,
         accent: Color32,
     ) {
+        let is_light = self.theme.classic_variant == ClassicVariant::Light
+            && self.theme.mode == UiMode::CustomGlassStudio;
+        let bg_col = if is_light {
+            Color32::from_rgba_unmultiplied(245, 248, 255, 236)
+        } else {
+            Color32::from_rgba_unmultiplied(18, 22, 32, 238)
+        };
+        let border_col = if is_light {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 28)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+        };
+        let fg_pri = if is_light { Color32::from_rgb(18, 22, 32) } else { Color32::from_rgb(245, 246, 250) };
+        let fg_sec = if is_light { Color32::from_rgb(92, 100, 120) } else { Color32::from_rgb(154, 162, 180) };
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(15, 16, 22, 224))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                    ))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .fill(bg_col)
+                    .stroke(Stroke::new(1.0, border_col))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(root_ui, |ui| {
                 let Some(ref tr) = snap.current_track else {
                     ui.centered_and_justified(|ui| {
                         ui.label(txt_reg(
                             loc("No active track", "Нет активного трека"),
-                            12.5,
-                            SC_TEXT_SECONDARY_DARK,
+                            13.0,
+                            fg_sec,
                         ));
                     });
                     return;
@@ -1322,15 +1348,14 @@ impl RustsoundApp {
                         &mut self.images,
                         tr.small_artwork_url().as_deref(),
                         66.0,
-                        10.0,
+                        12.0,
                         accent,
                         snap.state.is_active(),
                     );
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            let title: String = tr.title.chars().take(26).collect();
-                            ui.label(txt_semi(title, 13.5, Color32::WHITE));
+                            ui.add(egui::Label::new(txt_semi(&tr.title, 13.5, fg_pri)).truncate());
                             // Mini live spectrum bars on the right when playing and not in Game Mode
                             if snap.state.is_active() && !self.game_mode.is_active() {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1346,17 +1371,13 @@ impl RustsoundApp {
                                                 Vec2::new(3.0, bh),
                                             ),
                                             CornerRadius::same(1),
-                                            accent,
+                                            fg_pri,
                                         );
                                     }
                                 });
                             }
                         });
-                        ui.label(txt_reg(
-                            tr.user.display_name(),
-                            11.5,
-                            SC_TEXT_SECONDARY_DARK,
-                        ));
+                        ui.add(egui::Label::new(txt_reg(tr.user.display_name(), 12.0, fg_sec)).truncate());
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if icon_btn(
