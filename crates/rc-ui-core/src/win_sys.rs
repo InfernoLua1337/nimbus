@@ -295,3 +295,43 @@ pub fn is_other_app_fullscreen() -> bool {
 pub fn is_other_app_fullscreen() -> bool {
     false
 }
+
+/// Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` to a floating overlay window
+/// matched by its Win32 window title so clicks never steal keyboard/mouse focus from games/browsers.
+#[cfg(target_os = "windows")]
+pub fn make_window_noactivate_topmost(title: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
+    };
+    let wide: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize);
+        if ex != desired {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        true
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn make_window_noactivate_topmost(_title: &str) -> bool {
+    false
+}

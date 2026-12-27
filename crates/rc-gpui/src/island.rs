@@ -44,6 +44,7 @@ pub struct DynamicIslandView {
     last_tick: Instant,
     ticker_running: bool,
     hidden_state: bool,
+    noactivate_applied: bool,
 }
 
 impl DynamicIslandView {
@@ -56,6 +57,7 @@ impl DynamicIslandView {
             last_tick: Instant::now(),
             ticker_running: false,
             hidden_state: false,
+            noactivate_applied: false,
         }
     }
 
@@ -100,6 +102,10 @@ impl DynamicIslandView {
 impl gpui::Render for DynamicIslandView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_ticker(cx);
+        if !self.noactivate_applied {
+            self.noactivate_applied =
+                rc_ui_core::win_sys::make_window_noactivate_topmost("NimbusIslandOverlay");
+        }
         let st = self.state.lock().clone();
 
         // Hide inside Nimbus itself OR inside fullscreen apps/games (when enabled).
@@ -474,7 +480,11 @@ pub fn spawn_island_window(
     let bounds = Bounds::new(point(px(x), px(8.0)), size(px(win_w), px(win_h)));
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: None,
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("NimbusIslandOverlay".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
         window_background: WindowBackgroundAppearance::Transparent,
         kind: WindowKind::PopUp,
         is_movable: false,

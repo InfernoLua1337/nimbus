@@ -620,6 +620,17 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
+        if (!unrounded && corner_radius >= 10.0 && size.y >= 26.0 && background.a > 0.04 && background.a < 0.945 && border.x >= 0.8) {
+            float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
+            float crown = pow(saturate(1.0 - uv.y * 2.15), 2.2);
+            float bounce = pow(saturate((uv.y - 0.55) / 0.45), 2.4);
+            float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
+            bool is_light_glass = lum_est > 0.52;
+            float sheen_amp = is_light_glass ? 0.16 : 0.085;
+            float bounce_amp = is_light_glass ? 0.07 : 0.038;
+            float3 out_rgb = saturate(background.rgb + (crown * sheen_amp + bounce * bounce_amp) * background.a);
+            return float4(out_rgb, background.a);
+        }
         return background;
     }
 
@@ -652,6 +663,39 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Negative when inside the border
     float border_sdf = max(inner_sdf, outer_sdf);
+
+    // Nimbus Liquid Glass optics: directional Fresnel rim, opposing bounce light,
+    // subtle chromatic bevel & sculpted convex crown sheen on rounded translucent glass surfaces.
+    bool is_glass_surface =
+        !unrounded &&
+        corner_radius >= 10.0 &&
+        size.y >= 26.0 &&
+        background.a > 0.04 &&
+        background.a < 0.945 &&
+        border.x >= 0.8;
+    float4 glass_bg = background;
+    if (is_glass_surface) {
+        float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
+        // Sculpted upper-crown specular wash (subtle convex lens falloff)
+        float crown = pow(saturate(1.0 - uv.y * 2.15), 2.2);
+        // Lower internal bounce reflection
+        float bounce = pow(saturate((uv.y - 0.55) / 0.45), 2.4);
+        // Edge proximity for inner refraction prism band (0..4px inside the border)
+        float edge_px = max(0.0, -outer_sdf);
+        float inner_band = exp(-edge_px * 0.42);
+        float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
+        bool is_light_glass = lum_est > 0.52;
+        float sheen_amp = is_light_glass ? 0.16 : 0.085;
+        float bounce_amp = is_light_glass ? 0.07 : 0.038;
+        float prism_amp = is_light_glass ? 0.045 : 0.065;
+        // Chromatic edge tint (cool cyan top-left, soft rose-violet bottom-right)
+        float diag = saturate(uv.x * 0.5 + uv.y * 0.5);
+        float3 prism_col = lerp(float3(0.68, 0.86, 1.0), float3(1.0, 0.78, 0.90), diag);
+        float3 add_rgb =
+            float3(1.0, 1.0, 1.0) * (crown * sheen_amp + bounce * bounce_amp) +
+            prism_col * (inner_band * prism_amp);
+        glass_bg.rgb = saturate(glass_bg.rgb + add_rgb * glass_bg.a);
+    }
 
     float4 color = background;
     if (border_sdf < antialias_threshold) {
@@ -826,8 +870,22 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             }
         }
 
+        if (is_glass_surface) {
+            // Directional Apple Liquid Glass Fresnel rim: bright top-left highlight + opposing bottom-right glint
+            float2 n_dir = normalize(center_to_point + float2(1e-4, 1e-4));
+            float top_left = pow(saturate(dot(n_dir, float2(-0.68, -0.73))), 1.7);
+            float bot_right = pow(saturate(dot(n_dir, float2(0.68, 0.73))), 2.2);
+            float rim_glow = top_left * 0.62 + bot_right * 0.34;
+            float2 uv_rim = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
+            float3 prism_rim = lerp(float3(0.84, 0.94, 1.0), float3(1.0, 0.88, 0.95), uv_rim.x);
+            float lum_rim = dot(glass_bg.rgb, float3(0.299, 0.587, 0.114));
+            float max_a = lum_rim > 0.52 ? 0.95 : 0.58;
+            border_color.rgb = lerp(border_color.rgb, prism_rim, saturate(rim_glow * 0.9));
+            border_color.a = clamp(border_color.a + rim_glow * (lum_rim > 0.52 ? 0.58 : 0.42), 0.0, max_a);
+        }
+
         border_color.a *= saturate(antialias_threshold - inner_sdf);
-        color = over(background, border_color);
+        color = over(glass_bg, border_color);
     }
 
     return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));

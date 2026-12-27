@@ -1,5 +1,6 @@
 use crate::images::GpuiImageStore;
 use crate::island::{IslandState, SharedIslandState, spawn_island_window};
+use crate::smooth_scroll::SmoothScrollBank;
 use crate::text_input::{ActiveTextField, apply_key_to_buffer};
 use crate::theme::{backdrop_appearance, palette_from_theme, rgba_u8};
 use crate::views::{auth, overlays, pages, shell};
@@ -45,6 +46,7 @@ pub struct RustsoundGpuiApp {
     pub wave_filter: WaveFilter,
     pub profile_tab: u8,
     pub mouse_pos: [f32; 2],
+    pub smooth_scroll: SmoothScrollBank,
     pub island_enabled: bool,
     pub island_state: SharedIslandState,
     island_spawned: bool,
@@ -118,6 +120,7 @@ impl RustsoundGpuiApp {
             wave_filter,
             profile_tab: 0,
             mouse_pos: [680.0, 260.0],
+            smooth_scroll: SmoothScrollBank::default(),
             island_enabled,
             island_state,
             island_spawned: false,
@@ -613,6 +616,7 @@ impl gpui::Render for RustsoundGpuiApp {
         let dt_ms = self.last_frame_instant.elapsed().as_secs_f32() * 1000.0;
         self.last_frame_instant = frame_start;
         self.perf.record_frame(dt_ms.clamp(1.0, 2000.0), "gpui_render");
+        let scrolling_active = self.smooth_scroll.step(dt_ms * 0.001);
         self.anims.enabled = self.hub.prefs.animations_enabled;
         self.anims.begin_frame();
 
@@ -692,7 +696,7 @@ impl gpui::Render for RustsoundGpuiApp {
         let pacing = compute_frame_pacing(FrameScheduleInput {
             monitor_hz: rc_ui_core::win_sys::monitor_refresh_hz(0),
             fps_limit: self.hub.prefs.fps_limit,
-            animations_active: self.anims.has_active() && self.hub.prefs.animations_enabled,
+            animations_active: (self.anims.has_active() && self.hub.prefs.animations_enabled) || scrolling_active,
             recent_interaction: self.active_field != ActiveTextField::None,
             playing_audio: snap.state.is_active(),
             visualizer_visible: false,

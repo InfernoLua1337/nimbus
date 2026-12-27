@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod images;
 mod island;
+mod smooth_scroll;
 mod text_input;
 mod theme;
 mod views;

@@ -309,7 +309,8 @@ pub fn render_now_playing_panel(
         .h_full()
         .flex_shrink_0()
         .mx(px(10.0))
-        .mb(px(10.0))
+        // Right Now Playing card sits gracefully beside the main view above the player dock
+        .mb(px(6.0))
         .p(px(16.0))
         .rounded(px(22.0))
         .bg(pal.glass)
@@ -418,6 +419,7 @@ pub fn render_now_playing_panel(
                         div()
                             .id("np_meta")
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -426,15 +428,23 @@ pub fn render_now_playing_panel(
                             }))
                             .child(
                                 div()
+                                    .w_full()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.text_primary)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .truncate()
                                     .child(tr.title.clone()),
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .text_xs()
                                     .text_color(pal.text_secondary)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .truncate()
                                     .child(artist_name.clone()),
                             ),
                     )
@@ -652,7 +662,8 @@ pub fn render_bottom_player(
 
     // Left: cover (click -> Zen Fullscreen) + Title/Artist + red Heart
     let mut left = div()
-        .w(px(260.0))
+        .w(px(270.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -677,15 +688,20 @@ pub fn render_bottom_player(
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .id("pl_open_track")
+                            .w_full()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .truncate()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.hub.open_track_hero(tr_open.clone());
@@ -696,8 +712,12 @@ pub fn render_bottom_player(
                     .child(
                         div()
                             .id("pl_open_artist")
+                            .w_full()
                             .text_xs()
                             .text_color(pal.text_secondary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .truncate()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.hub.open_artist(artist_id);

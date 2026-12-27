@@ -15,14 +15,22 @@ pub fn render_settings(
     pal: &GpuiPalette,
     cx: &mut Context<RustsoundGpuiApp>,
 ) -> AnyElement {
+    let scroll_h = app.smooth_scroll.handle("settings_scroll");
     let mut scroll = div()
         .id("gpui_settings_scroll")
+        .track_scroll(&scroll_h)
+        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+            let dy = f32::from(ev.delta.pixel_delta(px(48.0)).y);
+            this.smooth_scroll.push_wheel_y("settings_scroll", dy, None);
+            cx.notify();
+        }))
         .size_full()
         .overflow_y_scroll()
-        .p(px(20.0))
+        .px(px(28.0))
+        .py(px(22.0))
         .flex()
         .flex_col()
-        .gap(px(14.0));
+        .gap(px(16.0));
 
     scroll = scroll.child(
         div()

@@ -11,7 +11,7 @@ name = "nimbus"
 path = "src/main.rs"
 
 [features]
-default = ["egui-ui"]
+default = ["gpui-ui"]
 egui-ui = ["dep:rc-ui", "dep:eframe", "dep:egui", "dep:egui-wgpu"]
 gpui-ui = ["dep:rc-gpui"]
 
