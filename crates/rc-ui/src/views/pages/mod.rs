@@ -264,6 +264,19 @@ fn draw_my_wave_banner(
                         }
                     }
                 }
+                let play_c = Pos2::new(ui.cursor().left() + 30.0, ui.cursor().top() + 30.0);
+                if wave_playing && live {
+                    let pulse = (ui.input(|i| i.time) as f32 * 2.2).sin() * 0.5 + 0.5;
+                    let halo_r = 34.0 + bass * 10.0 + pulse * 4.0;
+                    ui.painter().circle_stroke(
+                        play_c,
+                        halo_r,
+                        Stroke::new(
+                            1.4,
+                            Color32::from_rgba_unmultiplied(245, 247, 255, (32.0 + bass * 64.0) as u8),
+                        ),
+                    );
+                }
                 let play_r = ui
                     .add_enabled_ui(!snap.wave_loading, |ui| {
                         circle_play_btn(
@@ -340,7 +353,7 @@ fn draw_my_wave_banner(
 
         ui.add_space(24.0);
 
-        // Centered minimal non-button segmented text controls (ZERO bordered pill walls!).
+        // Centered Apple Liquid Glass spring sliding pills for Character & Mood!
         let mut filter = snap.wave_filter;
         let mut filter_changed = false;
         let char_labels: Vec<&str> = rc_core::WaveCharacter::ALL
@@ -351,86 +364,75 @@ fn draw_my_wave_banner(
             .iter()
             .map(|m| if is_ru { m.label_ru() } else { m.label_en() })
             .collect();
+        let char_active = rc_core::WaveCharacter::ALL.iter().position(|c| *c == filter.character);
+        let mood_active = rc_core::WaveMood::ALL.iter().position(|m| *m == filter.mood);
 
-        // Exact measured centering so the segmented bar is pixel-centered on both EN and RU.
-        let seg_w_id = egui::Id::unique("my_wave_seg_measured_w");
-        let measured_w: f32 = ui
-            .ctx()
-            .data(|d| d.get_temp(seg_w_id))
-            .unwrap_or(if is_ru { 580.0 } else { 490.0 });
-        let lead = ((inner.width() - measured_w) * 0.5).max(0.0);
-        let seg_resp = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if lead > 2.0 && !compact {
-                ui.add_space(lead);
-            }
-            let row_start = ui.cursor().left();
-            for (i, ch) in rc_core::WaveCharacter::ALL.iter().enumerate() {
-                let active = filter.character == *ch;
-                let r = pill_btn(
-                    ui,
-                    ("wave_char", *ch as u8),
-                    char_labels[i],
-                    None,
-                    Vec2::new(0.0, 28.0),
-                    if active {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-                    } else {
-                        Color32::TRANSPARENT
-                    },
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                    if active {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgba_unmultiplied(214, 218, 228, 185)
-                    },
-                    None,
-                    14.0,
-                );
-                if r.clicked() && !active {
-                    filter.character = *ch;
-                    filter_changed = true;
-                }
-            }
-            let (div_r, _) = ui.allocate_exact_size(Vec2::new(17.0, 14.0), Sense::hover());
-            ui.painter().rect_filled(
-                Rect::from_center_size(div_r.center(), Vec2::new(1.0, 14.0)),
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+        let char_w: f32 = if is_ru { 296.0 } else { 244.0 };
+        let mood_w: f32 = if is_ru { 392.0 } else { 336.0 };
+        let total_w: f32 = if compact { char_w } else { char_w + 14.0 + mood_w };
+        let seg_h = 34.0;
+        let row_rect = ui.allocate_exact_size(Vec2::new(total_w.min(inner.width()), seg_h), Sense::hover()).0;
+        let anim_on = !hub.prefs.performance_profile.is_lite();
+
+        if compact {
+            let cw = row_rect.width().min(char_w);
+            let cr = Rect::from_center_size(row_rect.center(), Vec2::new(cw, seg_h));
+            ui.painter().rect_filled(cr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+            let (cc, _) = crate::kit::liquid_sliding_pill_bar(
+                ui,
+                "wave_char_slide",
+                cr.shrink2(Vec2::new(3.0, 3.0)),
+                &char_labels,
+                char_active,
+                12.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+                Color32::WHITE,
+                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
+                anim_on,
             );
-            for (i, mood) in rc_core::WaveMood::ALL.iter().enumerate() {
-                let active = filter.mood == *mood;
-                let r = pill_btn(
-                    ui,
-                    ("wave_mood", *mood as u8),
-                    mood_labels[i],
-                    None,
-                    Vec2::new(0.0, 28.0),
-                    if active {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-                    } else {
-                        Color32::TRANSPARENT
-                    },
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                    if active {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgba_unmultiplied(214, 218, 228, 185)
-                    },
-                    None,
-                    14.0,
-                );
-                if r.clicked() && !active {
-                    filter.mood = *mood;
-                    filter_changed = true;
-                }
+            if let Some(i) = cc && char_active != Some(i) {
+                filter.character = rc_core::WaveCharacter::ALL[i];
+                filter_changed = true;
             }
-            (ui.cursor().left() - row_start).max(120.0)
-        });
-        let actual_w = seg_resp.inner;
-        if (actual_w - measured_w).abs() > 1.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(seg_w_id, actual_w));
-            ui.ctx().request_repaint();
+        } else {
+            let cr = Rect::from_min_size(row_rect.min, Vec2::new(char_w, seg_h));
+            let mr = Rect::from_min_size(Pos2::new(cr.right() + 14.0, row_rect.top()), Vec2::new(mood_w, seg_h));
+            ui.painter().rect_filled(cr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+            ui.painter().rect_filled(mr, CornerRadius::same(17), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+            ui.painter().rect_stroke(cr, CornerRadius::same(17), Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(mr, CornerRadius::same(17), Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), egui::StrokeKind::Inside);
+            let (cc, _) = crate::kit::liquid_sliding_pill_bar(
+                ui,
+                "wave_char_slide",
+                cr.shrink2(Vec2::new(3.0, 3.0)),
+                &char_labels,
+                char_active,
+                12.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                Color32::WHITE,
+                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
+                anim_on,
+            );
+            if let Some(i) = cc && char_active != Some(i) {
+                filter.character = rc_core::WaveCharacter::ALL[i];
+                filter_changed = true;
+            }
+            let (mc, _) = crate::kit::liquid_sliding_pill_bar(
+                ui,
+                "wave_mood_slide",
+                mr.shrink2(Vec2::new(3.0, 3.0)),
+                &mood_labels,
+                mood_active,
+                12.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                Color32::WHITE,
+                Color32::from_rgba_unmultiplied(214, 218, 228, 195),
+                anim_on,
+            );
+            if let Some(i) = mc && mood_active != Some(i) {
+                filter.mood = rc_core::WaveMood::ALL[i];
+                filter_changed = true;
+            }
         }
 
         if filter_changed {
@@ -499,18 +501,25 @@ fn render_home_page(
                                 }
                                 {
                                     let p = ui.painter();
+                                    if hov_t > 0.02 {
+                                        p.rect_filled(
+                                            rect.translate(Vec2::new(0.0, 4.0 * hov_t)),
+                                            CornerRadius::same(14),
+                                            Color32::from_rgba_unmultiplied(0, 0, 0, (44.0 * hov_t) as u8),
+                                        );
+                                    }
                                     let bg = Color32::from_rgba_unmultiplied(
                                         255,
                                         255,
                                         255,
-                                        (10.0 + hov_t * 16.0) as u8,
+                                        (12.0 + hov_t * 22.0) as u8,
                                     );
                                     p.rect_filled(rect, CornerRadius::same(14), bg);
                                 }
                                 let inner = rect.shrink(8.0);
                                 let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                                 cu.horizontal_centered(|ui| {
-                                    draw_artwork(
+                                    crate::widgets::draw_artwork_zoomed(
                                         ui,
                                         images,
                                         tr.small_artwork_url().as_deref(),
@@ -518,6 +527,7 @@ fn render_home_page(
                                         10.0,
                                         vis.accent,
                                         is_play,
+                                        1.0 + hov_t * 0.09,
                                     );
                                     ui.add_space(10.0);
                                     let tw = (card_w - 118.0).max(50.0);
@@ -546,18 +556,25 @@ fn render_home_page(
                                         },
                                     );
                                 });
-                                if hov_t > 0.05 || is_play {
+                                if hov_t > 0.03 || is_play {
+                                    let vis_t = if is_play { 1.0 } else { hov_t };
                                     let bc = Pos2::new(rect.right() - 28.0, rect.center().y);
-                                    let alpha = (240.0 * if is_play { 1.0 } else { hov_t }) as u8;
+                                    let r = 16.0 * (0.70 + 0.30 * vis_t);
+                                    let alpha = (245.0 * vis_t) as u8;
                                     let p = ui.painter();
                                     p.circle_filled(
+                                        bc + Vec2::new(0.0, 2.0),
+                                        r + 1.0,
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * vis_t) as u8),
+                                    );
+                                    p.circle_filled(
                                         bc,
-                                        16.0,
+                                        r,
                                         Color32::from_rgba_unmultiplied(248, 248, 252, alpha),
                                     );
                                     draw_icon(
                                         p,
-                                        Rect::from_center_size(bc, Vec2::splat(13.0)),
+                                        Rect::from_center_size(bc, Vec2::splat(13.0 * (0.70 + 0.30 * vis_t))),
                                         if is_play { Icon::Pause } else { Icon::Play },
                                         Color32::from_rgb(14, 15, 20),
                                     );

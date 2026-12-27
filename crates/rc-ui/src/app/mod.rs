@@ -117,6 +117,7 @@ pub struct RustsoundApp {
     gpu_adapter_info: String,
     monitor_hz: u32,
     last_page_for_anim: NavPage,
+    page_slide_dir: f32,
     last_cover_url: Option<String>,
     last_ram_sample_at: std::time::Instant,
     language: LanguageSetting,
@@ -543,6 +544,7 @@ impl RustsoundApp {
                 gpu_adapter_info,
                 monitor_hz,
                 last_page_for_anim: initial_page,
+                page_slide_dir: 1.0,
                 last_cover_url: None,
                 last_ram_sample_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
                 language,
@@ -1591,9 +1593,25 @@ impl eframe::App for RustsoundApp {
             }
         }
 
-        // Trigger smooth PageSwitch (180ms) and CoverCrossfade (220ms) transitions on changes.
+        // Trigger smooth directional PageSwitch and CoverCrossfade transitions on changes.
         if self.hub.page != self.last_page_for_anim {
             self.images.cancel_stale_fetches();
+            let order = |p: NavPage| match p {
+                NavPage::Home => 0,
+                NavPage::Feed => 1,
+                NavPage::Reels => 2,
+                NavPage::Friends => 3,
+                NavPage::Library => 4,
+                NavPage::Stats => 5,
+                NavPage::Search => 6,
+                NavPage::Settings => 7,
+                _ => 8,
+            };
+            self.page_slide_dir = if order(self.hub.page) >= order(self.last_page_for_anim) {
+                1.0
+            } else {
+                -1.0
+            };
             let kind = if self.hub.page == NavPage::Settings {
                 AnimKind::SettingsOpen
             } else {

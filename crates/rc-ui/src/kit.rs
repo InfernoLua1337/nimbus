@@ -262,24 +262,28 @@ pub fn sc_scrubber(
             Color32::from_rgba_unmultiplied(255, 255, 255, 68),
         );
     }
-    // Проигранный участок (#FF5500)
+    // Проигранный участок с мягким свечением на кончике
     let px = rect.left() + rect.width() * progress.clamp(0.0, 1.0);
-    p.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(rect.left(), cy - h * 0.5),
-            Pos2::new(px, cy + h * 0.5),
-        ),
-        CornerRadius::same(1),
-        played_color,
+    let played_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), cy - h * 0.5),
+        Pos2::new(px, cy + h * 0.5),
     );
+    p.rect_filled(played_rect, CornerRadius::same(1), played_color);
+    if progress > 0.01 {
+        p.circle_filled(
+            Pos2::new(px, cy),
+            4.5 + hover_t * 3.0,
+            c32_with_alpha(played_color, (38.0 + hover_t * 48.0) as u8),
+        );
+    }
     // Точка появляется плавно при ховере (1-в-1 как на soundcloud.com)
     if hover_t > 0.02 {
-        p.circle_filled(Pos2::new(px, cy), 4.5 * hover_t, played_color);
+        p.circle_filled(Pos2::new(px, cy), 4.8 * hover_t, played_color);
     }
     sought
 }
 
-/// Чистая векторная кнопка-иконка без уродливой стандартной рамки egui.
+/// Чистая векторная кнопка-иконка без уродливой стандартной рамки egui, с живым hover/press-масштабом.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_btn(
     ui: &mut Ui,
@@ -297,22 +301,26 @@ pub fn icon_btn(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let ht = ui
+    let id = ui.make_persistent_id(&id_salt);
+    let ht = ui.ctx().animate_bool_responsive(id, resp.hovered());
+    let pt = ui
         .ctx()
-        .animate_bool_responsive(ui.make_persistent_id(id_salt), resp.hovered());
+        .animate_bool_responsive(id.with("press"), resp.is_pointer_button_down_on());
     let fill = lerp_color(bg, hover_bg, ht);
     let col = lerp_color(fg, hover_fg, ht);
 
     let p = ui.painter();
+    let scale = 1.0 + ht * 0.06 - pt * 0.11;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     if fill.a() > 0 {
-        p.rect_filled(rect, CornerRadius::same(radius as u8), fill);
+        p.rect_filled(draw_rect, CornerRadius::same(radius as u8), fill);
     }
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size * scale));
     draw_icon(p, icon_rect, icon, col);
     resp
 }
 
-/// Круглая кнопка Play / Pause (как 64x64 чёрная кнопка на Hero-баннере или белая кнопка в плеере).
+/// Круглая кнопка Play / Pause с живым пружинным масштабом при наведении и нажатии.
 pub fn circle_play_btn(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -325,14 +333,24 @@ pub fn circle_play_btn(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let ht = ui
+    let id = ui.make_persistent_id(&id_salt);
+    let ht = ui.ctx().animate_bool_responsive(id, resp.hovered());
+    let pt = ui
         .ctx()
-        .animate_bool_responsive(ui.make_persistent_id(id_salt), resp.hovered());
+        .animate_bool_responsive(id.with("press"), resp.is_pointer_button_down_on());
     let p = ui.painter();
-    let r = diameter * 0.5 * (1.0 + ht * 0.045);
+    let scale = 1.0 + ht * 0.075 - pt * 0.095;
+    let r = diameter * 0.5 * scale;
+    if ht > 0.02 {
+        p.circle_filled(
+            rect.center() + Vec2::new(0.0, 2.0 + ht * 2.0),
+            r + 2.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * ht) as u8),
+        );
+    }
     p.circle_filled(rect.center(), r, bg);
     let ic = if is_playing { Icon::Pause } else { Icon::Play };
-    let icon_sz = diameter * 0.44;
+    let icon_sz = diameter * 0.44 * scale;
     draw_icon(
         p,
         Rect::from_center_size(rect.center(), Vec2::splat(icon_sz)),
@@ -340,6 +358,218 @@ pub fn circle_play_btn(
         icon_color,
     );
     resp
+}
+
+#[derive(Clone, Copy)]
+struct SlidingPillState {
+    x: f32,
+    w: f32,
+    vx: f32,
+    vw: f32,
+    hx: f32,
+    hw: f32,
+    h_alpha: f32,
+}
+
+/// Apple iOS 26-style Liquid Glass sliding pill bar with true underdamped spring physics,
+/// subtle velocity stretch (liquid droplet widens slightly while gliding left/right!),
+/// and zero layout overflow (exact mathematical slot rects, no spacing drift).
+/// Returns `Some(clicked_index)`.
+#[allow(clippy::too_many_arguments)]
+pub fn liquid_sliding_pill_bar(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    rect: Rect,
+    labels: &[&str],
+    active_idx: Option<usize>,
+    font_size: f32,
+    active_fill: Color32,
+    active_fg: Color32,
+    idle_fg: Color32,
+    animate: bool,
+) -> (Option<usize>, bool) {
+    let n = labels.len();
+    if n == 0 {
+        return (None, false);
+    }
+    let id = egui::Id::unique(("lq_slide_pill", id_salt));
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.001, 0.033);
+
+    // Measure text widths to allocate natural balanced slots that ALWAYS sum exactly to rect.width().
+    let mut text_ws: Vec<f32> = Vec::with_capacity(n);
+    let mut sum_w = 0.0_f32;
+    for &lbl in labels {
+        let g = ui.painter().layout_no_wrap(lbl.to_string(), font_semibold(font_size), idle_fg);
+        let tw = g.size().x + 24.0;
+        text_ws.push(tw);
+        sum_w += tw;
+    }
+    let scale_x = if sum_w > 1.0 { rect.width() / sum_w } else { 1.0 };
+    let mut slots: Vec<Rect> = Vec::with_capacity(n);
+    let mut cx = rect.left();
+    for (i, &tw) in text_ws.iter().enumerate() {
+        let sw = if i + 1 == n {
+            (rect.right() - cx).max(1.0)
+        } else {
+            (tw * scale_x).max(1.0)
+        };
+        slots.push(Rect::from_min_size(Pos2::new(cx, rect.top()), Vec2::new(sw, rect.height())));
+        cx += sw;
+    }
+
+    let safe_active = active_idx.map(|idx| idx.min(n - 1));
+    let target = slots[safe_active.unwrap_or(0)];
+
+    // Check pointer hover across slots FIRST so the hover droplet tracks smoothly before text paints.
+    let mut hovered_slot: Option<usize> = None;
+    let mut clicked: Option<usize> = None;
+    let mut any_busy = false;
+    for (i, &sr) in slots.iter().enumerate() {
+        let resp = ui.interact(sr, id.with(("slot", i)), Sense::click());
+        if resp.hovered() {
+            hovered_slot = Some(i);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        any_busy |= resp.hovered() || resp.is_pointer_button_down_on();
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+
+    let mut st = ui
+        .ctx()
+        .data(|d| d.get_temp::<SlidingPillState>(id))
+        .unwrap_or(SlidingPillState {
+            x: target.left(),
+            w: target.width(),
+            vx: 0.0,
+            vw: 0.0,
+            hx: target.left(),
+            hw: target.width(),
+            h_alpha: 0.0,
+        });
+
+    let mut need_repaint = false;
+    if animate {
+        // Underdamped spring physics (Apple fluid tab indicator feel!)
+        let k = 420.0_f32;
+        let damp = 28.0_f32;
+        let ax = (target.left() - st.x) * k - st.vx * damp;
+        let aw = (target.width() - st.w) * k - st.vw * damp;
+        st.vx += ax * dt;
+        st.vw += aw * dt;
+        st.x += st.vx * dt;
+        st.w = (st.w + st.vw * dt).max(16.0);
+
+        // Snap cleanly once settled so idle CPU stays at 0%!
+        if (target.left() - st.x).abs() < 0.25
+            && (target.width() - st.w).abs() < 0.25
+            && st.vx.abs() < 2.0
+            && st.vw.abs() < 2.0
+        {
+            st.x = target.left();
+            st.w = target.width();
+            st.vx = 0.0;
+            st.vw = 0.0;
+        } else {
+            need_repaint = true;
+        }
+
+        // Secondary hover pill glides briskly beneath hovered non-active tab.
+        let (htx, htw, hta) = if let Some(hi) = hovered_slot.filter(|&i| Some(i) != safe_active) {
+            (slots[hi].left(), slots[hi].width(), 1.0)
+        } else {
+            (st.hx, st.hw, 0.0)
+        };
+        if st.h_alpha < 0.01 && hta > 0.5 {
+            st.hx = htx;
+            st.hw = htw;
+        }
+        st.hx = crate::anim::exp_smooth(st.hx, htx, 22.0, dt);
+        st.hw = crate::anim::exp_smooth(st.hw, htw, 22.0, dt);
+        st.h_alpha = crate::anim::exp_smooth(st.h_alpha, hta, 18.0, dt);
+        if (st.h_alpha - hta).abs() > 0.01 || (st.h_alpha > 0.02 && (st.hx - htx).abs() > 0.3) {
+            need_repaint = true;
+        }
+    } else {
+        st.x = target.left();
+        st.w = target.width();
+        st.vx = 0.0;
+        st.vw = 0.0;
+        st.h_alpha = if hovered_slot.is_some_and(|i| Some(i) != safe_active) { 1.0 } else { 0.0 };
+        if let Some(hi) = hovered_slot {
+            st.hx = slots[hi].left();
+            st.hw = slots[hi].width();
+        }
+    }
+
+    // Store clamped to container width so window resize never lags behind.
+    if st.x < rect.left() - 12.0 || st.x + st.w > rect.right() + 12.0 {
+        st.x = target.left();
+        st.w = target.width();
+        st.vx = 0.0;
+        st.vw = 0.0;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, st));
+    if need_repaint && safe_active.is_some() {
+        crate::anim::request_paced_repaint(ui.ctx());
+    } else if need_repaint && st.h_alpha > 0.01 {
+        crate::anim::request_paced_repaint(ui.ctx());
+    }
+
+    let p = ui.painter();
+    let cr_val = (rect.height() * 0.5) as u8;
+
+    // 1. Subtle sliding hover ghost droplet.
+    if st.h_alpha > 0.02 {
+        let hr = Rect::from_min_size(Pos2::new(st.hx, rect.top()), Vec2::new(st.hw, rect.height()));
+        p.rect_filled(
+            hr,
+            CornerRadius::same(cr_val),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * st.h_alpha) as u8),
+        );
+    }
+
+    // 2. Active Liquid Glass sliding droplet with subtle velocity stretch + top specular arc!
+    let stretch = (st.vx.abs() * 0.012).clamp(0.0, 14.0);
+    let draw_left = (st.x - stretch * 0.5).max(rect.left());
+    let draw_right = (st.x + st.w + stretch * 0.5).min(rect.right());
+    let drop_rect = Rect::from_min_max(Pos2::new(draw_left, rect.top()), Pos2::new(draw_right, rect.bottom()));
+    let drop_cr = CornerRadius::same((drop_rect.height() * 0.5) as u8);
+    if safe_active.is_some() {
+        p.rect_filled(drop_rect, drop_cr, active_fill);
+        // Crisp razor-thin crystal highlight along the top curve of the sliding droplet.
+        p.rect_stroke(
+            drop_rect,
+            drop_cr,
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+            StrokeKind::Inside,
+        );
+    }
+
+    // 3. Labels centered cleanly inside each exact slot rect.
+    for (i, &sr) in slots.iter().enumerate() {
+        let is_active = safe_active == Some(i);
+        let overlap = if safe_active.is_some() {
+            ((sr.right().min(drop_rect.right()) - sr.left().max(drop_rect.left())) / sr.width().max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fg = lerp_color(idle_fg, active_fg, overlap.max(if is_active { 0.85 } else { 0.0 }));
+        p.text(
+            sr.center(),
+            Align2::CENTER_CENTER,
+            labels[i],
+            if is_active {
+                font_semibold(font_size)
+            } else {
+                font_medium(font_size)
+            },
+            fg,
+        );
+    }
+
+    (clicked, any_busy)
 }
 
 /// Современная pill-кнопка (как `Create account`, `Follow`, `Continue` на soundcloud.com).

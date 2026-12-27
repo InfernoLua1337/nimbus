@@ -6,6 +6,90 @@ use std::sync::Arc;
 
 const MAX_LIQUID_SURFACES: usize = 64;
 const UNIFORM_STRIDE: u64 = 256;
+const MAX_SCENE_TILES: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+pub struct GlassLiveTile {
+    pub rect: [f32; 4],
+    pub corners: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GlassSceneUniforms {
+    pub mouse_pos: [f32; 2],
+    pub tile_count: u32,
+    pub _pad: u32,
+    pub tiles: [GlassLiveTile; MAX_SCENE_TILES],
+}
+
+impl Default for GlassSceneUniforms {
+    fn default() -> Self {
+        Self {
+            mouse_pos: [-1000.0, -1000.0],
+            tile_count: 0,
+            _pad: 0,
+            tiles: [GlassLiveTile::default(); MAX_SCENE_TILES],
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PendingSceneTiles {
+    tiles: Vec<GlassLiveTile>,
+}
+
+/// Clears the per-frame list of artwork tiles behind floating Liquid Glass capsules.
+pub fn begin_glass_scene_frame(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("rc_glass_scene_tiles"), PendingSceneTiles::default());
+    });
+}
+
+/// Records a visible artwork tile's screen rect + packed 2x2 quadrant colors if it overlaps
+/// the top or bottom Liquid Glass overlay zone, so `liquid_glass.wgsl` refracts real cover colors!
+pub fn record_glass_backdrop_tile(ctx: &egui::Context, rect: egui::Rect, corners: [u32; 4]) {
+    if rect.width() < 12.0 || rect.height() < 12.0 {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let near_top = rect.top() < screen.top() + 112.0 && rect.bottom() > screen.top() - 20.0;
+    let near_bottom = rect.bottom() > screen.bottom() - 148.0 && rect.top() < screen.bottom() + 20.0;
+    if !near_top && !near_bottom {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let state = d
+            .get_temp_mut_or_default::<PendingSceneTiles>(egui::Id::unique("rc_glass_scene_tiles"));
+        if state.tiles.len() < MAX_SCENE_TILES {
+            state.tiles.push(GlassLiveTile {
+                rect: [rect.left(), rect.top(), rect.width(), rect.height()],
+                corners,
+            });
+        }
+    });
+}
+
+fn collect_scene_uniforms(ctx: &egui::Context) -> GlassSceneUniforms {
+    let mouse = ctx
+        .input(|i| i.pointer.latest_pos())
+        .map(|p| [p.x, p.y])
+        .unwrap_or([-1000.0, -1000.0]);
+    let pending = ctx
+        .data(|d| d.get_temp::<PendingSceneTiles>(egui::Id::unique("rc_glass_scene_tiles")))
+        .unwrap_or_default();
+    let mut out = GlassSceneUniforms {
+        mouse_pos: mouse,
+        tile_count: pending.tiles.len().min(MAX_SCENE_TILES) as u32,
+        _pad: 0,
+        tiles: [GlassLiveTile::default(); MAX_SCENE_TILES],
+    };
+    for (i, t) in pending.tiles.iter().take(MAX_SCENE_TILES).enumerate() {
+        out.tiles[i] = *t;
+    }
+    out
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -50,7 +134,7 @@ pub struct GlassSurfaceUniforms {
     pub has_texture: f32,
     pub saturation: f32,
     pub time: f32,
-    pub _pad: f32,
+    pub hover_t: f32,
 }
 
 #[repr(C)]
@@ -96,10 +180,12 @@ pub struct GlassGpuResources {
     surface_pipeline: wgpu::RenderPipeline,
     surface_bgl: wgpu::BindGroupLayout,
     surface_uniform_buf: wgpu::Buffer,
+    scene_uniform_buf: wgpu::Buffer,
     surface_bind_group: wgpu::BindGroup,
     surface_slots: HashMap<u64, u32>,
     next_surface_slot: u32,
     current_frame_tag: u64,
+    last_scene_frame_tag: u64,
 
     orb_pipeline: wgpu::RenderPipeline,
     orb_uniform_buf: wgpu::Buffer,
@@ -216,6 +302,7 @@ impl GlassGpuResources {
                 tex_entry(2),
                 tex_entry(3),
                 sampler_entry(4),
+                uniform_entry(5, wgpu::ShaderStages::FRAGMENT, false),
             ],
         });
         let surface_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -238,6 +325,12 @@ impl GlassGpuResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let scene_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rc_liquid_glass_scene_uniforms"),
+            size: std::mem::size_of::<GlassSceneUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let fallback_pixels = [[18u8, 22, 34, 255]; 4].concat();
         let fallback_view = create_rgba_texture_view(device, queue, 2, 2, &fallback_pixels);
@@ -251,7 +344,7 @@ impl GlassGpuResources {
             &fallback_view,
             &sampler,
         );
-        let surface_bind_group = create_pyramid_bind_group(
+        let surface_bind_group = create_surface_bind_group(
             device,
             &surface_bgl,
             &surface_uniform_buf,
@@ -260,6 +353,7 @@ impl GlassGpuResources {
             &fallback_view,
             &fallback_view,
             &sampler,
+            &scene_uniform_buf,
         );
 
         // 4. Yandex-Music-style smooth fluid orb shader for "Моя волна".
@@ -315,10 +409,12 @@ impl GlassGpuResources {
                 surface_pipeline,
                 surface_bgl,
                 surface_uniform_buf,
+                scene_uniform_buf,
                 surface_bind_group,
                 surface_slots: HashMap::new(),
                 next_surface_slot: 0,
                 current_frame_tag: 0,
+                last_scene_frame_tag: 0,
                 orb_pipeline,
                 orb_uniform_buf,
                 orb_bind_group,
@@ -364,7 +460,7 @@ impl GlassGpuResources {
             &mips.deep_view,
             &self.sampler,
         );
-        self.surface_bind_group = create_pyramid_bind_group(
+        self.surface_bind_group = create_surface_bind_group(
             device,
             &self.surface_bgl,
             &self.surface_uniform_buf,
@@ -373,6 +469,7 @@ impl GlassGpuResources {
             &mips.mid_view,
             &mips.deep_view,
             &self.sampler,
+            &self.scene_uniform_buf,
         );
         self.current_tex_tag = up.id_tag;
         Some(encoder.finish())
@@ -706,10 +803,59 @@ impl egui_wgpu::CallbackTrait for GlassBackdropCallback {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_surface_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    binding_size: Option<std::num::NonZeroU64>,
+    sharp_view: &wgpu::TextureView,
+    mid_view: &wgpu::TextureView,
+    deep_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    scene_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rc_liquid_glass_surface_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform_buf,
+                    offset: 0,
+                    size: binding_size,
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(sharp_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(mid_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(deep_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: scene_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 pub struct LiquidGlassSurfaceCallback {
     pub surface_key: u64,
     pub frame_tag: u64,
     pub uniforms: GlassSurfaceUniforms,
+    pub scene: GlassSceneUniforms,
 }
 
 impl egui_wgpu::CallbackTrait for LiquidGlassSurfaceCallback {
@@ -730,6 +876,10 @@ impl egui_wgpu::CallbackTrait for LiquidGlassSurfaceCallback {
             res.current_frame_tag = self.frame_tag;
             res.surface_slots.clear();
             res.next_surface_slot = 0;
+        }
+        if res.last_scene_frame_tag != self.frame_tag {
+            res.last_scene_frame_tag = self.frame_tag;
+            queue.write_buffer(&res.scene_uniform_buf, 0, bytemuck::bytes_of(&self.scene));
         }
         let slot = if let Some(&existing) = res.surface_slots.get(&self.surface_key) {
             existing
@@ -789,6 +939,7 @@ pub struct LiquidGlassParams {
     pub rim_intensity: f32,
     pub bevel_px: f32,
     pub saturation: f32,
+    pub hover_t: f32,
 }
 
 impl LiquidGlassParams {
@@ -796,14 +947,15 @@ impl LiquidGlassParams {
         Self {
             key,
             corner_radius,
-            blur_amount: 0.68,
-            tint: [0.10, 0.105, 0.13, tint_alpha.clamp(0.24, 0.54)],
+            blur_amount: 0.72,
+            tint: [0.09, 0.095, 0.125, tint_alpha.clamp(0.18, 0.44)],
             accent,
-            refraction: 1.15,
-            dispersion: 0.75,
-            rim_intensity: 0.92,
-            bevel_px: 20.0,
-            saturation: 1.18,
+            refraction: 1.35,
+            dispersion: 0.92,
+            rim_intensity: 1.05,
+            bevel_px: 22.0,
+            saturation: 1.32,
+            hover_t: 0.0,
         }
     }
 }
@@ -866,14 +1018,16 @@ pub fn paint_liquid_glass_rect(
         has_texture: 0.0,
         saturation: params.saturation,
         time,
-        _pad: 0.0,
+        hover_t: params.hover_t,
     };
+    let scene = collect_scene_uniforms(ctx);
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         LiquidGlassSurfaceCallback {
             surface_key: params.key,
             frame_tag,
             uniforms,
+            scene,
         },
     ));
 }

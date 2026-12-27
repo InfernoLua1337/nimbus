@@ -45,6 +45,22 @@ pub fn draw_artwork(
     accent: Color32,
     is_active_playing: bool,
 ) -> Rect {
+    draw_artwork_zoomed(ui, images, url, size, rounding, accent, is_active_playing, 1.0)
+}
+
+/// Renders rounded artwork with optional smooth hover zoom (`zoom >= 1.0` crops UV cleanly inside rounded mask)
+/// and automatically feeds visible tiles near the top/bottom floating glass bars into the live Liquid Glass shader.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_artwork_zoomed(
+    ui: &mut Ui,
+    images: &mut ImageStore,
+    url: Option<&str>,
+    size: f32,
+    rounding: f32,
+    accent: Color32,
+    is_active_playing: bool,
+    zoom: f32,
+) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     // Never request, decode, or pin offscreen covers into the GPU texture cache.
     if !ui.is_rect_visible(rect.expand(120.0)) {
@@ -52,9 +68,21 @@ pub fn draw_artwork(
     }
     let cr = CornerRadius::same(rounding.clamp(0.0, size * 0.5) as u8);
 
+    let z = zoom.clamp(1.0, 1.25);
+    let uv = if z > 1.001 {
+        let half = 0.5 / z;
+        Rect::from_min_max(Pos2::new(0.5 - half, 0.5 - half), Pos2::new(0.5 + half, 0.5 + half))
+    } else {
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+    };
+
     if let Some(u) = url {
+        if let Some(corners) = images.quad_colors(u) {
+            crate::gpu_glass::record_glass_backdrop_tile(ui.ctx(), rect, corners);
+        }
         if let Some(tex) = images.get_or_load(ui.ctx(), u) {
             egui::Image::from_texture(tex)
+                .uv(uv)
                 .corner_radius(cr)
                 .fit_to_exact_size(Vec2::splat(size))
                 .paint_at(ui, rect);
@@ -69,7 +97,7 @@ pub fn draw_artwork(
     ui.painter().rect_stroke(
         rect,
         cr,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
         StrokeKind::Inside,
     );
 

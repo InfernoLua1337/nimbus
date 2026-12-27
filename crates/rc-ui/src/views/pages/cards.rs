@@ -14,6 +14,7 @@ pub(super) fn draw_borderless_track_row(
 ) {
     ScrollArea::horizontal()
         .id_salt(("tr_row", salt))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
@@ -21,6 +22,7 @@ pub(super) fn draw_borderless_track_row(
                     draw_borderless_track_tile(ui, tr, tracks, idx, hub, audio, snap, images, vis);
                 }
             });
+            ui.add_space(10.0);
         });
 }
 
@@ -39,12 +41,25 @@ pub(super) fn draw_borderless_track_tile(
     let is_this = snap.current_track.as_ref().map(|t| t.id) == Some(track.id);
     let is_playing = is_this && snap.state.is_active();
 
-    // Borderless Apple Music / Yandex Music release tile (zero wireframe card-in-card cages!).
+    // Borderless Apple Music / Yandex Music release tile with smooth hover zoom + springy Play circle!
     let tile_resp = ui.vertical(|ui| {
-        ui.set_width(if vis.is_classic { 146.0 } else { 156.0 });
-        let rnd = if vis.is_classic { 4.0 } else { 14.0 };
         let art_sz = if vis.is_classic { 146.0 } else { 156.0 };
-        let art_rect = draw_artwork(
+        ui.set_width(art_sz);
+        let rnd = if vis.is_classic { 4.0 } else { 14.0 };
+        let tile_id = ui.scope_id().with(("btile", track.id, idx));
+        let art_preview_rect = Rect::from_min_size(ui.cursor().min, Vec2::splat(art_sz));
+        let pointer_over_art = ui.rect_contains_pointer(art_preview_rect);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_responsive(tile_id, pointer_over_art || is_playing);
+        if hover_t > 0.02 {
+            ui.painter().rect_filled(
+                art_preview_rect.translate(Vec2::new(0.0, 6.0 * hover_t)).expand(2.0 * hover_t),
+                CornerRadius::same((rnd + 2.0) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (72.0 * hover_t) as u8),
+            );
+        }
+        let art_rect = crate::widgets::draw_artwork_zoomed(
             ui,
             images,
             track.small_artwork_url().as_deref(),
@@ -52,33 +67,26 @@ pub(super) fn draw_borderless_track_tile(
             rnd,
             vis.wave_accent,
             is_playing,
+            1.0 + hover_t * 0.065,
         );
-            let resp = ui.interact(
-                art_rect,
-                ui.scope_id().with(("btile", track.id, idx)),
-                Sense::click(),
-            );
-            let pointer_over_art = ui.rect_contains_pointer(art_rect);
-            let hover_t = ui
-                .ctx()
-                .animate_bool_responsive(resp.id, pointer_over_art || is_playing);
-            if pointer_over_art {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let resp = ui.interact(art_rect, tile_id, Sense::click());
+        if pointer_over_art {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if hover_t > 0.02 {
+            // Avoid stacking a second dark dim overlay on top of draw_artwork's active dim.
+            if !is_playing {
+                let dim_a = (84.0 * hover_t) as u8;
+                ui.painter().rect_filled(
+                    art_rect,
+                    CornerRadius::same(rnd as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, dim_a),
+                );
             }
-            if hover_t > 0.02 {
-                // Avoid stacking a second dark dim overlay on top of draw_artwork's active dim.
-                if !is_playing {
-                    let dim_a = (96.0 * hover_t) as u8;
-                    ui.painter().rect_filled(
-                        art_rect,
-                        CornerRadius::same(rnd as u8),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, dim_a),
-                    );
-                }
-                // Smooth rising Play/Pause glass circle button in bottom-right corner
-                let lift = (1.0 - hover_t) * 12.0;
-                let btn_c = Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 28.0 + lift);
-                let r_btn = 18.0 + 2.0 * hover_t;
+            // Smooth spring-scaled Play/Pause glass circle button in bottom-right corner.
+            let lift = (1.0 - hover_t) * 14.0;
+            let btn_c = Pos2::new(art_rect.right() - 28.0, art_rect.bottom() - 28.0 + lift);
+            let r_btn = 19.5 * (0.68 + 0.32 * hover_t);
                 ui.painter().circle_filled(
                     btn_c + Vec2::new(0.0, 3.0),
                     r_btn + 3.0,
@@ -211,6 +219,7 @@ pub(super) fn draw_borderless_playlist_row(
 ) {
     ScrollArea::horizontal()
         .id_salt(("pl_row", salt))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
@@ -218,6 +227,7 @@ pub(super) fn draw_borderless_playlist_row(
                     ui.push_id((salt,slot), |ui| draw_borderless_playlist_tile(ui, pl, hub, images, vis));
                 }
             });
+            ui.add_space(12.0);
         });
 }
 
@@ -232,7 +242,18 @@ pub(super) fn draw_borderless_playlist_tile(
         let sz = if vis.is_classic { 146.0 } else { 156.0 };
         ui.set_width(sz);
         let rnd = if vis.is_classic { 4.0 } else { 14.0 };
-        let art_rect = draw_artwork(
+        let pid = ui.scope_id().with(("bpl", pl.id));
+        let art_preview_rect = Rect::from_min_size(ui.cursor().min, Vec2::splat(sz));
+        let hovered = ui.rect_contains_pointer(art_preview_rect);
+        let ht = ui.ctx().animate_bool_responsive(pid, hovered);
+        if ht > 0.02 {
+            ui.painter().rect_filled(
+                art_preview_rect.translate(Vec2::new(0.0, 6.0 * ht)).expand(2.0 * ht),
+                CornerRadius::same((rnd + 2.0) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * ht) as u8),
+            );
+        }
+        let art_rect = crate::widgets::draw_artwork_zoomed(
             ui,
             images,
             pl.best_artwork_url().as_deref(),
@@ -240,20 +261,33 @@ pub(super) fn draw_borderless_playlist_tile(
             rnd,
             vis.accent,
             false,
+            1.0 + ht * 0.065,
         );
-        let resp = ui.interact(art_rect, ui.scope_id().with(("bpl", pl.id)), Sense::click());
-        if resp.hovered() && ui.rect_contains_pointer(art_rect) {
+        let resp = ui.interact(art_rect, pid, Sense::click());
+        if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ht > 0.02 {
             ui.painter().rect_filled(
                 art_rect,
                 CornerRadius::same(rnd as u8),
-                Color32::from_black_alpha(75),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (78.0 * ht) as u8),
             );
-            ui.painter()
-                .circle_filled(art_rect.center(), 24.0, Color32::WHITE);
+            let r_btn = 23.0 * (0.68 + 0.32 * ht);
+            let bc = Pos2::new(art_rect.center().x, art_rect.center().y + (1.0 - ht) * 8.0);
+            ui.painter().circle_filled(
+                bc + Vec2::new(0.0, 3.0),
+                r_btn + 2.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 * ht) as u8),
+            );
+            ui.painter().circle_filled(
+                bc,
+                r_btn,
+                Color32::from_rgba_unmultiplied(248, 248, 252, (245.0 * ht) as u8),
+            );
             draw_icon(
                 ui.painter(),
-                Rect::from_center_size(art_rect.center(), Vec2::splat(20.0)),
+                Rect::from_center_size(bc, Vec2::splat(18.0 * (0.72 + 0.28 * ht))),
                 Icon::Play,
                 SC_BG_DARK,
             );

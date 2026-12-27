@@ -113,6 +113,8 @@ struct DecodedEntry {
     /// Compact 96x96 RGBA copy for blurred GPU glass shader (~36 KB instead of 1.6 MB!).
     backdrop_thumb: Option<(u32, u32, Vec<u8>)>,
     dominant_accent: Option<[u8; 4]>,
+    /// Packed RGBA8 average colors for TL/TR/BL/BR quadrants (16 bytes!) for live Liquid Glass refraction.
+    quad_colors: [u32; 4],
 }
 
 /// Асинхронный LRU-кэш обложек с дисковым кэшем миниатюр, приоритетами и бюджетом загрузки на кадр.
@@ -125,6 +127,7 @@ pub struct ImageStore {
     use_clock: u64,
     accents: HashMap<String, [u8; 4]>,
     accent_last_used: HashMap<String, u64>,
+    quad_colors: HashMap<String, [u32; 4]>,
     raw_thumbs: HashMap<String, (u32, u32, Vec<u8>)>,
     raw_thumb_last_used: HashMap<String, u64>,
     prev_visible: HashSet<String>,
@@ -162,6 +165,7 @@ impl ImageStore {
             use_clock: 1,
             accents: HashMap::new(),
             accent_last_used: HashMap::new(),
+            quad_colors: HashMap::new(),
             raw_thumbs: HashMap::new(),
             raw_thumb_last_used: HashMap::new(),
             prev_visible: HashSet::new(),
@@ -238,6 +242,7 @@ impl ImageStore {
         self.active_backdrop_key.clear();
         self.last_current_cover = None;
         self.accents.clear();
+        self.quad_colors.clear();
         self.prev_visible.clear();
         self.curr_visible.clear();
         self.ever_loaded.clear();
@@ -351,6 +356,10 @@ impl ImageStore {
         // Visible covers are pinned until the next frame to avoid eviction/reload loops.
     }
 
+    pub fn quad_colors(&self, url: &str) -> Option<[u32; 4]> {
+        self.quad_colors.get(url).copied()
+    }
+
     fn insert_accent(&mut self, key: String, acc: [u8; 4]) {
         self.use_clock = self.use_clock.wrapping_add(1);
         if !self.accents.contains_key(&key)
@@ -444,6 +453,10 @@ impl ImageStore {
             if let Some(acc) = item.dominant_accent {
                 self.insert_accent(item.key.clone(), acc);
             }
+            if self.quad_colors.len() >= MAX_ACCENTS && !self.quad_colors.contains_key(&item.key) {
+                self.quad_colors.clear();
+            }
+            self.quad_colors.insert(item.key.clone(), item.quad_colors);
             // Compact 96x96 backdrop copy (~36 KB each, LRU-capped to 16 entries => < 0.6 MB RAM!)
             if !self.profile.is_lite()
                 && let Some(bt) = item.backdrop_thumb
@@ -810,6 +823,12 @@ fn decode_and_pack(
         extract_dominant_accent(&raw)
     };
 
+    let quad_colors = if let Some((_, _, ref b_raw)) = backdrop_thumb {
+        compute_quad_colors(b_raw, w.min(96), h.min(96))
+    } else {
+        compute_quad_colors(&raw, w, h)
+    };
+
     Some(DecodedEntry {
         key,
         generation,
@@ -820,7 +839,48 @@ fn decode_and_pack(
         rgba: raw,
         backdrop_thumb,
         dominant_accent: accent,
+        quad_colors,
     })
+}
+
+fn compute_quad_colors(rgba: &[u8], w: u32, h: u32) -> [u32; 4] {
+    let px_count = rgba.len() / 4;
+    if px_count == 0 || w == 0 || h == 0 {
+        return [0xFF1A1C22; 4];
+    }
+    let eff_w = w.min(px_count as u32).max(1);
+    let eff_h = ((px_count as u32) / eff_w).max(1);
+    let mut sum = [[0u64; 3]; 4];
+    let mut cnt = [0u64; 4];
+    let step_x = (eff_w / 16).max(1);
+    let step_y = (eff_h / 16).max(1);
+    let hw = (eff_w / 2).max(1);
+    let hh = (eff_h / 2).max(1);
+    let mut y = 0;
+    while y < eff_h {
+        let mut x = 0;
+        while x < eff_w {
+            let idx = (y * eff_w + x) as usize * 4;
+            if idx + 2 < rgba.len() {
+                let q = (if y >= hh { 2 } else { 0 }) + (if x >= hw { 1 } else { 0 });
+                sum[q][0] += rgba[idx] as u64;
+                sum[q][1] += rgba[idx + 1] as u64;
+                sum[q][2] += rgba[idx + 2] as u64;
+                cnt[q] += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let mut out = [0xFF1A1C22u32; 4];
+    for q in 0..4 {
+        let c = cnt[q].max(1);
+        let r = (sum[q][0] / c).min(255) as u32;
+        let g = (sum[q][1] / c).min(255) as u32;
+        let b = (sum[q][2] / c).min(255) as u32;
+        out[q] = r | (g << 8) | (b << 16) | (255u32 << 24);
+    }
+    out
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
