@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NetMode {
     /// Automatic DPI bypass: DoH + CloudFront/CDN IP pool + multi-strategy TLS SNI desync auto-probe.
-    #[default]
     AutoAntiBlock,
     /// Direct connection without DNS override or TLS fragmentation.
+    #[default]
     Direct,
     /// Route all SoundCloud traffic through a user-provided SOCKS5 / HTTP proxy.
     UpstreamProxy,
@@ -111,10 +111,10 @@ fn default_timeout_secs() -> u64 {
 impl Default for NetConfig {
     fn default() -> Self {
         Self {
-            mode: NetMode::AutoAntiBlock,
+            mode: NetMode::Direct,
             desync: DesyncStrategy::Auto,
-            use_doh: true,
-            use_cf_edge_pool: true,
+            use_doh: false,
+            use_cf_edge_pool: false,
             upstream_proxy: None,
             api_relay_base: None,
             keep_local_bridge_running: false,
@@ -122,6 +122,24 @@ impl Default for NetConfig {
             timeout_secs: 16,
             auto_refresh_routes: true,
             data_saver_mode: false,
+        }
+    }
+}
+
+impl NetConfig {
+    /// Updates `mode` and applies sensible DoH / CloudFront pool defaults for that mode.
+    pub fn apply_mode_defaults(&mut self, mode: NetMode) {
+        self.mode = mode;
+        match mode {
+            NetMode::AutoAntiBlock => {
+                self.use_doh = true;
+                self.use_cf_edge_pool = true;
+            }
+            NetMode::Direct => {
+                self.use_doh = false;
+                self.use_cf_edge_pool = false;
+            }
+            NetMode::UpstreamProxy => {}
         }
     }
 }

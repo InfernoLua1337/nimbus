@@ -22,11 +22,15 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
                 D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
                 D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
@@ -59,6 +63,7 @@ use windows::{
                 IDXGISwapChain1,
             },
         },
+        UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible},
     },
     core::{HSTRING, Interface},
 };
@@ -105,6 +110,25 @@ pub(crate) struct DirectXRendererDevices {
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
+struct NimbusGlassResources {
+    scene_copy_tex: ID3D11Texture2D,
+    scene_copy_srv: Option<ID3D11ShaderResourceView>,
+    #[expect(dead_code, reason = "keeps D3D11 backing texture alive alongside RTV/SRV")]
+    blur_tex_a: ID3D11Texture2D,
+    blur_rtv_a: Option<ID3D11RenderTargetView>,
+    blur_srv_a: Option<ID3D11ShaderResourceView>,
+    #[expect(dead_code, reason = "keeps D3D11 backing texture alive alongside RTV/SRV")]
+    blur_tex_b: ID3D11Texture2D,
+    blur_rtv_b: Option<ID3D11RenderTargetView>,
+    blur_srv_b: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
+    half_w: u32,
+    half_h: u32,
+    quarter_w: u32,
+    quarter_h: u32,
+}
+
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
@@ -112,9 +136,17 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    glass: NimbusGlassResources,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+struct NimbusFullscreenPipeline {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
 }
 
 struct DirectXRenderPipelines {
@@ -128,11 +160,17 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    nimbus_backdrop_pipeline: NimbusFullscreenPipeline,
+    nimbus_blur_pipeline: NimbusFullscreenPipeline,
 }
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
+    nimbus_params_buffer: Option<ID3D11Buffer>,
+    lava_params_buffer: Option<ID3D11Buffer>,
+    cover_uv_params_buffer: Option<ID3D11Buffer>,
+    recap_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
 }
 
@@ -296,7 +334,23 @@ impl D3D11Renderer {
             device_context
                 .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
             device_context
+                .VSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.nimbus_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(3, Some(slice::from_ref(&self.globals.lava_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(4, Some(slice::from_ref(&self.globals.cover_uv_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(5, Some(slice::from_ref(&self.globals.recap_params_buffer)));
+            device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.nimbus_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(3, Some(slice::from_ref(&self.globals.lava_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(4, Some(slice::from_ref(&self.globals.cover_uv_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(5, Some(slice::from_ref(&self.globals.recap_params_buffer)));
         }
         Ok(())
     }
@@ -310,6 +364,10 @@ impl D3D11Renderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
+        // `gpui_platform_windows` already paces frames via `DwmFlush()` on its VSync thread.
+        // Using sync interval 0 with FLIP_SEQUENTIAL avoids double-VSync blocking on the UI
+        // thread (which halves refresh rate on any slight frame overrun) while DWM still
+        // composites windowed frames tear-free at the monitor's native refresh rate.
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -395,16 +453,47 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn client_rect_size(&self) -> Option<Size<DevicePixels>> {
+        let mut rect = RECT::default();
+        // SAFETY: `self.hwnd` is the renderer's live window handle and `rect` is valid writable stack memory.
+        unsafe { GetClientRect(self.hwnd, &mut rect) }.ok()?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        Some(Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        })
+    }
+
     /// Renders and presents a scene unless drawing is paused after device recovery.
     pub fn draw(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        if self.skip_draws {
-            // skip drawing this frame, we just recovered from a device lost event
-            // and so likely do not have the textures anymore that are required for drawing
+        if self.skip_draws || self.width == 0 || self.height == 0 {
+            // Skip drawing after device recovery or while the window is minimized (0x0 surface).
             return Ok(());
+        }
+        // SAFETY: `self.hwnd` is the renderer's live window handle.
+        let hidden_or_iconic = unsafe { !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() };
+        if hidden_or_iconic {
+            // Window is hidden to tray (`SW_HIDE`) or minimized: skip full GPU render + present.
+            return Ok(());
+        }
+        if let Some(client_size) = self.client_rect_size() {
+            if client_size.width.0 <= 0 || client_size.height.0 <= 0 {
+                // Window is minimized (0x0 client area): skip rendering and presenting.
+                return Ok(());
+            }
+            let cw = client_size.width.0 as u32;
+            let ch = client_size.height.0 as u32;
+            if cw != self.width || ch != self.height {
+                // Sync the D3D11 swap chain and viewport to the real client rect immediately,
+                // and skip presenting this stale scene laid out for the previous dimensions.
+                self.resize(client_size);
+                return Ok(());
+            }
         }
         self.render(scene, background_appearance)?;
         self.present()
@@ -430,6 +519,119 @@ impl D3D11Renderer {
         )?;
         self.upload_scene_buffers(scene)?;
 
+        let nb = crate::nimbus_shader_state();
+        let backdrop_alpha = if matches!(background_appearance, WindowBackgroundAppearance::Opaque) {
+            1.0
+        } else {
+            nb.backdrop_alpha.clamp(0.15, 1.0)
+        };
+        let mut nb_params = NimbusParams {
+            accent_primary: nb.accent_primary,
+            accent_secondary: nb.accent_secondary,
+            cover_tint: nb.cover_tint,
+            wave_rect_uv: nb.wave_rect_uv,
+            flags: [
+                if nb.enabled { 1.0 } else { 0.0 },
+                if nb.is_light { 1.0 } else { 0.0 },
+                nb.time_secs,
+                backdrop_alpha,
+            ],
+            audio: [nb.bass_energy, nb.mid_energy, nb.like_pulse, nb.is_playing],
+            optics: [
+                nb.mouse_uv[0],
+                nb.mouse_uv[1],
+                nb.wave_intensity,
+                nb.glass_refraction,
+            ],
+            blur: [0.0, 0.0, 1.0, nb.glass_dispersion],
+        };
+        if let (Some(devices), Some(buf)) = (
+            self.devices.as_ref(),
+            self.globals.nimbus_params_buffer.as_ref(),
+        ) {
+            update_buffer(&devices.device_context, buf, &[nb_params])?;
+        }
+        let lv = crate::nimbus_lava_state();
+        let lv_params = LavaParams {
+            liquid_top: [
+                lv.liquid_top[0],
+                lv.liquid_top[1],
+                lv.liquid_top[2],
+                if lv.enabled { 1.0 } else { 0.0 },
+            ],
+            liquid_bot: [
+                lv.liquid_bot[0],
+                lv.liquid_bot[1],
+                lv.liquid_bot[2],
+                if lv.is_light { 1.0 } else { 0.0 },
+            ],
+            wax_hot: [lv.wax_hot[0], lv.wax_hot[1], lv.wax_hot[2], lv.time_secs],
+            wax_cool: [lv.wax_cool[0], lv.wax_cool[1], lv.wax_cool[2], lv.conv_phase],
+            bulb_glow: [
+                lv.bulb_glow[0],
+                lv.bulb_glow[1],
+                lv.bulb_glow[2],
+                lv.play_mix,
+            ],
+            audio: [lv.sub_swell, lv.kick_punch, lv.mid_warmth, lv.high_sparkle],
+            motion: [lv.energy_rms, lv.buoyancy, lv.mid_phase, lv.high_phase],
+        };
+        if let (Some(devices), Some(buf)) = (
+            self.devices.as_ref(),
+            self.globals.lava_params_buffer.as_ref(),
+        ) {
+            update_buffer(&devices.device_context, buf, &[lv_params])?;
+        }
+        let cov = crate::nimbus_cover_uv_state();
+        let safe_scale = cov.scale.clamp(1.0, 1.25);
+        let max_shift = (0.5 - 0.5 / safe_scale - 0.002).max(0.0);
+        let clip_on = cov.clip_radius_px > 0.5
+            && cov.clip_rect_px[2] >= 120.0
+            && cov.clip_rect_px[3] >= 120.0;
+        let cov_params = CoverUvParams {
+            transform: [
+                safe_scale,
+                cov.offset_uv[0].clamp(-max_shift, max_shift),
+                cov.offset_uv[1].clamp(-max_shift, max_shift),
+                if cov.enabled && cov.rect_px[2] >= 120.0 && cov.rect_px[3] >= 120.0 {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            rect: cov.rect_px,
+            clip_rect: cov.clip_rect_px,
+            clip_params: [cov.clip_radius_px.max(0.0), if clip_on { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
+        if let (Some(devices), Some(buf)) = (
+            self.devices.as_ref(),
+            self.globals.cover_uv_params_buffer.as_ref(),
+        ) {
+            update_buffer(&devices.device_context, buf, &[cov_params])?;
+        }
+        let rc = crate::nimbus_recap_state();
+        let rc_params = RecapParams {
+            bg_a: [
+                rc.bg_a[0],
+                rc.bg_a[1],
+                rc.bg_a[2],
+                if rc.enabled { 1.0 } else { 0.0 },
+            ],
+            bg_b: [rc.bg_b[0], rc.bg_b[1], rc.bg_b[2], rc.slide_idx],
+            accent: [rc.accent[0], rc.accent[1], rc.accent[2], rc.time_secs],
+            accent2: [rc.accent2[0], rc.accent2[1], rc.accent2[2], rc.energy],
+            motion: [rc.slide_t, rc.param_a, rc.is_playing, rc.dir],
+        };
+        if let (Some(devices), Some(buf)) = (
+            self.devices.as_ref(),
+            self.globals.recap_params_buffer.as_ref(),
+        ) {
+            update_buffer(&devices.device_context, buf, &[rc_params])?;
+        }
+        if nb.enabled {
+            self.draw_nimbus_backdrop()?;
+        }
+
         let annotation = self
             .devices
             .as_ref()
@@ -448,6 +650,8 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut scene_dirty_for_glass = nb.enabled || !scene.quads.is_empty();
+        let mut blur_refreshes = 0u8;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -463,12 +667,30 @@ impl D3D11Renderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => {
+                    scene_dirty_for_glass = true;
+                    self.draw_shadows(range.start, range.len())
+                }
                 PrimitiveBatch::Quads(range) => {
+                    if nb.enabled
+                        && scene_dirty_for_glass
+                        && blur_refreshes < 2
+                        && batch_has_glass_quad(&scene.quads[range.clone()])
+                    {
+                        self.refresh_backdrop_blur(&mut nb_params)?;
+                        self.set_viewport_depth_range(0.0, 1.0)?;
+                        blur_refreshes += 1;
+                        scene_dirty_for_glass = false;
+                    }
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    let res = self.draw_quads(range.start, range.len(), nb.enabled);
+                    if !range.is_empty() {
+                        scene_dirty_for_glass = true;
+                    }
+                    res
                 }
                 PrimitiveBatch::Paths(range) => {
+                    scene_dirty_for_glass = true;
                     let tiles_start = path_tile_cursor;
                     path_tile_cursor += scene.paths[range]
                         .iter()
@@ -476,14 +698,20 @@ impl D3D11Renderer {
                         .sum::<usize>();
                     self.draw_paths(tiles_start..path_tile_cursor)
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+                PrimitiveBatch::Underlines(range) => {
+                    scene_dirty_for_glass = true;
+                    self.draw_underlines(range.start, range.len())
+                }
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                    scene_dirty_for_glass = true;
                     self.draw_monochrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                    scene_dirty_for_glass = true;
                     self.draw_subpixel_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                    scene_dirty_for_glass = true;
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
@@ -627,9 +855,19 @@ impl D3D11Renderer {
     }
 
     fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
-        let width = new_size.width.0.max(1) as u32;
-        let height = new_size.height.0.max(1) as u32;
-        if self.width == width && self.height == height {
+        if new_size.width.0 <= 0 || new_size.height.0 <= 0 {
+            // Window is minimized (0x0 client area): skip swapchain/buffer reconfiguration.
+            return Ok(());
+        }
+        let width = new_size.width.0 as u32;
+        let height = new_size.height.0 as u32;
+        let resources_match = self.resources.as_ref().is_some_and(|r| {
+            (r.viewport.Width - width as f32).abs() < 0.5
+                && (r.viewport.Height - height as f32).abs() < 0.5
+                && r.glass.width == width
+                && r.glass.height == height
+        });
+        if self.width == width && self.height == height && resources_match {
             return Ok(());
         }
         self.width = width;
@@ -774,12 +1012,28 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_quads(&mut self, start: usize, len: usize, bind_glass: bool) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
+        if bind_glass {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let glass_views = [
+                resources.glass.blur_srv_a.clone(),
+                resources.glass.scene_copy_srv.clone(),
+            ];
+            // SAFETY: Valid D3D11 device context and initialized SRVs/sampler from `resources.glass`.
+            unsafe {
+                devices
+                    .device_context
+                    .PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                devices
+                    .device_context
+                    .PSSetShaderResources(4, Some(&glass_views));
+            }
+        }
+        let res = self.pipelines.quad_pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -787,7 +1041,111 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
-        )
+        );
+        if bind_glass {
+            let unbound = [None, None];
+            // SAFETY: Unbinds transient backdrop SRVs after drawing quads so future passes can bind as RTV.
+            unsafe {
+                devices
+                    .device_context
+                    .PSSetShaderResources(4, Some(&unbound));
+            }
+        }
+        res
+    }
+
+    fn draw_nimbus_backdrop(&self) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let ctx = &devices.device_context;
+        let p = &self.pipelines.nimbus_backdrop_pipeline;
+        // SAFETY: Valid D3D11 device context, shaders, blend, and depth states created in `DirectXRenderPipelines::new`.
+        unsafe {
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&p.vertex, None);
+            ctx.PSSetShader(&p.fragment, None);
+            ctx.OMSetBlendState(&p.blend_state, None, 0xFFFFFFFF);
+            ctx.OMSetDepthStencilState(&p.depth_stencil_state, 0);
+            ctx.Draw(3, 0);
+        }
+        Ok(())
+    }
+
+    fn refresh_backdrop_blur(&self, nb_params: &mut NimbusParams) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let ctx = &devices.device_context;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let blur_buf = self
+            .globals
+            .nimbus_params_buffer
+            .as_ref()
+            .context("nimbus params buffer missing")?;
+        let p = &self.pipelines.nimbus_blur_pipeline;
+        let g = &resources.glass;
+
+        let unbound = [None, None];
+        // SAFETY: Unbinds glass SRVs before copying/binding blur render targets, then restores main RTV/DSV/viewport.
+        unsafe {
+            ctx.PSSetShaderResources(4, Some(&unbound));
+            ctx.CopyResource(&g.scene_copy_tex, render_target);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&p.vertex, None);
+            ctx.PSSetShader(&p.fragment, None);
+            ctx.OMSetBlendState(&p.blend_state, None, 0xFFFFFFFF);
+            ctx.OMSetDepthStencilState(&p.depth_stencil_state, 0);
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+        }
+
+        // Pass 1: scene_copy -> half-res A
+        nb_params.blur[0] = 1.0 / g.width.max(1) as f32;
+        nb_params.blur[1] = 1.0 / g.height.max(1) as f32;
+        nb_params.blur[2] = 1.6;
+        update_buffer(ctx, blur_buf, std::slice::from_ref(nb_params))?;
+        set_viewport(ctx, g.half_w as f32, g.half_h as f32);
+        // SAFETY: `blur_rtv_a` and `scene_copy_srv` are distinct textures.
+        unsafe {
+            ctx.OMSetRenderTargets(Some(slice::from_ref(&g.blur_rtv_a)), None);
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&g.scene_copy_srv)));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+
+        // Pass 2: half-res A -> quarter-res B
+        nb_params.blur[0] = 1.0 / g.half_w.max(1) as f32;
+        nb_params.blur[1] = 1.0 / g.half_h.max(1) as f32;
+        nb_params.blur[2] = 2.4;
+        update_buffer(ctx, blur_buf, std::slice::from_ref(nb_params))?;
+        set_viewport(ctx, g.quarter_w as f32, g.quarter_h as f32);
+        // SAFETY: `blur_rtv_b` and `blur_srv_a` are distinct textures.
+        unsafe {
+            ctx.OMSetRenderTargets(Some(slice::from_ref(&g.blur_rtv_b)), None);
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&g.blur_srv_a)));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+
+        // Pass 3: quarter-res B -> half-res A
+        nb_params.blur[0] = 1.0 / g.quarter_w.max(1) as f32;
+        nb_params.blur[1] = 1.0 / g.quarter_h.max(1) as f32;
+        nb_params.blur[2] = 1.8;
+        update_buffer(ctx, blur_buf, std::slice::from_ref(nb_params))?;
+        set_viewport(ctx, g.half_w as f32, g.half_h as f32);
+        // SAFETY: `blur_rtv_a` and `blur_srv_b` are distinct textures.
+        unsafe {
+            ctx.OMSetRenderTargets(Some(slice::from_ref(&g.blur_rtv_a)), None);
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&g.blur_srv_b)));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            ctx.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+        }
+        Ok(())
     }
 
     fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
@@ -972,6 +1330,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            glass,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
@@ -982,6 +1341,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            glass,
             viewport,
         })
     }
@@ -998,12 +1358,14 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            glass,
             viewport,
         ) = create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.glass = glass;
         self.viewport = viewport;
         Ok(())
     }
@@ -1063,6 +1425,10 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let nimbus_backdrop_pipeline =
+            NimbusFullscreenPipeline::new(device, ShaderModule::NimbusBackdrop)?;
+        let nimbus_blur_pipeline =
+            NimbusFullscreenPipeline::new(device, ShaderModule::NimbusBlur)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1075,6 +1441,24 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            nimbus_backdrop_pipeline,
+            nimbus_blur_pipeline,
+        })
+    }
+}
+
+impl NimbusFullscreenPipeline {
+    fn new(device: &ID3D11Device, module: ShaderModule) -> Result<Self> {
+        let vertex = create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?;
+        let fragment =
+            create_fragment_shader(device, shader_bytes(module, ShaderStage::Fragment)?)?;
+        let blend_state = create_opaque_blend_state(device)?;
+        let depth_stencil_state = create_depth_disabled_state(device)?;
+        Ok(Self {
+            vertex,
+            fragment,
+            blend_state,
+            depth_stencil_state,
         })
     }
 }
@@ -1106,6 +1490,10 @@ impl DirectXGlobalElements {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let nimbus_params_buffer = create_constant_buffer::<NimbusParams>(device)?;
+        let lava_params_buffer = create_constant_buffer::<LavaParams>(device)?;
+        let cover_uv_params_buffer = create_constant_buffer::<CoverUvParams>(device)?;
+        let recap_params_buffer = create_constant_buffer::<RecapParams>(device)?;
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1128,6 +1516,10 @@ impl DirectXGlobalElements {
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
+            nimbus_params_buffer,
+            lava_params_buffer,
+            cover_uv_params_buffer,
+            recap_params_buffer,
             sampler,
         })
     }
@@ -1143,6 +1535,50 @@ struct GlobalParams {
     is_bgr: u32,
     depth_scale: f32,
     _pad: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct NimbusParams {
+    accent_primary: [f32; 4],
+    accent_secondary: [f32; 4],
+    cover_tint: [f32; 4],
+    wave_rect_uv: [f32; 4],
+    flags: [f32; 4],
+    audio: [f32; 4],
+    optics: [f32; 4],
+    blur: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct LavaParams {
+    liquid_top: [f32; 4],
+    liquid_bot: [f32; 4],
+    wax_hot: [f32; 4],
+    wax_cool: [f32; 4],
+    bulb_glow: [f32; 4],
+    audio: [f32; 4],
+    motion: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct CoverUvParams {
+    transform: [f32; 4],
+    rect: [f32; 4],
+    clip_rect: [f32; 4],
+    clip_params: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct RecapParams {
+    bg_a: [f32; 4],
+    bg_b: [f32; 4],
+    accent: [f32; 4],
+    accent2: [f32; 4],
+    motion: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1445,6 +1881,88 @@ fn create_swap_chain(
 }
 
 #[inline]
+fn batch_has_glass_quad(quads: &[Quad]) -> bool {
+    quads.iter().any(|q| {
+        q.corner_radii.top_left.0 >= 10.0
+            && q.bounds.size.height.0 >= 26.0
+            && q.border_widths.left.0 >= 0.8
+            && q.background
+                .as_solid()
+                .is_some_and(|c| c.a > 0.04 && c.a < 0.945)
+    })
+}
+
+#[inline]
+fn create_glass_resources(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<NimbusGlassResources> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let half_w = (w / 2).max(1);
+    let half_h = (h / 2).max(1);
+    let quarter_w = (w / 4).max(1);
+    let quarter_h = (h / 4).max(1);
+
+    let make_tex = |tw: u32, th: u32, bind_rtv: bool| -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>, Option<ID3D11RenderTargetView>)> {
+        let mut bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        if bind_rtv {
+            bind_flags |= D3D11_BIND_RENDER_TARGET.0 as u32;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: tw,
+            Height: th,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: Valid `D3D11_TEXTURE2D_DESC` for BGRA8 texture on an active device.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+        let tex = tex.context("CreateTexture2D failed for NimbusGlassResources")?;
+        let mut srv = None;
+        // SAFETY: `tex` was created with `D3D11_BIND_SHADER_RESOURCE`.
+        unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
+        let rtv = if bind_rtv {
+            let mut r = None;
+            // SAFETY: `tex` was created with `D3D11_BIND_RENDER_TARGET`.
+            unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut r))? };
+            r
+        } else {
+            None
+        };
+        Ok((tex, srv, rtv))
+    };
+
+    let (scene_copy_tex, scene_copy_srv, _) = make_tex(w, h, false)?;
+    let (blur_tex_a, blur_srv_a, blur_rtv_a) = make_tex(half_w, half_h, true)?;
+    let (blur_tex_b, blur_srv_b, blur_rtv_b) = make_tex(quarter_w, quarter_h, true)?;
+
+    Ok(NimbusGlassResources {
+        scene_copy_tex,
+        scene_copy_srv,
+        blur_tex_a,
+        blur_rtv_a,
+        blur_srv_a,
+        blur_tex_b,
+        blur_rtv_b,
+        blur_srv_b,
+        width: w,
+        height: h,
+        half_w,
+        half_h,
+        quarter_w,
+        quarter_h,
+    })
+}
+
+#[inline]
 fn create_resources(
     devices: &DirectXRendererDevices,
     swap_chain: &IDXGISwapChain1,
@@ -1455,18 +1973,21 @@ fn create_resources(
     Option<ID3D11RenderTargetView>,
     ID3D11Texture2D,
     Option<ID3D11DepthStencilView>,
+    NimbusGlassResources,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+    let glass = create_glass_resources(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
         render_target_view,
         depth_stencil_texture,
         depth_stencil_view,
+        glass,
         viewport,
     ))
 }
@@ -1583,6 +2104,32 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_depth_disabled_state(device: &ID3D11Device) -> Result<ID3D11DepthStencilState> {
+    let stencil_op = D3D11_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilPassOp: D3D11_STENCIL_OP_KEEP,
+        StencilFunc: D3D11_COMPARISON_ALWAYS,
+    };
+    let desc = D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: false.into(),
+        DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO,
+        DepthFunc: D3D11_COMPARISON_ALWAYS,
+        StencilEnable: false.into(),
+        StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
+        StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8,
+        FrontFace: stencil_op,
+        BackFace: stencil_op,
+    };
+    // SAFETY: Valid depth-stencil description on an active D3D11 device.
+    unsafe {
+        let mut state = None;
+        device.CreateDepthStencilState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
 }
@@ -1780,6 +2327,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        NimbusBackdrop,
+        NimbusBlur,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1823,6 +2372,18 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::NimbusBackdrop, ShaderStage::Vertex) => {
+                compiled_shader!("nimbus_backdrop_vs")
+            }
+            (ShaderModule::NimbusBackdrop, ShaderStage::Fragment) => {
+                compiled_shader!("nimbus_backdrop_ps")
+            }
+            (ShaderModule::NimbusBlur, ShaderStage::Vertex) => {
+                compiled_shader!("nimbus_blur_vs")
+            }
+            (ShaderModule::NimbusBlur, ShaderStage::Fragment) => {
+                compiled_shader!("nimbus_blur_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.

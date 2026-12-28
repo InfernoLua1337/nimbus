@@ -1,19 +1,26 @@
+# Build artifacts and compiled binaries
 /target/
+/rc-jam-server
+*.exe
+*.msi
+*.zip
+*.7z
+*.pdb
+*.elf
+*.out
+SHA256SUMS.txt
+
+# Local reference materials, screenshots, and media
+/_ref/
 /wallpapers-local/
-*.pk8
-*.pem
-*.pfx
-*.p12
-*.key
-.env
-.env.*
+/docs/images/telegram-avatar.png
+/tiktok-widget/
+
+# Local data, databases, and logs
 /data/
 *.db
 *.db-wal
 *.db-shm
-*.log
-
-# Public source hygiene
 *.sqlite
 *.sqlite3
 *.sqlite-wal
@@ -21,24 +28,37 @@
 *.bak
 *.dump
 *.dmp
-*.exe
-*.msi
-*.zip
-*.7z
-*.pdb
-*.secret
-*.secrets
-/secrets/
-/release-config.json
+*.log
+crash.log
 /portable.flag
-/.idea/
-/.vscode/
-/crates/rc-ui/assets/fonts/*.ttf
-/crates/rc-ui/assets/fonts/*.otf
 
-# OAuth service local credentials and Python cache
-__pycache__/
-*.pyc
+# Secrets, keys, and local configs
+*.pk8
+*.pem
+*.pfx
+*.p12
+*.key
+.env
+.env.*
 *.env
 *.env.*
+*.secret
+*.secrets
+*.local.*
+/secrets/
+/release-config.json
 /oauth-broker/config.local.*
+
+# IDE, OS, and editor junk
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Python cache (oauth-broker / helper scripts)
+__pycache__/
+*.pyc

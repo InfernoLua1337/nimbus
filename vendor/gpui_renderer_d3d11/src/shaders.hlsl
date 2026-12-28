@@ -13,7 +13,45 @@ cbuffer BatchParams: register(b1) {
     uint3 batch_pad;
 };
 
+cbuffer NimbusParams: register(b2) {
+    float4 nb_accent_primary;    // rgb + mood_lens_alpha
+    float4 nb_accent_secondary;  // rgb + time_warmth_alpha
+    float4 nb_cover_tint;        // rgb + cover_tint_alpha
+    float4 nb_wave_rect_uv;      // x, y, w, h in 0..1 UV (w <= 0 = off)
+    float4 nb_flags;             // x=enabled, y=is_light, z=time, w=backdrop_alpha
+    float4 nb_audio;             // x=bass, y=mid, z=like_pulse, w=is_playing
+    float4 nb_optics;            // x=mouse_u, y=mouse_v, z=wave_intensity, w=glass_refraction
+    float4 nb_blur;              // x=texel_u, y=texel_v, z=offset, w=glass_dispersion
+};
+
+cbuffer LavaParams: register(b3) {
+    float4 lv_liquid_top;        // rgb + enabled
+    float4 lv_liquid_bot;        // rgb + is_light
+    float4 lv_wax_hot;           // rgb + base time_secs
+    float4 lv_wax_cool;          // rgb + convection phase
+    float4 lv_bulb_glow;         // rgb + play_mix
+    float4 lv_audio;             // x=sub, y=kick, z=mid, w=high
+    float4 lv_motion;            // x=energy_rms, y=buoyancy, z=mid_phase, w=high_phase
+};
+
+cbuffer CoverUvParams: register(b4) {
+    float4 cov_transform;        // x=scale (>=1.0), y=offset_u, z=offset_v, w=enabled (0/1)
+    float4 cov_rect;             // x=origin_x, y=origin_y, z=width, w=height (scaled device px)
+    float4 cov_clip;             // x=origin_x, y=origin_y, z=width, w=height of panel SDF clip
+    float4 cov_clip_params;      // x=radius_px, y=clip_enabled (0/1), z=0, w=0
+};
+
+cbuffer RecapParams: register(b5) {
+    float4 rc_bg_a;              // rgb + enabled (0/1)
+    float4 rc_bg_b;              // rgb + slide_idx
+    float4 rc_accent;            // rgb + time_secs
+    float4 rc_accent2;           // rgb + audio_energy
+    float4 rc_motion;            // x=slide_t, y=photo_blend, z=is_playing, w=grain_strength
+};
+
 Texture2D<float4> t_sprite: register(t0);
+Texture2D<float4> t_glass_blur: register(t4);
+Texture2D<float4> t_glass_sharp: register(t5);
 SamplerState s_sprite: register(s0);
 
 struct SubpixelSpriteFragmentOutput {
@@ -548,10 +586,528 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+    PreparedBackground prepared_bg = prepare_background(quad.background);
+    // GPUI 0.3.0's `Window::insert_quad` splits rounded quads into 1 unrounded interior quad
+    // (corner_radii = 0, border_widths = 0) plus 4 outer corner/edge strips. Keep the interior
+    // quad off the SIMPLE_PRIMITIVE_FLAG fast-path so `quad_fragment` runs the full lava shader.
+    bool is_lava_sentinel =
+        lv_liquid_top.a > 0.5 &&
+        quad.background.tag == 0u &&
+        quad.bounds.size.x >= 180.0 &&
+        quad.bounds.size.y >= 120.0 &&
+        prepared_bg.color0.a > 0.001 &&
+        prepared_bg.color0.a < 0.012 &&
+        prepared_bg.color0.r < 0.04 &&
+        prepared_bg.color0.g > 0.96 &&
+        prepared_bg.color0.b < 0.04;
+    bool is_recap_sentinel =
+        rc_bg_a.a > 0.5 &&
+        quad.background.tag == 0u &&
+        quad.bounds.size.x >= 240.0 &&
+        quad.bounds.size.y >= 320.0 &&
+        prepared_bg.color0.a > 0.001 &&
+        prepared_bg.color0.a < 0.012 &&
+        prepared_bg.color0.r < 0.04 &&
+        prepared_bg.color0.g > 0.94 &&
+        prepared_bg.color0.b > 0.94;
+    bool simple = !is_shaped(quad) && quad.background.tag == 0u && !is_lava_sentinel && !is_recap_sentinel;
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
-    output.background = prepare_background(quad.background);
+    output.background = prepared_bg;
     return output;
+}
+
+float lava_hash12(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+// Compact C2 Wyvill metaball contribution with exact analytic gradient for 2.5D/3D normal lighting.
+void lava_eval_blob(float2 p, float2 center, float rx, float ry, float wt,
+                    inout float f, inout float2 grad) {
+    float2 inv_r = float2(1.0 / max(rx, 0.04), 1.0 / max(ry, 0.04));
+    float2 nd = (p - center) * inv_r;
+    float d2 = dot(nd, nd);
+    if (d2 < 4.0) {
+        float s = 1.0 - d2 * 0.25;
+        float s2 = s * s;
+        f += wt * s2 * s;
+        grad += (-1.5 * wt * s2) * (nd * inv_r);
+    }
+}
+
+float3 shade_lava_wax(float f, float2 grad, float2 uv, float t_iso,
+                      float bulb_boost, float warm_shift, float core_pulse,
+                      float mid_glow, float high_rim, float high_ph, float depth_back) {
+    // 2.5D volumetric normal from exact scalar-field gradient (+Y points down toward the bottom lamp).
+    float n_scale = lerp(0.18, 0.14, depth_back);
+    float3 N = normalize(float3(-grad.x * n_scale, -grad.y * n_scale, 0.80));
+
+    float thick = saturate((f - t_iso) / 0.86);
+    float inner = pow(max(thick, 0.0), 0.62);
+
+    float dist_from_bot = max(1.0 - uv.y, 0.0);
+    float lamp_x = (uv.x - 0.5) * 1.15;
+    float lamp_cone_w = exp(-lamp_x * lamp_x * (0.95 + dist_from_bot * 1.15));
+    float lamp_prox = exp(-dist_from_bot * 2.45) * (0.58 + 0.42 * lamp_cone_w);
+
+    float bottom_facing = saturate(dot(N, normalize(float3(0.0, 0.90, 0.30))));
+    float heat = saturate(
+        lamp_prox * (0.64 + 0.50 * bottom_facing) * bulb_boost
+        + warm_shift * 0.22
+        + inner * 0.34 * core_pulse
+        - saturate(1.0 - uv.y * 1.12) * 0.24
+    );
+
+    // Subsurface molten wax ramp: cooler deep upper wax -> luminous inner core & heated lower belly.
+    float3 wax = lerp(lv_wax_cool.rgb, lv_wax_hot.rgb, heat);
+
+    // Controlled translucent internal bulb glow + subtle MID inner-core warmth (vocals/snare/synths).
+    float sss = (0.28 + 0.72 * inner * core_pulse) * (0.24 + 0.76 * lamp_prox) * bulb_boost;
+    wax += lv_bulb_glow.rgb * (sss * 0.24);
+    float mid_core = pow(max(inner, 0.0), 1.35) * mid_glow;
+    float3 core_col = lerp(lv_wax_hot.rgb, lv_bulb_glow.rgb, 0.62);
+    wax += core_col * (mid_core * lerp(0.26, 0.16, depth_back));
+
+    // Heavy glass-like Fresnel rim darkening for crisp tangible wax mass (never flat/paper-like).
+    float rim = pow(max(1.0 - saturate(N.z), 0.0), 2.15);
+    float3 rim_shadow = lv_wax_cool.rgb * 0.34 + lv_liquid_top.rgb * 0.16;
+    wax = lerp(wax, rim_shadow, rim * 0.52);
+
+    // Glowing caustic crescent along the lower edge facing the heating lamp.
+    float bottom_rim = rim * pow(max(bottom_facing, 0.0), 1.65) * (0.30 + 0.70 * lamp_prox) * bulb_boost;
+    wax += lerp(lv_wax_hot.rgb, lv_bulb_glow.rgb, 0.45) * (bottom_rim * 0.34);
+
+    // HIGH (2500-9000 Hz, hats/claps): gentle shimmering Fresnel rim-light along upper/side edges.
+    float top_side_mask = saturate(0.62 - N.y * 0.80);
+    float rim_shimmer = 0.78 + 0.22 * sin(uv.x * 16.0 - uv.y * 11.0 + high_ph * 4.5);
+    float hi_edge = pow(max(1.0 - saturate(N.z), 0.0), 1.85) * top_side_mask * high_rim * rim_shimmer;
+    float3 hi_col = lerp(lerp(lv_wax_hot.rgb, lv_bulb_glow.rgb, 0.45), float3(1.0, 1.0, 1.0), 0.46);
+    wax += hi_col * (hi_edge * lerp(0.48, 0.28, depth_back));
+
+    // Subtle neutral glossy specular highlight on the curved upper wax surface (no blue cast on silver).
+    float3 L_spec = normalize(float3(-0.34, -0.72, 0.60));
+    float3 H_spec = normalize(L_spec + float3(0.0, 0.0, 1.0));
+    float spec = pow(max(dot(N, H_spec), 0.0), 28.0) * (1.0 - rim * 0.4);
+    wax += float3(0.98, 0.98, 0.98) * (spec * (0.14 + high_rim * 0.10) * (1.0 - depth_back * 0.55));
+
+    // Distant background wax sits deeper in the liquid with soft optical absorption.
+    if (depth_back > 0.01) {
+        float3 liq_tint = lerp(lv_liquid_top.rgb, lv_liquid_bot.rgb, uv.y);
+        wax = lerp(wax, liq_tint * 1.20, depth_back * 0.24);
+    }
+    return wax;
+}
+
+float4 render_nimbus_lava(float2 the_point, float2 size, float2 frag_pos, float outer_sdf, float aa_thresh) {
+    float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
+    float aspect = clamp(size.x / max(size.y, 1.0), 1.15, 6.0);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y);
+
+    float t = lv_wax_hot.a;
+    float cp = lv_wax_cool.a;
+    float sub = saturate(lv_audio.x);
+    float kick = saturate(lv_audio.y);
+    float mid = saturate(lv_audio.z);
+    float high = saturate(lv_audio.w);
+    float rms = saturate(lv_motion.x);
+    float buoy = lv_motion.y;
+    float mid_ph = lv_motion.z;
+    float high_ph = lv_motion.w;
+    float play_mix = saturate(lv_bulb_glow.a);
+
+    // Calm, heavy molten-wax per-band reaction (~45–50% gentler than before so drops stay separated):
+    // - sub:  gentle bottom pool swell & heating lamp height/glow
+    // - kick: modest elastic blob swell (~+11–14% max) & upward buoyancy nudge
+    // - mid:  soft inner-core glow + gentle edge wobble
+    // - high: delicate upper/side Fresnel rim shimmer + calm micro-bubbles
+    float r_swell = 1.0 + kick * 0.11 + sub * 0.030 + rms * 0.018;
+    float stretch_boost = 1.0 + kick * 0.15;
+    float buoy_lift = buoy * 0.085;
+    float bulb_boost = 0.88 + sub * 0.32 + kick * 0.10 + rms * 0.09 + mid * 0.05 * play_mix;
+    float core_pulse = 1.0 + mid * 0.36 + rms * 0.06;
+    float warm_shift = saturate(sub * 0.18 + kick * 0.14 + mid * 0.24 + rms * 0.10 + 0.05);
+
+    // Base molten wobble + restrained organic MID ripple along metaball silhouettes.
+    float2 wp = p + float2(
+        sin(p.y * 4.2 + cp * 0.30) * (0.012 + sub * 0.003)
+            + sin(p.y * 8.4 + mid_ph * 2.15) * (mid * 0.017),
+        cos(p.x * 2.6 - t * 0.24) * (0.010 + rms * 0.002)
+            + cos(p.x * 6.8 - mid_ph * 1.85) * (mid * 0.013)
+    );
+
+    // 1. Translucent tinted-glass liquid cylinder + parabolic bottom heating lamp cone (driven by SUB).
+    float3 liq = lerp(lv_liquid_top.rgb, lv_liquid_bot.rgb, smoothstep(0.0, 1.0, uv.y));
+    float cyl_shade = 1.0 - 0.06 * pow(abs(uv.x - 0.5) * 2.0, 2.0);
+    liq *= cyl_shade;
+
+    float lamp_x = (uv.x - 0.5) * 1.08;
+    float lamp_y = max(1.0 - uv.y, 0.0);
+    float lamp_y_scale = lerp(2.85, 2.08, saturate(sub * 0.62 + rms * 0.16));
+    float lamp_cone = exp(-lamp_y * lamp_y_scale) * exp(-lamp_x * lamp_x * (0.95 + lamp_y * 1.10));
+    float lamp_rim = exp(-lamp_y * 16.0) * (0.72 + 0.28 * exp(-lamp_x * lamp_x * 1.35));
+    liq += lv_bulb_glow.rgb * (lamp_cone * 0.22 + lamp_rim * 0.24) * bulb_boost;
+
+    // 2. Depth Layer A (BACK): 3 well-spaced, softly absorbed wax drops floating behind the hero layer.
+    float f_back = 0.0;
+    float2 g_back = float2(0.0, 0.0);
+    {
+        float ph0 = cp * 0.23 + 0.8;
+        float ph1 = cp * 0.19 + 3.0;
+        float ph2 = cp * 0.27 + 5.1;
+
+        float2 b0 = float2((-0.32 + 0.07 * sin(t * 0.15 + 0.4)) * aspect, 0.46 + 0.35 * sin(ph0) - buoy_lift * 0.55);
+        float2 b1 = float2(( 0.01 + 0.08 * cos(t * 0.13 + 2.1)) * aspect, 0.44 + 0.35 * sin(ph1) - buoy_lift * 0.45);
+        float2 b2 = float2(( 0.33 + 0.07 * sin(t * 0.14 + 3.9)) * aspect, 0.47 + 0.34 * sin(ph2) - buoy_lift * 0.65);
+
+        lava_eval_blob(wp, b0, 0.20 * r_swell, 0.23 * r_swell * stretch_boost, 1.14, f_back, g_back);
+        lava_eval_blob(wp, b1, 0.22 * r_swell, 0.25 * r_swell * stretch_boost, 1.16, f_back, g_back);
+        lava_eval_blob(wp, b2, 0.19 * r_swell, 0.22 * r_swell * stretch_boost, 1.12, f_back, g_back);
+    }
+
+    // 3. Depth Layer B (FRONT): 6 distinct, graceful organic wax drops spread cleanly across X & Y
+    //    so they read individually and detach cleanly from the sleek heated bottom cushion.
+    float f_front = 0.0;
+    float2 g_front = float2(0.0, 0.0);
+    {
+        float p0 = cp * 0.30 + 0.2;
+        float p1 = cp * 0.25 + 2.4;
+        float p2 = cp * 0.33 + 4.3;
+        float p3 = cp * 0.23 + 1.1;
+        float p4 = cp * 0.29 + 3.5;
+        float p5 = cp * 0.35 + 5.2;
+
+        float s0 = (1.0 + 0.13 * abs(cos(p0))) * stretch_boost;
+        float s1 = (1.0 + 0.12 * abs(cos(p1))) * stretch_boost;
+        float s2 = (1.0 + 0.14 * abs(cos(p2))) * stretch_boost;
+        float s3 = (1.0 + 0.12 * abs(cos(p3))) * stretch_boost;
+        float s4 = (1.0 + 0.13 * abs(cos(p4))) * stretch_boost;
+        float s5 = (1.0 + 0.14 * abs(cos(p5))) * stretch_boost;
+
+        float2 c0 = float2((-0.41 + 0.05 * sin(t * 0.18 + 0.2)) * aspect, 0.48 + 0.38 * (sin(p0) + 0.08 * sin(2.0 * p0)) / 1.07 - buoy_lift);
+        float2 c1 = float2((-0.25 + 0.06 * cos(t * 0.16 + 1.5)) * aspect, 0.46 + 0.38 * (sin(p1) + 0.08 * sin(2.0 * p1)) / 1.07 - buoy_lift * 0.85);
+        float2 c2 = float2((-0.08 + 0.07 * sin(t * 0.17 + 3.0)) * aspect, 0.48 + 0.37 * (sin(p2) + 0.08 * sin(2.0 * p2)) / 1.07 - buoy_lift * 0.90);
+        float2 c3 = float2(( 0.09 + 0.07 * cos(t * 0.15 + 4.4)) * aspect, 0.47 + 0.38 * (sin(p3) + 0.08 * sin(2.0 * p3)) / 1.07 - buoy_lift * 0.78);
+        float2 c4 = float2(( 0.26 + 0.06 * sin(t * 0.17 + 0.9)) * aspect, 0.49 + 0.36 * (sin(p4) + 0.08 * sin(2.0 * p4)) / 1.07 - buoy_lift * 0.95);
+        float2 c5 = float2(( 0.41 + 0.05 * cos(t * 0.14 + 2.6)) * aspect, 0.46 + 0.37 * (sin(p5) + 0.08 * sin(2.0 * p5)) / 1.07 - buoy_lift * 0.72);
+
+        float r0 = 0.195 * r_swell;
+        float r1 = 0.215 * r_swell;
+        float r2 = 0.185 * r_swell;
+        float r3 = 0.220 * r_swell;
+        float r4 = 0.190 * r_swell;
+        float r5 = 0.175 * r_swell;
+
+        lava_eval_blob(wp, c0, r0 / sqrt(s0), r0 * s0, 1.16, f_front, g_front);
+        lava_eval_blob(wp, c1, r1 / sqrt(s1), r1 * s1, 1.20, f_front, g_front);
+        lava_eval_blob(wp, c2, r2 / sqrt(s2), r2 * s2, 1.15, f_front, g_front);
+        lava_eval_blob(wp, c3, r3 / sqrt(s3), r3 * s3, 1.20, f_front, g_front);
+        lava_eval_blob(wp, c4, r4 / sqrt(s4), r4 * s4, 1.16, f_front, g_front);
+        lava_eval_blob(wp, c5, r5 / sqrt(s5), r5 * s5, 1.14, f_front, g_front);
+
+        // Sleek, thin undulating molten wax cushion hugging the bottom heating lamp (gentle SUB swell).
+        float pool_y = 1.030 - sub * 0.028;
+        float pool_h = 0.135 * (1.0 + sub * 0.22);
+        float2 m0 = float2((-0.34 + 0.05 * sin(t * 0.18 + 0.5)) * aspect, pool_y + 0.014 * cos(cp * 0.30));
+        float2 m1 = float2((-0.11 + 0.05 * cos(t * 0.15 + 1.8)) * aspect, pool_y + 0.008 + 0.014 * sin(cp * 0.27));
+        float2 m2 = float2(( 0.12 + 0.05 * sin(t * 0.17 + 3.1)) * aspect, pool_y + 0.006 + 0.014 * cos(cp * 0.29));
+        float2 m3 = float2(( 0.35 + 0.05 * cos(t * 0.14 + 4.4)) * aspect, pool_y + 0.014 * sin(cp * 0.32));
+        lava_eval_blob(wp, m0, 0.34, pool_h, 1.08, f_front, g_front);
+        lava_eval_blob(wp, m1, 0.38, pool_h * 0.96, 1.08, f_front, g_front);
+        lava_eval_blob(wp, m2, 0.38, pool_h, 1.08, f_front, g_front);
+        lava_eval_blob(wp, m3, 0.34, pool_h, 1.08, f_front, g_front);
+    }
+
+    // 4. Composite back wax -> liquid subsurface glow -> front wax with translucent liquid alpha.
+    //    Airy straight alpha (~0.40–0.56) lets the live Nimbus backdrop flow organically through the card.
+    float3 col = liq;
+    float lava_alpha = lerp(0.40, 0.56, smoothstep(0.0, 1.0, uv.y));
+    lava_alpha = saturate(lava_alpha + lamp_cone * 0.13 + lamp_rim * 0.20);
+
+    // Soft tight outer luminous halo around front wax inside the liquid (optical scatter).
+    float front_halo = smoothstep(0.48, 0.96, f_front);
+    col += lerp(lv_wax_cool.rgb, lv_wax_hot.rgb, smoothstep(0.15, 1.0, uv.y)) * (front_halo * (0.11 + kick * 0.04 + mid * 0.03));
+    lava_alpha = saturate(lava_alpha + front_halo * 0.15);
+
+    // Back layer (higher isosurface threshold prevents premature welding behind hero drops).
+    float a_back = smoothstep(0.88, 1.04, f_back);
+    if (a_back > 0.002) {
+        float3 back_col = shade_lava_wax(f_back, g_back, uv, 0.90, bulb_boost * 0.88, warm_shift * 0.85, core_pulse * 0.92, mid * 0.85, high * 0.82, high_ph, 1.0);
+        col = lerp(col, back_col, a_back * 0.90);
+        lava_alpha = lerp(lava_alpha, max(lava_alpha, 0.86), a_back);
+    }
+
+    // Front hero wax layer (higher threshold & steeper edge keep drops crisp and cleanly separated).
+    float a_front = smoothstep(0.92, 1.04, f_front);
+    if (a_front > 0.002) {
+        float3 front_col = shade_lava_wax(f_front, g_front, uv, 0.94, bulb_boost * 1.02, warm_shift, core_pulse, mid, high, high_ph, 0.0);
+        col = lerp(col, front_col, a_front * 0.98);
+        lava_alpha = lerp(lava_alpha, max(lava_alpha, 0.95), a_front);
+    }
+
+    // 8 delicate translucent micro-bubbles / sparks drifting calmly in the liquid on HIGH.
+    if (high > 0.020) {
+        float3 spark_col = lerp(lv_bulb_glow.rgb, float3(1.0, 1.0, 1.0), 0.55);
+        float spark_sum = 0.0;
+        [unroll]
+        for (int s_i = 0; s_i < 8; s_i++) {
+            float fi = (float)s_i;
+            float seed = fi * 1.6180339;
+            float bx = (sin(seed * 7.1 + high_ph * (0.24 + 0.025 * fi)) * 0.42
+                        + (frac(sin(seed * 41.3) * 43758.5) - 0.5) * 0.36) * aspect;
+            float by = frac(0.95 - (high_ph * (0.09 + 0.015 * fi) + frac(seed * 13.7)));
+            float2 d = p - float2(bx, by);
+            float rad = 0.016 + 0.008 * frac(seed * 23.1) + high * 0.005;
+            float b_dist = length(d) / max(rad, 0.008);
+            float b_glow = exp(-b_dist * b_dist * 1.9);
+            float twinkle = 0.38 + 0.62 * pow(max(0.5 + 0.5 * sin(high_ph * (2.6 + fi * 0.55) + seed * 9.0), 0.0), 2.2);
+            spark_sum += b_glow * twinkle;
+        }
+        float sp = saturate(spark_sum * high * 0.28);
+        col += spark_col * sp;
+        lava_alpha = saturate(lava_alpha + sp * 0.16);
+    }
+
+    // Thin bright filament sheen at the very bottom glass rim where the bulb sits.
+    float base_glow = exp(-lamp_y * 26.0) * (0.65 + 0.35 * lamp_cone) * bulb_boost;
+    col += lv_bulb_glow.rgb * (base_glow * 0.20);
+    lava_alpha = saturate(lava_alpha + base_glow * 0.16);
+
+    // 5. Ultra-wide, completely edgeless center softness so clean white typography stays legible
+    //    directly over bright molten wax with zero boxes, borders, or side stripes.
+    float2 cv = (uv - float2(0.5, 0.44)) / float2(0.38, 0.48);
+    float center_soft = exp(-dot(cv, cv) * 1.15);
+    col *= lerp(1.0, 0.86, center_soft);
+
+    // Gentle shoulder roll-off keeps bright wax/bulb peaks richly colored (no white/acid blowout).
+    float3 over = max(col - 0.78, 0.0);
+    col = min(col, 0.78) + over / (1.0 + over * 1.6);
+
+    // Static sub-LSB dithering prevents 8-bit gradient banding with zero temporal shimmer.
+    col += (lava_hash12(frag_pos) - 0.5) * (1.4 / 255.0);
+    col = saturate(col);
+
+    // Straight alpha output matches D3D11 `create_blend_state` (SrcAlpha / InvSrcAlpha).
+    float out_alpha = saturate(lava_alpha) * saturate(aa_thresh - outer_sdf);
+    return float4(col, out_alpha);
+}
+
+float recap_noise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = lava_hash12(i);
+    float b = lava_hash12(i + float2(1.0, 0.0));
+    float c = lava_hash12(i + float2(0.0, 1.0));
+    float d = lava_hash12(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float recap_fbm(float2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
+    [unroll]
+    for (int i = 0; i < 3; i++) {
+        v += amp * recap_noise2(p);
+        p = mul(rot, p) * 2.04 + float2(1.7, 9.2);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+// Rounded-box SDF helper for sculptural embossed studio-glass forms behind typography.
+float recap_sd_round_box(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Soft sculpted bevelled-glass layer (inner tint + subtle shadow rim + crisp specular highlight edge).
+void recap_apply_glass_shape(inout float3 col, float d, float3 tint, float tint_amt, float rim_amt, float2 p) {
+    float inside = smoothstep(0.015, -0.015, d);
+    float drop = smoothstep(0.06, -0.01, d) * (1.0 - inside) * 0.14;
+    float edge_hi = exp(-pow(d * 62.0, 2.0)) * rim_amt;
+    // Slight directional sheen (brighter on upper-left edge like real frosted glass)
+    float dir_sheen = saturate(0.65 - (p.x * 0.45 + p.y * 0.65));
+    col = col * (1.0 - drop);
+    col = lerp(col, tint, inside * tint_amt);
+    col += float3(1.0, 0.99, 0.97) * edge_hi * (0.45 + 0.55 * dir_sheen);
+}
+
+/// Sculpted glossy studio-gradient shader for Nimbus Year in Review.
+/// Saturated studio color fields + giant soft-lit bevelled glass silhouettes (arches, concentric
+/// waves, tilted vinyl sleeve frames, horizons, opposing energy split) + directional wipe transition.
+/// Zero noise clutter, zero harsh stripes, native monitor Hz, razor-sharp SDF rounded corners.
+float4 render_nimbus_recap(float2 the_point, float2 size, float2 frag_pos, float outer_sdf, float aa_thresh) {
+    float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
+    float aspect = size.x / max(size.y, 1.0);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    float t = rc_accent.a;
+    float slide = rc_bg_b.a;
+    float slide_t = max(rc_motion.x, 0.0);
+    float param_a = rc_motion.y;
+    float dir = rc_motion.w < 0.0 ? -1.0 : 1.0;
+
+    float3 bg_a = rc_bg_a.rgb;
+    float3 bg_b = rc_bg_b.rgb;
+    float3 acc = rc_accent.rgb;
+    float3 acc2 = rc_accent2.rgb;
+
+    // 1. Rich, glossy diagonal studio gradient (zero muddy dark fog!)
+    float g_t = saturate(uv.y * 0.78 + uv.x * 0.28 - 0.06);
+    float3 col = lerp(bg_a, bg_b, smoothstep(0.0, 1.0, g_t));
+
+    // Gentle living studio keylight sweeping slowly across the backdrop
+    float2 light_c = float2(
+        0.5 + 0.22 * sin(t * 0.24 + slide * 1.1),
+        0.24 + 0.10 * cos(t * 0.19 + slide * 0.7)
+    );
+    float2 ld = (uv - light_c) * float2(aspect, 1.0);
+    col += lerp(bg_a, float3(1.0, 0.99, 0.96), 0.28) * exp(-dot(ld, ld) * 2.1) * 0.26;
+
+    // Subtle secondary glow anchored near lower corner for rich depth
+    float2 low_c = (uv - float2(0.18, 0.86)) * float2(aspect, 1.0);
+    col += lerp(acc, acc2, 0.4) * exp(-dot(low_c, low_c) * 2.8) * 0.14;
+
+    float drift_x = sin(t * 0.30) * 0.022;
+    float drift_y = cos(t * 0.24) * 0.018;
+
+    // 2. Sculpted bevelled-glass silhouette unique to each chapter
+    if (slide < 0.5) {
+        // 0: Intro — Concentric glossy tilted arches
+        float d1 = recap_sd_round_box(p - float2(drift_x, 0.06 + drift_y), float2(0.32, 0.42), 0.18);
+        float d2 = recap_sd_round_box(p - float2(-drift_x * 0.8, 0.14), float2(0.46, 0.56), 0.26);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc2, 0.28), 0.16, 0.32, p);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.36), 0.22, 0.48, p);
+    } else if (slide < 1.5) {
+        // 1: First Track — Giant centered concentric time-tunnel arcs + clean reveal shutter flash
+        float rewind_active = saturate(1.0 - param_a);
+        float r_mod = rewind_active * 0.05 * sin(t * 8.0);
+        float d_outer = length(p - float2(0.0, -0.05)) - (0.38 + r_mod);
+        float d_mid = length(p - float2(0.0, -0.05)) - (0.26 + drift_y * 0.6);
+        float d_in = length(p - float2(0.0, -0.05)) - 0.16;
+        recap_apply_glass_shape(col, d_outer, lerp(bg_a, acc2, 0.25), 0.16, 0.28, p);
+        recap_apply_glass_shape(col, d_mid, lerp(bg_a, acc, 0.22), 0.14, 0.36, p);
+        if (rewind_active > 0.05) {
+            recap_apply_glass_shape(col, d_in, acc, 0.10 * rewind_active, 0.52 * rewind_active, p);
+        }
+        // Clean luminous shutter flash right at reveal (slide_t ≈ 3.2s)
+        float fl_dt = abs(slide_t - 3.2);
+        if (slide_t >= 3.15 && fl_dt < 0.72) {
+            float fl = exp(-fl_dt * 6.5);
+            col += float3(1.0, 0.96, 0.88) * (fl * 0.46);
+        }
+    } else if (slide < 2.5) {
+        // 2: Listening Minutes — Clean monumental sculpted rounded arch framing the big number
+        float d_big = recap_sd_round_box(p - float2(drift_x * 0.5, 0.03), float2(0.36, 0.40), 0.22);
+        float d_top = recap_sd_round_box(p - float2(-0.08, -0.22 + drift_y), float2(0.28, 0.32), 0.18);
+        recap_apply_glass_shape(col, d_top, lerp(bg_a, float3(1.0, 1.0, 1.0), 0.12), 0.12, 0.26, p);
+        recap_apply_glass_shape(col, d_big, lerp(bg_b, bg_a, 0.35), 0.24, 0.34, p);
+    } else if (slide < 3.5) {
+        // 3: Streak — Sweeping layered diagonal stadium arcs
+        float2 rp = float2(p.x * 0.94 - p.y * 0.34, p.x * 0.34 + p.y * 0.94);
+        float d1 = recap_sd_round_box(rp - float2(drift_x, -0.02), float2(0.55, 0.24), 0.22);
+        float d2 = recap_sd_round_box(rp - float2(-drift_x, 0.22), float2(0.48, 0.20), 0.18);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc2, 0.24), 0.18, 0.34, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc, 0.22), 0.16, 0.30, p);
+    } else if (slide < 4.5) {
+        // 4: Genre — Bold concentric floating discs in bottom-right & top-left
+        float d1 = length(p - float2(0.26 + drift_x, -0.28 + drift_y)) - 0.30;
+        float d2 = length(p - float2(-0.24 - drift_x * 0.6, 0.26)) - 0.36;
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc2, 0.32), 0.22, 0.38, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc, 0.26), 0.18, 0.32, p);
+    } else if (slide < 5.5) {
+        // 5: Listening Era — Clean giant stepped hourglass/monolith silhouette (minimal, pure!)
+        float d1 = recap_sd_round_box(p - float2(0.0, 0.04 + drift_y * 0.5), float2(0.32, 0.36), 0.06);
+        float d2 = recap_sd_round_box(p - float2(0.0, 0.04 + drift_y * 0.5), float2(0.44, 0.22), 0.12);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, float3(1.0, 1.0, 1.0), 0.10), 0.14, 0.32, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc2, 0.18), 0.12, 0.26, p);
+    } else if (slide < 6.5) {
+        // 6: Day / Night Rhythm — Clean sculptural sunset horizon orb + curved sky bands
+        float d_sun = length(p - float2(0.18 + drift_x * 0.6, -0.24)) - 0.19;
+        float d_arc = length(p - float2(0.0, 0.52)) - 0.68;
+        recap_apply_glass_shape(col, d_arc, lerp(bg_b, acc2, 0.24), 0.22, 0.34, p);
+        col += lerp(acc, float3(1.0, 0.96, 0.84), 0.45) * exp(-dot(p - float2(0.18 + drift_x * 0.6, -0.24), p - float2(0.18 + drift_x * 0.6, -0.24)) * 11.0) * 0.45;
+        recap_apply_glass_shape(col, d_sun, lerp(acc, float3(1.0, 0.94, 0.80), 0.45), 0.72, 0.42, p);
+    } else if (slide < 7.5) {
+        // 7: Peak Day — Sculpted architectural corner plates framing the big calendar day
+        float d1 = recap_sd_round_box(p - float2(0.16, -0.18 + drift_y), float2(0.36, 0.34), 0.10);
+        float d2 = recap_sd_round_box(p - float2(-0.22, 0.28), float2(0.34, 0.28), 0.14);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc2, 0.22), 0.18, 0.34, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc, 0.20), 0.14, 0.30, p);
+    } else if (slide < 8.5) {
+        // 8: Replays vs Discoveries — Clean glossy split opposing fields at real ratio!
+        float split = clamp(param_a, 0.15, 0.85);
+        float wave = 0.028 * sin(uv.y * 5.2 + t * 0.55);
+        float dist = uv.x - (split + wave);
+        float m_right = smoothstep(-0.04, 0.04, dist);
+        col = lerp(bg_a, bg_b, m_right);
+        col += lerp(bg_a, float3(1.0, 0.98, 0.96), 0.2) * exp(-dot(uv - float2(0.2, 0.25), uv - float2(0.2, 0.25)) * 3.0) * 0.22 * (1.0 - m_right);
+        col += lerp(bg_b, float3(1.0, 0.98, 0.96), 0.2) * exp(-dot(uv - float2(0.8, 0.72), uv - float2(0.8, 0.72)) * 3.0) * 0.22 * m_right;
+        float rim_seam = exp(-pow(dist * 75.0, 2.0)) * 0.42;
+        col += float3(1.0, 0.99, 0.97) * rim_seam;
+    } else if (slide < 9.5) {
+        // 9: Peak Month — Flowing curved horizon ribbons
+        float d1 = length(p - float2(-0.36, 0.24 + drift_y)) - 0.58;
+        float d2 = length(p - float2(0.36, -0.32 - drift_y)) - 0.46;
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.22), 0.18, 0.34, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc2, 0.20), 0.16, 0.30, p);
+    } else if (slide < 10.5) {
+        // 10: Suspense Hook — Focused dramatic radial bevel halo breathing softly
+        float pulse = 0.025 * sin(t * 2.8);
+        float d1 = length(p - float2(0.0, -0.02)) - (0.28 + pulse);
+        float d2 = length(p - float2(0.0, -0.02)) - (0.44 + pulse * 0.6);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, acc2, 0.20), 0.14, 0.26, p);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.28), 0.22, 0.48, p);
+    } else if (slide < 11.5) {
+        // 11: Artist #1 — Oversized concentric vinyl-ring bevels behind portrait
+        float d1 = length(p - float2(0.0, -0.03)) - (0.34 + drift_y * 0.5);
+        float d2 = length(p - float2(0.0, -0.03)) - 0.52;
+        recap_apply_glass_shape(col, d2, lerp(bg_a, float3(1.0, 0.99, 0.96), 0.14), 0.14, 0.28, p);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.32), 0.20, 0.44, p);
+    } else if (slide < 14.5) {
+        // 12–14: Top-5 Artists / Track #1 / Top-5 Tracks — Sweeping curved ribbon contours across full canvas
+        float d1 = length(p - float2(0.32 + drift_x, 0.36)) - 0.62;
+        float d2 = length(p - float2(0.32 + drift_x, 0.36)) - 0.44;
+        float d3 = length(p - float2(-0.32, -0.44)) - 0.46;
+        recap_apply_glass_shape(col, d3, lerp(bg_a, acc2, 0.18), 0.14, 0.24, p);
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.18), 0.14, 0.30, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_a, float3(1.0, 1.0, 1.0), 0.10), 0.10, 0.24, p);
+    } else {
+        // 15: Year Card Finale — Soft ambient iridescent poster glow (no harsh white frame behind chrome!)
+        float d1 = length(p - float2(0.28, -0.34)) - 0.46;
+        float d2 = length(p - float2(-0.30, 0.36)) - 0.52;
+        recap_apply_glass_shape(col, d1, lerp(bg_a, acc, 0.20), 0.18, 0.18, p);
+        recap_apply_glass_shape(col, d2, lerp(bg_b, acc2, 0.20), 0.18, 0.16, p);
+        float band = uv.x * 0.6 + uv.y * 0.5 + t * 0.12;
+        float3 irid = 0.5 + 0.5 * cos(6.28318 * (band + float3(0.00, 0.33, 0.67)));
+        col += irid * 0.06;
+    }
+
+    // 3. Smooth directional glass-curtain wipe transition (0.42s)
+    float tr_u = saturate(slide_t / 0.42);
+    if (tr_u < 1.0) {
+        float eased = 1.0 - pow(1.0 - tr_u, 3.0);
+        float coord = dir > 0.0 ? uv.x : (1.0 - uv.x);
+        float front = lerp(-0.18, 1.20, eased);
+        float streak = exp(-pow((coord - front) * 7.5, 2.0)) * (1.0 - eased);
+        col += float3(1.0, 0.99, 0.97) * (streak * 0.30);
+    }
+
+    // Subtle specular glass highlight along top edge
+    float top_sheen = exp(-uv.y * 34.0) * (1.0 - abs(uv.x - 0.5) * 1.1);
+    col += float3(1.0, 0.99, 0.97) * max(top_sheen, 0.0) * 0.10;
+
+    // Gentle highlight shoulder + static-free fine dither against banding
+    float3 over = max(col - 0.88, 0.0);
+    col = min(col, 0.88) + over / (1.0 + over * 1.8);
+    col += (lava_hash12(frag_pos) - 0.5) * (1.6 / 255.0);
+    col = saturate(col);
+
+    // Full opacity, razor-sharp anti-aliased SDF rounded-corner clip
+    float out_alpha = saturate(aa_thresh - outer_sdf);
+    return float4(col, out_alpha);
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
@@ -618,24 +1174,59 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         straight_border_inner_corner_to_point.x < -antialias_threshold &&
         straight_border_inner_corner_to_point.y < -antialias_threshold;
 
-    // Fast path for points that must be part of the background
-    if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        if (!unrounded && corner_radius >= 10.0 && size.y >= 26.0 && background.a > 0.04 && background.a < 0.945 && border.x >= 0.8) {
-            float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
-            float crown = pow(saturate(1.0 - uv.y * 2.15), 2.2);
-            float bounce = pow(saturate((uv.y - 0.55) / 0.45), 2.4);
-            float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
-            bool is_light_glass = lum_est > 0.52;
-            float sheen_amp = is_light_glass ? 0.24 : 0.11;
-            float bounce_amp = is_light_glass ? 0.11 : 0.05;
-            float3 out_rgb = saturate(background.rgb + (crown * sheen_amp + bounce * bounce_amp) * background.a);
-            return float4(out_rgb, background.a);
-        }
+    // Nimbus Liquid Glass helper: physical squircle slab profile + Snell refraction + Dual-Kawase blur.
+    // Unified across BOTH inner straight interior and corner/border regions (zero interior seam!).
+    bool is_glass_surface =
+        nb_flags.x > 0.5 &&
+        !unrounded &&
+        corner_radius >= 10.0 &&
+        size.y >= 26.0 &&
+        background.a > 0.04 &&
+        background.a < 0.945 &&
+        border.x >= 0.8;
+
+    // Sentinel branch for the "My Wave" hero card volumetric HLSL metaball lava lamp.
+    // Reuses GPUI's exact quad bounds, corner_radii SDF clip, content_mask, scroll, and WARP fallback.
+    // NOTE: do NOT require `!unrounded` / `corner_radius >= 16.0`, because GPUI 0.3.0's
+    // `Window::insert_quad` splits rounded quads into 1 unrounded interior quad (corner_radii = 0)
+    // plus 4 outer strips (keeping corner_radii = 29). All 5 pieces preserve the full `quad.bounds`.
+    bool is_lava_surface =
+        lv_liquid_top.a > 0.5 &&
+        size.x >= 180.0 &&
+        size.y >= 120.0 &&
+        background.a > 0.001 &&
+        background.a < 0.012 &&
+        background.r < 0.04 &&
+        background.g > 0.96 &&
+        background.b < 0.04;
+
+    bool is_recap_surface =
+        rc_bg_a.a > 0.5 &&
+        size.x >= 240.0 &&
+        size.y >= 320.0 &&
+        background.a > 0.001 &&
+        background.a < 0.012 &&
+        background.r < 0.04 &&
+        background.g > 0.94 &&
+        background.b > 0.94;
+
+    // Fast path for non-glass, non-lava, non-recap points that must be part of the background
+    if (is_within_inner_straight_border && !is_near_rounded_corner && !is_glass_surface && !is_lava_surface && !is_recap_surface) {
         return background;
     }
 
     // Signed distance of the point to the outside edge of the quad's border
     float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    [branch]
+    if (is_lava_surface) {
+        return render_nimbus_lava(the_point, size, input.position.xy, outer_sdf, antialias_threshold);
+    }
+
+    [branch]
+    if (is_recap_surface) {
+        return render_nimbus_recap(the_point, size, input.position.xy, outer_sdf, antialias_threshold);
+    }
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and
@@ -664,37 +1255,107 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     // Negative when inside the border
     float border_sdf = max(inner_sdf, outer_sdf);
 
-    // Nimbus Liquid Glass optics: directional Fresnel rim, opposing bounce light,
-    // subtle chromatic bevel & sculpted convex crown sheen on rounded translucent glass surfaces.
-    bool is_glass_surface =
-        !unrounded &&
-        corner_radius >= 10.0 &&
-        size.y >= 26.0 &&
-        background.a > 0.04 &&
-        background.a < 0.945 &&
-        border.x >= 0.8;
     float4 glass_bg = background;
     if (is_glass_surface) {
         float2 uv = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
-        // Sculpted upper-crown specular wash (subtle convex lens falloff)
-        float crown = pow(saturate(1.0 - uv.y * 2.15), 2.2);
-        // Lower internal bounce reflection
-        float bounce = pow(saturate((uv.y - 0.55) / 0.45), 2.4);
-        // Edge proximity for inner refraction prism band (0..4px inside the border)
-        float edge_px = max(0.0, -outer_sdf);
-        float inner_band = exp(-edge_px * 0.42);
+        float2 screen_uv = input.position.xy / max(global_viewport_size, float2(1.0, 1.0));
         float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
-        bool is_light_glass = lum_est > 0.52;
-        float sheen_amp = is_light_glass ? 0.24 : 0.11;
-        float bounce_amp = is_light_glass ? 0.11 : 0.05;
-        float prism_amp = is_light_glass ? 0.08 : 0.095;
-        // Chromatic edge tint (cool cyan top-left, soft rose-violet bottom-right)
+        bool is_light_glass = (nb_flags.y > 0.5) || (lum_est > 0.52);
+
+        // 1. Outward edge normal for Snell's law optical refraction along the curved bezel
+        float2 n_out = center_to_point;
+        if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+            n_out = sign(center_to_point) * corner_center_to_point;
+        } else {
+            float2 edge_dist = half_size - abs(center_to_point);
+            if (edge_dist.x < edge_dist.y) {
+                n_out = float2(sign(center_to_point.x), 0.0);
+            } else {
+                n_out = float2(0.0, sign(center_to_point.y));
+            }
+        }
+        float n_len = length(n_out);
+        n_out = n_len > 1e-4 ? (n_out / n_len) : float2(0.0, -1.0);
+
+        float bezel = 18.0;
+        float dist_inside = max(0.0, -outer_sdf);
+        float t_depth = saturate(dist_inside / bezel);
+        float inv_t = saturate(1.0 - t_depth);
+        float h = pow(max(1.0 - inv_t * inv_t * inv_t * inv_t, 0.0), 0.25);
+        float eps = 0.02;
+        float inv_p = saturate(1.0 - min(t_depth + eps, 1.0));
+        float inv_m = saturate(1.0 - max(t_depth - eps, 0.0));
+        float h_p = pow(max(1.0 - inv_p * inv_p * inv_p * inv_p, 0.0), 0.25);
+        float h_m = pow(max(1.0 - inv_m * inv_m * inv_m * inv_m, 0.0), 0.25);
+        float slope = ((h_p - h_m) / (2.0 * eps)) * 0.6;
+        float theta_i = atan(abs(slope));
+        float delta = theta_i - asin(clamp(sin(theta_i) / 1.5, -0.99, 0.99));
+        float bend_mag = saturate(h * 0.6 * tan(delta) * 2.4);
+
+        float2 px_to_uv = 1.0 / max(global_viewport_size, float2(1.0, 1.0));
+        float2 refr_uv = -n_out * (bend_mag * nb_optics.w * 26.0) * px_to_uv;
+        float2 disp_uv = n_out * (nb_blur.w * 4.5 * bend_mag) * px_to_uv;
+
+        float3 blur_r = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv - disp_uv, 0.002, 0.998), 0.0).rgb;
+        float3 blur_g = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv, 0.002, 0.998), 0.0).rgb;
+        float3 blur_b = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv + disp_uv, 0.002, 0.998), 0.0).rgb;
+        float3 sharp_c = t_glass_sharp.SampleLevel(s_sprite, clamp(screen_uv + refr_uv * 1.15, 0.002, 0.998), 0.0).rgb;
+        float3 scene_col = lerp(float3(blur_r.r, blur_g.g, blur_b.b), sharp_c, (1.0 - t_depth) * 0.34);
+
+        // 2. Cubic material tone compression (`liqui-design`) + theme crystal tint
+        float3 v = saturate(scene_col);
+        float3 inv_v = 1.0 - v;
+        float lift = is_light_glass ? 0.14 : 0.06;
+        float roll = is_light_glass ? 0.06 : 0.16;
+        float3 lifted = v + lift * (inv_v * inv_v * inv_v);
+        float3 toned = saturate(lifted - roll * (lifted * lifted * lifted));
+
+        float center_calm = smoothstep(0.0, 1.0, t_depth);
+        if (is_light_glass) {
+            // Keep frosted refraction vibrant & sculptural on Light theme (never flat white washout!)
+            float tint_w = lerp(0.18, 0.42, center_calm) * saturate(background.a + 0.12);
+            toned = lerp(toned, background.rgb, tint_w);
+            // Subtle cool upper crown sheen + delicate bottom bounce
+            float crown = pow(saturate(1.0 - uv.y * 2.3), 2.4);
+            float bounce = pow(saturate((uv.y - 0.60) / 0.40), 2.4);
+            toned += float3(1.0, 1.0, 1.0) * (crown * 0.10 + bounce * 0.045);
+        } else {
+            float tint_w = lerp(0.24, 0.56, center_calm) * saturate(background.a + 0.18);
+            toned = lerp(toned, background.rgb, tint_w);
+            float crown = pow(saturate(1.0 - uv.y * 2.2), 2.2);
+            float bounce = pow(saturate((uv.y - 0.58) / 0.42), 2.4);
+            toned += float3(0.95, 0.97, 1.0) * (crown * 0.075 + bounce * 0.032);
+        }
+
+        // Caustic prism bend right along the beveled rim
+        float inner_band = exp(-dist_inside * 0.45);
         float diag = saturate(uv.x * 0.5 + uv.y * 0.5);
-        float3 prism_col = lerp(float3(0.68, 0.86, 1.0), float3(1.0, 0.78, 0.90), diag);
-        float3 add_rgb =
-            float3(1.0, 1.0, 1.0) * (crown * sheen_amp + bounce * bounce_amp) +
-            prism_col * (inner_band * prism_amp);
-        glass_bg.rgb = saturate(glass_bg.rgb + add_rgb * glass_bg.a);
+        float3 prism_col = lerp(float3(0.68, 0.88, 1.0), float3(1.0, 0.78, 0.92), diag);
+        toned += float3(1.0, 1.0, 1.0) * (bend_mag * (1.0 - center_calm) * (is_light_glass ? 0.15 : 0.10));
+        toned += prism_col * (inner_band * (is_light_glass ? 0.065 : 0.085));
+
+        // 3. Dual-arc directional rim lighting + crisp 1px specular & flank contrast!
+        float angle = acos(clamp(abs(n_out.y), 0.0, 1.0));
+        float arc_hi = saturate(1.0 - angle / 1.08);
+        float arc_glow = saturate(1.0 - angle / 0.70);
+        float flank_shade = saturate((angle - 0.85) / 0.72);
+        float line_1px = 1.0 - smoothstep(0.35, 1.35, dist_inside);
+        float glow_4px = (1.0 - smoothstep(0.5, 4.4, dist_inside)) * 0.56;
+        float top_bias = (n_out.y <= 0.0) ? 1.0 : 0.52;
+        float hi_str = arc_hi * top_bias;
+        float glow_str = arc_glow * top_bias;
+
+        if (is_light_glass) {
+            toned += float3(1.0, 1.0, 1.0) * (line_1px * hi_str * 0.65 + glow_4px * glow_str * 0.24);
+            toned = lerp(toned, float3(0.20, 0.25, 0.36), line_1px * (flank_shade * 0.22 + 0.10));
+        } else {
+            toned += float3(0.96, 0.98, 1.0) * (line_1px * hi_str * 0.62 + glow_4px * glow_str * 0.24);
+            toned += float3(0.88, 0.92, 1.0) * (line_1px * 0.10);
+            toned = lerp(toned, float3(0.02, 0.025, 0.04), line_1px * flank_shade * 0.24);
+        }
+
+        // Solidify glass alpha enough so refracted backdrop replaces the unblurred scene behind it cleanly
+        glass_bg = float4(saturate(toned), is_light_glass ? 0.94 : 0.93);
     }
 
     float4 color = background;
@@ -871,21 +1532,28 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         }
 
         if (is_glass_surface) {
-            // Directional Apple Liquid Glass Fresnel rim: bright top-left highlight + opposing bottom-right glint
             float2 n_dir = normalize(center_to_point + float2(1e-4, 1e-4));
             float top_left = pow(saturate(dot(n_dir, float2(-0.68, -0.73))), 1.7);
             float bot_right = pow(saturate(dot(n_dir, float2(0.68, 0.73))), 2.2);
-            float rim_glow = top_left * 0.62 + bot_right * 0.34;
+            float rim_glow = top_left * 0.56 + bot_right * 0.28;
             float2 uv_rim = clamp(the_point / max(size, float2(1.0, 1.0)), 0.0, 1.0);
             float3 prism_rim = lerp(float3(0.84, 0.94, 1.0), float3(1.0, 0.88, 0.95), uv_rim.x);
-            float lum_rim = dot(glass_bg.rgb, float3(0.299, 0.587, 0.114));
-            float max_a = lum_rim > 0.52 ? 0.95 : 0.58;
-            border_color.rgb = lerp(border_color.rgb, prism_rim, saturate(rim_glow * 0.9));
-            border_color.a = clamp(border_color.a + rim_glow * (lum_rim > 0.52 ? 0.58 : 0.42), 0.0, max_a);
+            bool is_light_rim = (nb_flags.y > 0.5) || (dot(glass_bg.rgb, float3(0.299, 0.587, 0.114)) > 0.52);
+            if (is_light_rim) {
+                // On Light theme preserve crisp subtle dark hairline along flanks so borders don't vanish into white!
+                float3 spec_border = lerp(float3(0.14, 0.18, 0.26), float3(1.0, 1.0, 1.0), saturate(top_left * 1.15));
+                border_color.rgb = lerp(border_color.rgb, spec_border, 0.72);
+                border_color.a = clamp(border_color.a * 0.65 + rim_glow * 0.34, 0.14, 0.78);
+            } else {
+                border_color.rgb = lerp(border_color.rgb, prism_rim, saturate(rim_glow * 0.85));
+                border_color.a = clamp(border_color.a + rim_glow * 0.38, 0.0, 0.56);
+            }
         }
 
         border_color.a *= saturate(antialias_threshold - inner_sdf);
         color = over(glass_bg, border_color);
+    } else if (is_glass_surface) {
+        color = glass_bg;
     }
 
     return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
@@ -1032,7 +1700,9 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     output.position = device_position;
     output.color = color;
     output.shadow_id = shadow_id;
-    output.blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii, shadow.blur_radius);
+    // Standard CSS Gaussian sigma = blur_radius * 0.5 so shadows decay smoothly to ~0
+    // inside shadow.bounds instead of clipping into a visible rectangular box around pills.
+    output.blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii, shadow.blur_radius * 0.5);
 
     return output;
 }
@@ -1451,12 +2121,32 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     PolychromeSprite sprite = poly_sprites[sprite_id];
     ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+
+    float2 sample_uv = vertex.unit_vertex;
+    bool is_ambient_cover = sprite.bounds.size.x >= 120.0
+        && sprite.bounds.size.y >= 120.0
+        && abs(sprite.bounds.origin.x - cov_rect.x) <= 2.5
+        && abs(sprite.bounds.origin.y - cov_rect.y) <= 2.5
+        && abs(sprite.bounds.size.x - cov_rect.z) <= 2.5
+        && abs(sprite.bounds.size.y - cov_rect.w) <= 2.5;
+    if (cov_transform.w > 0.5 && is_ambient_cover) {
+        // Pure float subpixel zoom + fractional offset on the GPU (zero integer texel snapping).
+        float scale = max(cov_transform.x, 1.0);
+        float2 tile_size = max(float2(sprite.tile.bounds.size), float2(1.0, 1.0));
+        float2 half_texel = 0.5 / tile_size;
+        float max_shift_x = max(0.5 - 0.5 / scale - half_texel.x, 0.0);
+        float max_shift_y = max(0.5 - 0.5 / scale - half_texel.y, 0.0);
+        float2 offset = clamp(cov_transform.yz, -float2(max_shift_x, max_shift_y), float2(max_shift_x, max_shift_y));
+        float2 local_uv = (vertex.unit_vertex - 0.5) / scale + 0.5 + offset;
+        sample_uv = clamp(local_uv, half_texel, 1.0 - half_texel);
+    }
+    float2 tile_position = to_tile_position(sample_uv, sprite.tile);
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;
     output.tile_position = tile_position;
-    bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+    bool has_panel_clip = cov_clip_params.y > 0.5 && is_ambient_cover;
+    bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u && !has_panel_clip;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
     return output;
@@ -1473,6 +2163,220 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    color.a *= input.opacity * saturate(0.5 - distance);
+    float alpha = input.opacity * saturate(0.5 - distance);
+    if (cov_clip_params.y > 0.5
+        && sprite.bounds.size.x >= 120.0
+        && sprite.bounds.size.y >= 120.0
+        && abs(sprite.bounds.origin.x - cov_rect.x) <= 2.5
+        && abs(sprite.bounds.origin.y - cov_rect.y) <= 2.5
+        && abs(sprite.bounds.size.x - cov_rect.z) <= 2.5
+        && abs(sprite.bounds.size.y - cov_rect.w) <= 2.5) {
+        Bounds clip_b;
+        clip_b.origin = cov_clip.xy;
+        clip_b.size = cov_clip.zw;
+        float r = max(cov_clip_params.x, 0.0);
+        Corners clip_r;
+        clip_r.top_left = r;
+        clip_r.top_right = r;
+        clip_r.bottom_right = r;
+        clip_r.bottom_left = r;
+        float clip_dist = quad_sdf(input.position.xy, clip_b, clip_r);
+        alpha *= saturate(0.5 - clip_dist);
+    }
+    color.a *= alpha;
     return color;
+}
+
+/*
+**
+**              Nimbus Living Backdrop & Kawase Blur
+**
+*/
+
+struct NimbusFullscreenInput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+NimbusFullscreenInput nimbus_backdrop_vertex(uint vertex_id : SV_VertexID) {
+    float2 pos = float2(
+        (vertex_id == 2u) ? 3.0 : -1.0,
+        (vertex_id == 0u) ? -3.0 : 1.0
+    );
+    NimbusFullscreenInput o;
+    o.position = float4(pos, 0.0, 1.0);
+    o.uv = float2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    return o;
+}
+
+float nb_hash12(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float4 nimbus_backdrop_fragment(NimbusFullscreenInput input) : SV_Target {
+    float2 uv = input.uv;
+    bool is_light = nb_flags.y >= 0.5;
+    float t = nb_flags.z;
+    float aspect = global_viewport_size.x / max(global_viewport_size.y, 1.0);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    // Domain-warped flowing silk coordinates (smooth, calm VSync drift; gently livelier while playing)
+    float play = saturate(nb_audio.w);
+    float drift_mul = lerp(1.0, 1.38, play);
+    float2 w = float2(
+        sin(p.y * 2.1 + t * 0.22) * (0.28 * drift_mul) + cos(p.x * 1.4 - t * 0.16) * (0.22 * drift_mul),
+        cos(p.x * 1.8 - t * 0.19) * (0.24 * drift_mul) + sin(p.y * 1.5 + t * 0.15) * (0.18 * drift_mul)
+    );
+    float2 wp = p + w * 0.92;
+
+    float2 c1 = float2(-0.44 * aspect + sin(t * 0.15) * (0.26 * drift_mul), -0.30 + cos(t * 0.12) * (0.16 * drift_mul));
+    float2 c2 = float2( 0.46 * aspect + cos(t * 0.14) * (0.28 * drift_mul), -0.16 + sin(t * 0.13) * (0.18 * drift_mul));
+    float2 c3 = float2( 0.02 * aspect + sin(t * 0.10) * (0.34 * drift_mul),  0.32 + cos(t * 0.09) * (0.14 * drift_mul));
+
+    float lobe1 = exp(-dot(wp - c1, wp - c1) * 1.05);
+    float lobe2 = exp(-dot(wp - c2, wp - c2) * 1.15);
+    float lobe3 = exp(-dot(wp - c3, wp - c3) * 1.20);
+
+    float ribbon_d = abs(wp.y + sin(wp.x * 1.9 + t * 0.24) * (0.26 * drift_mul) + 0.06);
+    float silk_boost = lerp(1.0, 1.42, play) + nb_audio.y * 0.22;
+    float silk = exp(-ribbon_d * ribbon_d * 8.5) * (0.52 + 0.48 * cos(wp.x * 1.2 - t * 0.16)) * silk_boost;
+
+    float mx = nb_optics.x;
+    float my = nb_optics.y;
+    bool has_ptr = mx >= 0.0 && my >= 0.0 && mx <= 1.0 && my <= 1.0;
+    float2 m_pt = float2((mx - 0.5) * aspect, my - 0.5);
+    float ptr_glow = has_ptr ? exp(-dot(p - m_pt, p - m_pt) * 8.0) : 0.0;
+
+    float3 color;
+    if (is_light) {
+        // Airy pearlescent sky-linen base + calm iridescent silk ribbons for Light Liquid Glass refraction
+        color = lerp(float3(0.895, 0.918, 0.962), float3(0.972, 0.978, 0.992), saturate(1.0 - uv.y * 0.85));
+        color = lerp(color, float3(0.68, 0.79, 0.96), lobe1 * lerp(0.48, 0.58, play));
+        color = lerp(color, float3(0.83, 0.75, 0.96), lobe2 * lerp(0.44, 0.54, play));
+        color = lerp(color, float3(0.70, 0.87, 0.94), lobe3 * lerp(0.36, 0.46, play));
+        color += float3(1.0, 1.0, 1.0) * (silk * 0.20);
+        color = lerp(color, float3(0.46, 0.62, 0.92), ptr_glow * 0.36);
+    } else {
+        // Deep charcoal-obsidian studio palette + sculptural luminous ribbons
+        color = lerp(float3(0.032, 0.036, 0.048), float3(0.058, 0.064, 0.088), saturate(1.0 - uv.y * 0.85));
+        color += float3(0.066, 0.080, 0.132) * (lobe1 * lerp(0.80, 0.98, play));
+        color += float3(0.086, 0.062, 0.122) * (lobe2 * lerp(0.70, 0.88, play));
+        color += float3(0.048, 0.078, 0.110) * (lobe3 * lerp(0.56, 0.72, play));
+        color += float3(0.24, 0.29, 0.42) * (silk * 0.17);
+        color += float3(0.26, 0.31, 0.48) * (ptr_glow * 0.22);
+    }
+
+    // Current playing track cover accent smoothly blended — single synchronized hue & chroma
+    // threshold matching `CoverColorClass`: true mono covers (R == G == B, chroma == 0) go pure
+    // neutral grey/graphite, while muted warm/beige chromatic covers keep their exact hue without
+    // being canceled out by the default blue studio lobes.
+    float cover_chroma = max(nb_cover_tint.r, max(nb_cover_tint.g, nb_cover_tint.b))
+                       - min(nb_cover_tint.r, min(nb_cover_tint.g, nb_cover_tint.b));
+    float tint_w = smoothstep(0.05, 0.35, nb_cover_tint.a);
+    float mono_k = tint_w * (1.0 - smoothstep(0.015, 0.06, cover_chroma));
+    if (nb_cover_tint.a > 0.005) {
+        float base_lum = dot(color, GRAYSCALE_FACTORS);
+        color = lerp(color, float3(base_lum, base_lum, base_lum), tint_w * (is_light ? 0.85 : 0.96));
+
+        float ca = saturate(nb_cover_tint.a);
+        float luma_c = dot(nb_cover_tint.rgb, float3(0.299, 0.587, 0.114));
+        float3 rich = lerp(float3(luma_c, luma_c, luma_c), nb_cover_tint.rgb, 1.0 - mono_k);
+        float cover_bloom = lobe1 * 0.58 + lobe2 * 0.38 + silk * 0.22 + 0.28;
+        if (is_light) {
+            float3 pastel = lerp(float3(0.92, 0.92, 0.92), rich, lerp(0.86, 0.35, mono_k));
+            color = lerp(color, pastel, saturate(ca * cover_bloom * 0.72));
+        } else {
+            float3 chroma_dir = rich / max(luma_c, 0.08);
+            float3 tinted_base = saturate(base_lum * lerp(float3(1.0, 1.0, 1.0), chroma_dir, 0.72 * (1.0 - mono_k)));
+            color = lerp(color, tinted_base, tint_w * 0.85);
+            color += rich * (ca * cover_bloom * lerp(0.28, 0.22, mono_k));
+        }
+    }
+    // Neutralize any residual tint when the active cover is white/grey/B&W (R == G == B).
+    if (mono_k > 0.001) {
+        float bg_lum = dot(color, GRAYSCALE_FACTORS);
+        color = lerp(color, float3(bg_lum, bg_lum, bg_lum), mono_k);
+    }
+
+    // Optional calm "My Wave" stage wash (audio-peak free)
+    if (nb_wave_rect_uv.z > 0.001 && nb_wave_rect_uv.w > 0.001) {
+        float2 wuv = (uv - nb_wave_rect_uv.xy) / nb_wave_rect_uv.zw;
+        if (wuv.x >= 0.0 && wuv.x <= 1.0 && wuv.y >= 0.0 && wuv.y <= 1.0) {
+            float w_aspect = (nb_wave_rect_uv.z * global_viewport_size.x) / max(nb_wave_rect_uv.w * global_viewport_size.y, 1.0);
+            float wt = t * lerp(0.24, 0.46, nb_audio.w);
+            float v_fade = smoothstep(0.0, 0.24, wuv.y) * (1.0 - smoothstep(0.48, 1.0, wuv.y));
+            float h_fade = smoothstep(0.0, 0.16, wuv.x) * (1.0 - smoothstep(0.84, 1.0, wuv.x));
+            float2 op = float2((wuv.x - 0.5) * w_aspect, wuv.y - 0.42);
+            float2 oq = float2(
+                sin(op.y * 1.9 + wt * 0.36) * 0.32 + cos(op.x * 1.2 - wt * 0.24) * 0.24,
+                cos(op.x * 1.6 - wt * 0.28) * 0.22 + sin(op.y * 1.4 + wt * 0.22) * 0.16
+            );
+            float2 ow = op + oq * 0.72;
+            float core = exp(-dot(ow * float2(0.55, 1.12), ow * float2(0.55, 1.12)) * 1.10);
+            float ol_l = exp(-dot(op - float2(-0.55 + sin(wt * 0.22) * 0.22, 0.06), op - float2(-0.55 + sin(wt * 0.22) * 0.22, 0.06)) * 1.35);
+            float ol_r = exp(-dot(op - float2( 0.55 + cos(wt * 0.19) * 0.22, 0.02), op - float2( 0.55 + cos(wt * 0.19) * 0.22, 0.02)) * 1.45);
+            float osilk = pow(max(0.0, 0.5 + 0.5 * sin(ow.x * 2.2 - ow.y * 1.8 + wt * 0.52)), 2.8);
+            float3 wcol;
+            float wa;
+            if (is_light) {
+                wcol = float3(0.54, 0.68, 0.96) * (core * 0.58)
+                    + float3(0.74, 0.62, 0.94) * (ol_l * 0.46)
+                    + float3(0.52, 0.80, 0.94) * (ol_r * 0.42)
+                    + float3(1.0, 1.0, 1.0) * (osilk * core * 0.24);
+                wa = saturate((core * 0.40 + ol_l * 0.24 + ol_r * 0.22) * v_fade * h_fade);
+            } else {
+                wcol = float3(0.36, 0.48, 0.84) * (core * 0.48)
+                    + float3(0.46, 0.34, 0.74) * (ol_l * 0.32 + ol_r * 0.28)
+                    + float3(0.82, 0.88, 1.0) * (osilk * core * 0.16);
+                wa = saturate((core * 0.66 + ol_l * 0.40 + ol_r * 0.34) * v_fade * h_fade);
+            }
+            color = lerp(color, saturate(color * 0.45 + wcol), wa);
+        }
+    }
+
+    // Expanding liquid ripple on Like
+    if (nb_audio.z > 0.001) {
+        float lp = saturate(nb_audio.z);
+        float ring_r = 0.08 + (1.0 - lp) * 1.25;
+        float dist = length(p);
+        float ring = exp(-pow((dist - ring_r) * 7.5, 2.0)) * lp * lp;
+        float3 ring_col = is_light ? float3(0.35, 0.52, 0.88) : float3(0.88, 0.94, 1.0);
+        color += ring_col * (ring * 0.26);
+    }
+
+    // Time-of-day ambient temperature shift
+    if (nb_accent_secondary.a > 0.001) {
+        color = saturate(color + nb_accent_secondary.rgb * nb_accent_secondary.a);
+    }
+
+    // Glass Mood Lens hover cover bloom
+    if (nb_accent_primary.a > 0.002) {
+        float ml_str = saturate(nb_accent_primary.a);
+        float ml_bloom = exp(-dot(p, p) * 1.35) * 0.72 + 0.28;
+        float3 ml_col = is_light ? lerp(float3(0.94, 0.94, 0.97), nb_accent_primary.rgb, 0.72) : (nb_accent_primary.rgb * 0.32);
+        color = lerp(color, saturate(is_light ? ml_col : (color + ml_col)), ml_str * ml_bloom * (is_light ? 0.52 : 0.58));
+    }
+
+    // Static per-pixel dither (never time-varying) prevents gradient banding without screen shimmer.
+    float grain = (nb_hash12(input.position.xy) - 0.5) * (is_light ? 0.005 : 0.007);
+    color = saturate(color + grain);
+    float a = saturate(nb_flags.w);
+    return float4(color * a, a);
+}
+
+NimbusFullscreenInput nimbus_blur_vertex(uint vertex_id : SV_VertexID) {
+    return nimbus_backdrop_vertex(vertex_id);
+}
+
+float4 nimbus_blur_fragment(NimbusFullscreenInput input) : SV_Target {
+    float2 uv = input.uv;
+    float2 d = nb_blur.xy * nb_blur.z;
+    float3 sum = t_sprite.SampleLevel(s_sprite, clamp(uv, 0.002, 0.998), 0.0).rgb * 0.20;
+    sum += t_sprite.SampleLevel(s_sprite, clamp(uv + float2(-d.x, -d.y), 0.002, 0.998), 0.0).rgb * 0.20;
+    sum += t_sprite.SampleLevel(s_sprite, clamp(uv + float2( d.x, -d.y), 0.002, 0.998), 0.0).rgb * 0.20;
+    sum += t_sprite.SampleLevel(s_sprite, clamp(uv + float2(-d.x,  d.y), 0.002, 0.998), 0.0).rgb * 0.20;
+    sum += t_sprite.SampleLevel(s_sprite, clamp(uv + float2( d.x,  d.y), 0.002, 0.998), 0.0).rgb * 0.20;
+    return float4(sum, 1.0);
 }

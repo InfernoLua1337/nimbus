@@ -1,7 +1,9 @@
 pub mod api;
 pub mod auth;
+pub mod captcha;
 pub mod dpapi;
 pub mod import;
+pub mod jam;
 pub mod lyrics;
 pub mod models;
 pub mod oauth;
@@ -10,35 +12,49 @@ pub mod stats;
 pub mod storage;
 pub mod tagging;
 pub mod updater;
+#[cfg(target_os = "windows")]
+pub(crate) mod webview2_login;
 
-pub use api::{MutationOutcome, SessionVerifyError, SoundCloudApi};
-pub use auth::parse_oauth_token_input;
+pub use api::{
+    MutationError, MutationErrorKind, MutationOutcome, SecurityChallenge, SessionVerifyError,
+    SoundCloudApi, classify_mutation_error,
+};
+pub use auth::{APP_USER_AGENT, BROWSER_USER_AGENT, parse_oauth_token_input};
 pub use import::{
     ExternalPlatform, PlaylistImportReport, detect_platform, import_external_playlist,
     parse_external_playlist_html,
 };
 pub use lyrics::{
-    LyricCandidate, LyricCursor, LyricLine, LyricSectionHeader, LyricSectionKind, LyricWord,
-    ParsedTrackQuery, TrackIdentification, TrackLyrics, TrackVariant, clean_track_query,
-    fetch_track_lyrics, fetch_track_lyrics_with_override, identify_track,
-    normalize_plain_lyrics_lines, parse_and_clean_track, parse_lrc, parse_section_header,
-    save_lyrics_offset,
+    LYRICS_PARSER_VERSION, LyricCandidate, LyricCursor, LyricLine, LyricSectionHeader,
+    LyricSectionKind, LyricWord, NEGATIVE_CACHE_TTL_SECS, ParsedTrackQuery, TrackIdentification,
+    TrackLyrics, TrackVariant, clean_track_query, fetch_track_lyrics,
+    fetch_track_lyrics_with_override, identify_track, normalize_plain_lyrics_lines,
+    parse_and_clean_track, parse_lrc, parse_section_header, save_lyrics_offset,
+};
+pub use jam::{
+    ClockEstimator, DEFAULT_JAM_HEALTH_URL, DEFAULT_JAM_WS_URL, FriendPresence,
+    JAM_DRIFT_CHECK_INTERVAL_MS, JAM_SEEK_DRIFT_THRESHOLD_MS, JAM_SERVER_URL_ENV, JamClient,
+    JamConnectionStatus, JamEventKind, JamIncoming, JamMember, JamRoomState, JamTrack,
+    PresencePayload, compute_backoff_delay, compute_jam_sync_position_ms, compute_rtt_and_offset,
+    default_jam_ws_url, health_url_from_ws_url, normalize_ws_url, now_unix_ms, should_seek_jam,
 };
 pub use models::{
-    ArtistPage, FeedItem, HomeShelf, OfflineTrackEntry, Paged, Playlist, ResolvedEntity,
-    SearchResults, SocialOverview, Track, TrackChapter, TrackComment, UserProfile, WaveCharacter,
-    WaveFilter, WaveLanguage, WaveMood, is_ad_or_promoted, parse_track_chapters, resample_waveform,
+    ArtistPage, FeedItem, FriendActivityItem, FriendActivityKind, HomeShelf, OfflineTrackEntry,
+    Paged, Playlist, PublisherMetadata, ResolvedEntity, SearchResults, SocialOverview, Track,
+    TrackChapter, TrackComment, UserProfile, WaveCharacter, WaveFilter, WaveLanguage, WaveMood,
+    is_ad_or_promoted, parse_track_chapters, resample_waveform,
 };
 pub use portable_lists::{
     ImportedTrackStub, LocalPlaylist, export_tracks_json, export_tracks_m3u8, import_tracks_json,
     parse_m3u8_entries,
 };
 pub use stats::{
-    PlayHistoryRow, RankedArtist, RankedTrack, StatsPeriod, StatsSummary, compute_stats,
-    mark_monthly_recap_seen, pending_monthly_recap_key,
+    PlayHistoryRow, PlaySource, RankedArtist, RankedTrack, RemotePlayEvent, StatsPeriod,
+    StatsSummary, SyncPlayRecord, compute_stats, mark_monthly_recap_seen, pending_monthly_recap_key,
 };
 pub use storage::{
-    AppPaths, FileOperationReport, SocialKind, Storage, StorageError, TrackLoudness,
+    AppPaths, ContentBlocklist, FileOperationReport, HiddenChannel, PRESET_BLOCK_TAGS, SocialKind,
+    Storage, StorageError, TrackLoudness, normalize_block_tag,
 };
 pub use tagging::{encode_ringtone_wav, inject_ogg_opus_tags};
 pub use updater::{

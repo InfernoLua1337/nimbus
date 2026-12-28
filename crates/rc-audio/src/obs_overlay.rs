@@ -499,7 +499,7 @@ impl Drop for ObsOverlayServer {
 }
 
 pub const OBS_OVERLAY_HTML: &str = r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>Rustsound OBS Overlay</title>
+<html lang="ru"><head><meta charset="utf-8"><title>Nimbus OBS Overlay</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;font-family:Inter,Segoe UI,sans-serif}
 body{background:transparent;overflow:hidden;padding:12px}
@@ -514,7 +514,7 @@ box-shadow:0 12px 32px rgba(0,0,0,.45);color:#fff;transition:opacity .35s,transf
 #bar{height:4px;border-radius:3px;background:rgba(255,255,255,.18);margin-top:9px;overflow:hidden}
 #fill{height:100%;width:0;background:#ff5500;transition:width .4s linear}
 </style></head><body>
-<div id="card" class="hidden"><img id="art" src="" alt=""><div id="meta"><div id="title">Rustsound</div><div id="artist"></div><div id="bar"><div id="fill"></div></div></div></div>
+<div id="card" class="hidden"><img id="art" src="" alt=""><div id="meta"><div id="title">Nimbus</div><div id="artist"></div><div id="bar"><div id="fill"></div></div></div></div>
 <script>
 async function tick(){
   try{

@@ -410,7 +410,7 @@ async fn query_endpoint(
         .uri(&uri)
         .header("Host", ep.host_header)
         .header("Accept", "application/dns-json")
-        .header("User-Agent", concat!("Rustsound/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("Nimbus/", env!("CARGO_PKG_VERSION")))
         .body(Empty::<Bytes>::new())?;
 
     let resp = sender.send_request(req).await?;

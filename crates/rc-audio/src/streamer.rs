@@ -67,6 +67,12 @@ pub struct TrackAudioBuffer {
     loudness: Mutex<LoudnessAnalyzer>,
     measured_lufs_bits: AtomicU32,
     measured_peak_bits: AtomicU32,
+    /// Recommended smart-mix outro cut point in ms (`u32::MAX` = not analyzed yet, `0` = no empty outro).
+    pub smart_mix_outro_ms: AtomicU32,
+    /// Recommended smart-mix intro start point in ms (`u32::MAX` = not analyzed yet, `0` = starts immediately).
+    pub smart_mix_intro_ms: AtomicU32,
+    smart_mix_outro_started: AtomicBool,
+    smart_mix_intro_started: AtomicBool,
     pub lock_misses: AtomicU64,
     pub missing_pages: AtomicU64,
     pub underruns: AtomicU64,
@@ -112,6 +118,10 @@ impl TrackAudioBuffer {
             loudness: Mutex::new(LoudnessAnalyzer::new(sample_rate)),
             measured_lufs_bits: AtomicU32::new(f32::NAN.to_bits()),
             measured_peak_bits: AtomicU32::new((-120.0_f32).to_bits()),
+            smart_mix_outro_ms: AtomicU32::new(u32::MAX),
+            smart_mix_intro_ms: AtomicU32::new(u32::MAX),
+            smart_mix_outro_started: AtomicBool::new(false),
+            smart_mix_intro_started: AtomicBool::new(false),
             lock_misses: AtomicU64::new(0),
             missing_pages: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
@@ -417,6 +427,148 @@ impl TrackAudioBuffer {
         .clamp(0.0, 1.0) as f32
     }
 
+    pub fn spool_path(&self) -> PathBuf {
+        self.spool.lock().path.clone()
+    }
+
+    pub fn highest_frame(&self) -> usize {
+        self.highest_frame.load(Ordering::Acquire)
+    }
+
+    /// Reads stereo PCM frames `[start_frame..end_frame)` via an independent read-only handle
+    /// without blocking the audio callback or holding the writer mutex during disk I/O.
+    pub fn read_stereo_range_readonly(&self, start_frame: usize, end_frame: usize) -> Result<Vec<f32>> {
+        let avail = self.highest_frame.load(Ordering::Acquire);
+        let end = end_frame.min(avail);
+        if start_frame >= end {
+            return Ok(Vec::new());
+        }
+        let path = self.spool.lock().path.clone();
+        let mut file = File::open(path).context("Cannot open PCM spool for read")?;
+        let mut pcm = vec![0.0_f32; (end - start_frame) * 2];
+        file.seek(SeekFrom::Start(start_frame as u64 * 8))?;
+        file.read_exact(bytemuck::cast_slice_mut(&mut pcm))?;
+        Ok(pcm)
+    }
+
+    /// Attempts to claim background intro RMS analysis (returns `true` only once per buffer).
+    pub fn begin_smart_intro_analysis(&self) -> bool {
+        if self.smart_mix_intro_ms.load(Ordering::Acquire) != u32::MAX {
+            return false;
+        }
+        let min_frames = (self.sample_rate as usize) * 2;
+        if self.highest_frame.load(Ordering::Acquire) < min_frames
+            && !self.fully_loaded.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        !self.smart_mix_intro_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// Attempts to claim background outro RMS analysis once the track is fully decoded.
+    pub fn begin_smart_outro_analysis(&self) -> bool {
+        if !self.fully_loaded.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.smart_mix_outro_ms.load(Ordering::Acquire) != u32::MAX {
+            return false;
+        }
+        !self.smart_mix_outro_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// Finds the first transient in the opening 12 s (20 ms RMS windows).
+    pub fn compute_smart_intro_ms(&self) -> u32 {
+        let sr = self.sample_rate.max(1) as usize;
+        let max_frames = (sr * 12).min(self.highest_frame.load(Ordering::Acquire));
+        if max_frames < sr / 2 {
+            return 0;
+        }
+        let Ok(pcm) = self.read_stereo_range_readonly(0, max_frames) else {
+            return 0;
+        };
+        let win = (sr / 50).max(64); // 20 ms
+        let total_frames = pcm.len() / 2;
+        let mut windows_db = Vec::with_capacity(total_frames / win + 1);
+        let mut peak_db = -120.0_f32;
+        let mut off = 0usize;
+        while off + win <= total_frames {
+            let mut sum_sq = 0.0_f64;
+            for f in off..(off + win) {
+                let l = pcm[f * 2] as f64;
+                let r = pcm[f * 2 + 1] as f64;
+                sum_sq += 0.5 * (l * l + r * r);
+            }
+            let rms = (sum_sq / win as f64).sqrt().max(1e-7);
+            let db = (20.0 * rms.log10()) as f32;
+            if db > peak_db {
+                peak_db = db;
+            }
+            windows_db.push(db);
+            off += win;
+        }
+        if peak_db < -42.0 {
+            return 0;
+        }
+        let threshold = (peak_db - 18.0).clamp(-34.0, -20.0);
+        let idx = windows_db.iter().position(|&db| db >= threshold).unwrap_or(0);
+        let ms = (idx * 20).min(12_000) as u32;
+        if ms < 120 { 0 } else { ms }
+    }
+
+    /// Finds the start of a sustained energy drop (`<= -30 dBFS` for `>= 1.2 s`) inside the final 25 s.
+    pub fn compute_smart_outro_ms(&self) -> u32 {
+        let sr = self.sample_rate.max(1) as usize;
+        let total = self.total_frames();
+        if total < sr * 20 {
+            return 0;
+        }
+        let tail_frames = (sr * 25).min(total);
+        let start_frame = total.saturating_sub(tail_frames);
+        let Ok(pcm) = self.read_stereo_range_readonly(start_frame, total) else {
+            return 0;
+        };
+        let win = (sr / 10).max(256); // 100 ms
+        let frames_in_tail = pcm.len() / 2;
+        let mut quiet_run = 0usize;
+        let mut quiet_start_win: Option<usize> = None;
+        let threshold_db = -30.0_f32;
+        let need_windows = 12usize; // 1.2 s sustained drop
+        let mut off = 0usize;
+        let mut w_idx = 0usize;
+        while off + win <= frames_in_tail {
+            let mut sum_sq = 0.0_f64;
+            for f in off..(off + win) {
+                let l = pcm[f * 2] as f64;
+                let r = pcm[f * 2 + 1] as f64;
+                sum_sq += 0.5 * (l * l + r * r);
+            }
+            let rms = (sum_sq / win as f64).sqrt().max(1e-7);
+            let db = (20.0 * rms.log10()) as f32;
+            if db <= threshold_db {
+                if quiet_run == 0 {
+                    quiet_start_win = Some(w_idx);
+                }
+                quiet_run += 1;
+                if quiet_run >= need_windows {
+                    if let Some(sw) = quiet_start_win {
+                        let cut_frame = start_frame + sw * win;
+                        // Keep at least 1 s before natural end if outro is actually shorter.
+                        if total.saturating_sub(cut_frame) >= (sr * 12) / 10 {
+                            return ((cut_frame as f64 / sr as f64) * 1000.0).round() as u32;
+                        }
+                    }
+                    break;
+                }
+            } else {
+                quiet_run = 0;
+                quiet_start_win = None;
+            }
+            off += win;
+            w_idx += 1;
+        }
+        0
+    }
+
     pub fn read_stereo_range(&self, first: usize, end: usize) -> Result<Vec<f32>> {
         anyhow::ensure!(
             first < end && end <= self.highest_frame.load(Ordering::Acquire),
@@ -599,6 +751,10 @@ async fn decode_file_to_cache(
             },
         )?;
         let buffer = buffer.context("PCM cache missing")?;
+        buffer.known_total_frames.store(
+            buffer.highest_frame.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         buffer.fully_loaded.store(true, Ordering::Release);
         Ok(buffer)
     })
@@ -1056,7 +1212,7 @@ async fn prepare_track(
         };
         let first_expected: f64 = parsed.segment_durations[..first_count].iter().sum();
         if first_pcm.is_empty()
-            || first_pcm.len() as f64 / 2.0 / sr as f64 + 0.15 < first_expected * 0.97
+            || first_pcm.len() as f64 / 2.0 / sr as f64 + 0.50 < first_expected * 0.90
         {
             let msg = format!("candidate[{cand_idx}](hls/{ext_hint}): Incomplete initial HLS decode");
             if first_start_err.is_none() {
@@ -1139,15 +1295,24 @@ fn spawn_hls_background_loader<F, Fut>(
         let mut renewals = 0usize;
         let mut first_err_cat: Option<String> = None;
         let mut last_err_cat: Option<String> = None;
+        let mut last_err_transient = false;
 
-        let mut record_err = |cat: String| {
+        fn record_err(
+            first_err_cat: &mut Option<String>,
+            last_err_cat: &mut Option<String>,
+            last_err_transient: &mut bool,
+            cat: String,
+            transient: bool,
+        ) {
             if first_err_cat.is_none() {
-                first_err_cat = Some(cat.clone());
+                *first_err_cat = Some(cat.clone());
             }
-            last_err_cat = Some(cat);
-        };
+            *last_err_cat = Some(cat);
+            *last_err_transient = transient;
+        }
 
         loop {
+            let mut should_refresh_url = false;
             if cancel_flag.load(Ordering::Relaxed)
                 || buf_bg.cancelled.load(Ordering::Relaxed)
                 || buf_bg.failure().is_some()
@@ -1183,10 +1348,27 @@ fn spawn_hls_background_loader<F, Fut>(
                             failures = 0;
                             continue;
                         }
-                        record_err("manifest: sequence/init mismatch".to_string());
+                        record_err(
+                            &mut first_err_cat,
+                            &mut last_err_cat,
+                            &mut last_err_transient,
+                            "manifest: sequence/init mismatch".to_string(),
+                            true,
+                        );
                     }
                     Err(e) => {
-                        record_err(format!("manifest: {e}"));
+                        let msg = format!("manifest: {e}");
+                        let transient = !msg.contains("404")
+                            && !msg.contains("403")
+                            && !msg.contains("401");
+                        record_err(
+                            &mut first_err_cat,
+                            &mut last_err_cat,
+                            &mut last_err_transient,
+                            msg,
+                            transient,
+                        );
+                        should_refresh_url = true;
                     }
                 }
                 failures += 1;
@@ -1215,9 +1397,23 @@ fn spawn_hls_background_loader<F, Fut>(
                     if matches!(err, SegmentError::Cancelled) {
                         return;
                     }
+                    let transient = matches!(
+                        err,
+                        SegmentError::Timeout
+                            | SegmentError::Network(_)
+                            | SegmentError::RateLimited(_)
+                            | SegmentError::EmptyBody
+                            | SegmentError::HttpStatus(500..=599)
+                    );
                     let cat = format!("segment[{cursor}]: {err}");
                     tracing::warn!("{cat}");
-                    record_err(cat);
+                    record_err(
+                        &mut first_err_cat,
+                        &mut last_err_cat,
+                        &mut last_err_transient,
+                        cat,
+                        transient,
+                    );
                     match err {
                         SegmentError::Expired(_) if renewals < 4 => {
                             renewals += 1;
@@ -1234,6 +1430,11 @@ fn spawn_hls_background_loader<F, Fut>(
                                 init_bytes = new_init;
                                 continue;
                             }
+                            should_refresh_url = true;
+                            failures += 1;
+                        }
+                        SegmentError::NotFound => {
+                            should_refresh_url = true;
                             failures += 1;
                         }
                         SegmentError::RateLimited(retry_after) => {
@@ -1242,6 +1443,9 @@ fn spawn_hls_background_loader<F, Fut>(
                             failures += 1;
                         }
                         _ => {
+                            if failures >= 1 {
+                                should_refresh_url = true;
+                            }
                             failures += 1;
                         }
                     }
@@ -1250,13 +1454,19 @@ fn spawn_hls_background_loader<F, Fut>(
                     let target = buf_bg.clone();
                     let batch_expected: f64 = parsed.segment_durations[cursor..end].iter().sum();
                     let decoded = tokio::task::spawn_blocking(move || -> Result<()> {
+                        if target.cancelled.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                         let (rate, pcm) = decode_audio_bytes(bytes, Some(&ext))?;
+                        if target.cancelled.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                         anyhow::ensure!(
                             rate == target.sample_rate && !pcm.is_empty(),
                             "Invalid HLS PCM batch"
                         );
                         anyhow::ensure!(
-                            pcm.len() as f64 / 2.0 / rate as f64 + 0.15 >= batch_expected * 0.97,
+                            pcm.len() as f64 / 2.0 / rate as f64 + 0.50 >= batch_expected * 0.90,
                             "Incomplete HLS PCM batch"
                         );
                         target.append_stereo(&pcm)
@@ -1269,11 +1479,23 @@ fn spawn_hls_background_loader<F, Fut>(
                             continue;
                         }
                         Ok(Err(e)) => {
-                            record_err(format!("decode[{cursor}]: {e}"));
+                            record_err(
+                                &mut first_err_cat,
+                                &mut last_err_cat,
+                                &mut last_err_transient,
+                                format!("decode[{cursor}]: {e}"),
+                                false,
+                            );
                             failures += 1;
                         }
                         Err(e) => {
-                            record_err(format!("decode_task[{cursor}]: {e}"));
+                            record_err(
+                                &mut first_err_cat,
+                                &mut last_err_cat,
+                                &mut last_err_transient,
+                                format!("decode_task[{cursor}]: {e}"),
+                                true,
+                            );
                             failures += 1;
                         }
                     }
@@ -1286,14 +1508,16 @@ fn spawn_hls_background_loader<F, Fut>(
                     (Some(f), _) => f,
                     _ => "неизвестный сбой".to_string(),
                 };
+                let kind = if last_err_transient { "transient " } else { "" };
                 buf_bg.fail(format!(
-                    "HLS: поток остановлен после повторов ({diag}). Перезапустите трек."
+                    "HLS: поток остановлен после повторов ({kind}{diag}). Перезапустите трек."
                 ));
                 return;
             }
 
-            // Refresh signed CDN URLs without changing the order of already decoded segments.
-            if let Ok(new_url) = refresh_url().await
+            // Refresh signed CDN URLs on expiry/not-found or after repeated transient errors.
+            if should_refresh_url
+                && let Ok(new_url) = refresh_url().await
                 && let Ok(fresh) = load_hls_playlist(&net, &new_url, &cancel_flag).await
                 && fresh.init_map_url.is_some() == parsed.init_map_url.is_some()
                 && let Ok(new_init) = load_hls_init(&net, &fresh, &cancel_flag).await
@@ -1303,7 +1527,12 @@ fn spawn_hls_background_loader<F, Fut>(
                 stream_url = new_url;
                 init_bytes = new_init;
             }
-            sleep_cancellable(Duration::from_millis(500), &cancel_flag).await;
+            let backoff_ms = if last_err_transient {
+                (500u64.saturating_mul(1u64 << failures.saturating_sub(1).min(2))).min(2500)
+            } else {
+                500
+            };
+            sleep_cancellable(Duration::from_millis(backoff_ms), &cancel_flag).await;
         }
     });
 }
@@ -1422,7 +1651,9 @@ async fn initial_hls_data(
 ) -> Result<(ParsedHlsPlaylist, Vec<u8>, Vec<u8>, usize)> {
     let parsed = load_hls_playlist(net, url, cancel_flag).await?;
     let init = load_hls_init(net, &parsed, cancel_flag).await?;
-    let first_count = hls_batch_end(&parsed, ext, 0);
+    // Fetch only the first segment for fast time-to-first-audio; the background loader batches the rest.
+    let _ = ext;
+    let first_count = 1usize.min(parsed.segment_urls.len());
     let mut bytes = init.clone();
     for index in 0..first_count {
         bytes.extend_from_slice(
@@ -2002,7 +2233,7 @@ fn inject_mp4_metadata_atoms(raw: Vec<u8>, track: &Track, artwork: Option<&[u8]>
             track.user.display_name().trim(),
         ));
     }
-    ilst_payload.extend_from_slice(&make_ilst_text(b"\xA9alb", "SoundCloud (Rustsound)"));
+    ilst_payload.extend_from_slice(&make_ilst_text(b"\xA9alb", "SoundCloud (Nimbus)"));
     if let Some(img) = artwork
         && !img.is_empty()
         && img.len() < 4 * 1024 * 1024
@@ -2217,7 +2448,7 @@ fn prepend_id3v2_3_tags(raw: Vec<u8>, track: &Track, artwork: Option<&[u8]>) -> 
 
     push_text_frame(&mut frames, b"TIT2", &track.title);
     push_text_frame(&mut frames, b"TPE1", track.user.display_name());
-    push_text_frame(&mut frames, b"TALB", "SoundCloud (Rustsound)");
+    push_text_frame(&mut frames, b"TALB", "SoundCloud (Nimbus)");
 
     if let Some(img) = artwork
         && !img.is_empty()

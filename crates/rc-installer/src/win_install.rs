@@ -11,15 +11,19 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const APP_NAME: &str = "Rustsound";
+pub const APP_NAME: &str = "Nimbus";
+pub const APP_EXE: &str = "nimbus.exe";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SETUP_BACKUP_NAME: &str = "rustsound.exe.setup-backup";
+const SETUP_BACKUP_NAME: &str = "nimbus.exe.setup-backup";
+const LEGACY_SETUP_BACKUP_NAME: &str = "rustsound.exe.setup-backup";
 pub const UNINSTALL_REG_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nimbus";
+pub const LEGACY_RUSTSOUND_UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustsound";
 pub const LEGACY_UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustCloud";
 pub const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const CLEANUP_HELPER_DIR: &str = "Rustsound-Cleanup";
+const CLEANUP_HELPER_DIR: &str = "Nimbus-Cleanup";
 
 #[derive(Debug, Clone)]
 pub struct InstallReport {
@@ -32,7 +36,7 @@ pub fn setup_log(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("Rustsound-Setup.log"))
+        .open(std::env::temp_dir().join("Nimbus-Setup.log"))
     {
         let _ = writeln!(f, "{:?}: {message}", std::time::SystemTime::now());
     }
@@ -96,7 +100,7 @@ pub struct InstallOptions {
 impl InstallOptions {
     pub fn default_standard() -> Self {
         let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from(r"C:\Rustsound"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Nimbus"))
             .join(APP_NAME);
         Self {
             install_dir: dir,
@@ -116,11 +120,18 @@ pub struct ExistingInstall {
 }
 
 pub fn detect_existing_install() -> Option<ExistingInstall> {
-    // 1. Check Windows Uninstall registry keys (Rustsound, then legacy RustCloud)
-    for key in [UNINSTALL_REG_KEY, LEGACY_UNINSTALL_REG_KEY] {
+    // 1. Check Windows Uninstall registry keys (Nimbus, then legacy Rustsound / RustCloud)
+    for key in [
+        UNINSTALL_REG_KEY,
+        LEGACY_RUSTSOUND_UNINSTALL_REG_KEY,
+        LEGACY_UNINSTALL_REG_KEY,
+    ] {
         if let Some(loc) = reg_query_value(key, "InstallLocation") {
             let p = PathBuf::from(loc.trim());
-            if p.join("rustsound.exe").exists() || p.join("rustcloud.exe").exists() {
+            if p.join(APP_EXE).exists()
+                || p.join("rustsound.exe").exists()
+                || p.join("rustcloud.exe").exists()
+            {
                 let ver = reg_query_value(key, "DisplayVersion");
                 let portable = p.join("portable.flag").exists();
                 return Some(ExistingInstall {
@@ -132,15 +143,23 @@ pub fn detect_existing_install() -> Option<ExistingInstall> {
         }
     }
 
-    // 2. Fallback: check default %LOCALAPPDATA%\Rustsound
-    let def = InstallOptions::default_standard().install_dir;
-    if def.join("rustsound.exe").exists() || def.join("rustcloud.exe").exists() {
-        let portable = def.join("portable.flag").exists();
-        return Some(ExistingInstall {
-            dir: def,
-            version: None,
-            portable,
-        });
+    // 2. Fallback: check default %LOCALAPPDATA%\Nimbus and legacy %LOCALAPPDATA%\Rustsound
+    let mut candidates = vec![InstallOptions::default_standard().install_dir];
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join("Rustsound"));
+    }
+    for def in candidates {
+        if def.join(APP_EXE).exists()
+            || def.join("rustsound.exe").exists()
+            || def.join("rustcloud.exe").exists()
+        {
+            let portable = def.join("portable.flag").exists();
+            return Some(ExistingInstall {
+                dir: def,
+                version: None,
+                portable,
+            });
+        }
     }
 
     None
@@ -149,12 +168,19 @@ pub fn detect_existing_install() -> Option<ExistingInstall> {
 /// Preserve the existing installation's mode and its shortcuts during an in-app update.
 pub fn existing_update_options(path: &Path) -> Result<InstallOptions> {
     let canonical = checked_install_dir(path)?;
+    let has_app_exe = file_metadata(&canonical.join(APP_EXE))?.is_some_and(|m| m.is_file());
+    let has_legacy_exe =
+        file_metadata(&canonical.join("rustsound.exe"))?.is_some_and(|m| m.is_file());
     anyhow::ensure!(
-        file_metadata(&canonical.join("rustsound.exe"))?.is_some_and(|m| m.is_file()),
-        "Rustsound.exe не найден"
+        has_app_exe || has_legacy_exe,
+        "nimbus.exe не найден"
     );
     let portable = file_metadata(&canonical.join("portable.flag"))?.is_some_and(|m| m.is_file());
-    let registered = [UNINSTALL_REG_KEY, LEGACY_UNINSTALL_REG_KEY]
+    let registered = [
+        UNINSTALL_REG_KEY,
+        LEGACY_RUSTSOUND_UNINSTALL_REG_KEY,
+        LEGACY_UNINSTALL_REG_KEY,
+    ]
         .into_iter()
         .any(|key| {
             reg_query_value(key, "InstallLocation")
@@ -166,12 +192,14 @@ pub fn existing_update_options(path: &Path) -> Result<InstallOptions> {
         portable || registered,
         "Не подтверждена установленная или Portable-версия. Используй обычный Setup вручную."
     );
-    let existing_run = reg_query_value(RUN_REG_KEY, APP_NAME);
-    let expected = format!("\"{}\" --minimized", path.join("rustsound.exe").display());
+    let existing_run =
+        reg_query_value(RUN_REG_KEY, APP_NAME).or_else(|| reg_query_value(RUN_REG_KEY, "Rustsound"));
+    let expected_new = format!("\"{}\" --minimized", path.join(APP_EXE).display());
+    let expected_legacy = format!("\"{}\" --minimized", path.join("rustsound.exe").display());
     let autostart = !portable
-        && existing_run
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected));
+        && existing_run.as_deref().is_some_and(|v| {
+            v.eq_ignore_ascii_case(&expected_new) || v.eq_ignore_ascii_case(&expected_legacy)
+        });
     Ok(InstallOptions {
         install_dir: path.to_path_buf(),
         portable,
@@ -243,7 +271,7 @@ impl Drop for SetupOperationGuard {
 fn lock_setup_operation() -> Result<SetupOperationGuard> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\Rustsound_SetupOperation_v1\0"
+    let name: Vec<u16> = "Local\\Nimbus_SetupOperation_v1\0"
         .encode_utf16()
         .collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
@@ -255,7 +283,7 @@ fn lock_setup_operation() -> Result<SetupOperationGuard> {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        bail!("Другая операция Rustsound Setup уже выполняется.");
+        bail!("Другая операция Nimbus Setup уже выполняется.");
     }
     Ok(SetupOperationGuard(handle))
 }
@@ -338,7 +366,10 @@ fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
             let exe_name = OsString::from_wide(&entry.szExeFile[..nul])
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            if matches!(exe_name.as_str(), "rustsound.exe" | "rustcloud.exe") {
+            if matches!(
+                exe_name.as_str(),
+                "nimbus.exe" | "rustsound.exe" | "rustcloud.exe"
+            ) {
                 let proc_handle = unsafe {
                     OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -373,7 +404,7 @@ fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
     }
 
     setup_log(&format!(
-        "[stage:stop_app] Found {} running Rustsound process(es) in {}",
+        "[stage:stop_app] Found {} running Nimbus process(es) in {}",
         matched.len(),
         install_dir.display()
     ));
@@ -415,7 +446,7 @@ fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
             setup_log(&format!(
                 "[stage:stop_app] Process PID {pid} did not exit within timeout"
             ));
-            bail!("Закрой Rustsound в выбранной папке и повтори операцию.");
+            bail!("Закрой Nimbus в выбранной папке и повтори операцию.");
         }
     }
     Ok(())
@@ -465,7 +496,7 @@ fn replace_file_with_backup(source: &Path, destination: &Path) -> Result<Option<
     if let Err(replace_error) = std::fs::rename(source, destination) {
         return match std::fs::rename(&backup, destination) {
             Ok(()) => Err(replace_error)
-                .with_context(|| "Не удалось заменить rustsound.exe; старая версия восстановлена"),
+                .with_context(|| "Не удалось заменить nimbus.exe; старая версия восстановлена"),
             Err(restore_error) => Err(anyhow::anyhow!(
                 "Не удалось установить новую версию ({replace_error}) и восстановить старую ({restore_error}). Резервная копия: {}",
                 backup.display()
@@ -482,15 +513,15 @@ pub fn restore_setup_backup(install_dir: &Path) -> Result<()> {
     let backup = dir.join(SETUP_BACKUP_NAME);
     anyhow::ensure!(
         file_metadata(&backup)?.is_some_and(|meta| meta.is_file()),
-        "Резервная копия Rustsound не найдена."
+        "Резервная копия Nimbus не найдена."
     );
     stop_running_rustsound(&dir)?;
-    replace_with_backup(&backup, &dir.join("rustsound.exe"))
+    replace_with_backup(&backup, &dir.join(APP_EXE))
 }
 
 fn replace_with_backup(backup: &Path, destination: &Path) -> Result<()> {
     move_replacing_file(backup, destination).with_context(|| {
-        format!("Не удалось восстановить Rustsound. Резервная копия: {}", backup.display())
+        format!("Не удалось восстановить Nimbus. Резервная копия: {}", backup.display())
     })
 }
 
@@ -533,7 +564,7 @@ pub fn run_install(
     ));
     if payload_compressed.is_empty() || expected_sha256.is_empty() {
         bail!(
-            "[stage:prepare] В сборке установщика отсутствует встроенный rustsound.exe. Сначала соберите rc-app, а затем пересоберите установщик."
+            "[stage:prepare] В сборке установщика отсутствует встроенный nimbus.exe. Сначала соберите rc-app, а затем пересоберите установщик."
         );
     }
     on_progress(0.12, "Подготовка папки установки...");
@@ -542,13 +573,15 @@ pub fn run_install(
         .with_context(|| format!("[stage:prepare] Не удалось создать папку {}", opts.install_dir.display()))?;
     let install_dir = checked_install_dir(&opts.install_dir)?;
 
-    let target_exe = install_dir.join("rustsound.exe");
+    let target_exe = install_dir.join(APP_EXE);
     for name in [
+        APP_EXE,
         "rustsound.exe",
         "rustcloud.exe",
         "uninstall.exe",
         "portable.flag",
         SETUP_BACKUP_NAME,
+        LEGACY_SETUP_BACKUP_NAME,
     ] {
         anyhow::ensure!(
             file_metadata(&install_dir.join(name))?.is_none_or(|entry| entry.is_file()),
@@ -556,15 +589,15 @@ pub fn run_install(
             name
         );
     }
-    let tmp_exe = install_dir.join(format!(".rustsound-{}.tmp", std::process::id()));
+    let tmp_exe = install_dir.join(format!(".nimbus-{}.tmp", std::process::id()));
     struct RemoveOnDrop(PathBuf);
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    on_progress(0.18, "Распаковка rustsound.exe и проверка SHA-256...");
-    setup_log("[stage:extract] Decompressing embedded rustsound.exe");
+    on_progress(0.18, "Распаковка nimbus.exe и проверка SHA-256...");
+    setup_log("[stage:extract] Decompressing embedded nimbus.exe");
     let mut decoder = DeflateDecoder::new(payload_compressed);
     let mut out_file = std::fs::OpenOptions::new()
         .write(true)
@@ -595,7 +628,7 @@ pub fn run_install(
             let frac = (written as f32 / expected_raw_size as f32).clamp(0.0, 1.0);
             on_progress(
                 0.18 + frac * 0.56,
-                "Распаковка rustsound.exe и проверка SHA-256...",
+                "Распаковка nimbus.exe и проверка SHA-256...",
             );
         }
     }
@@ -614,8 +647,11 @@ pub fn run_install(
 
     // Replace safely on Windows: rename cannot overwrite an existing destination.
     on_progress(0.76, "Замена приложения в выбранной папке…");
-    setup_log("[stage:write_exe] Installing verified rustsound.exe");
-    if target_exe.exists() || opts.install_dir.join("rustcloud.exe").exists() {
+    setup_log("[stage:write_exe] Installing verified nimbus.exe");
+    if target_exe.exists()
+        || opts.install_dir.join("rustsound.exe").exists()
+        || opts.install_dir.join("rustcloud.exe").exists()
+    {
         stop_running_rustsound(&install_dir)?;
     }
     let flag = opts.install_dir.join("portable.flag");
@@ -629,7 +665,7 @@ pub fn run_install(
     let had_uninstall_reg = reg_query_value(UNINSTALL_REG_KEY, "InstallLocation").is_some();
 
     let backup = replace_file_with_backup(&tmp_exe, &target_exe)
-        .context("[stage:write_exe] Не удалось заменить rustsound.exe (возможно, файл занят)")?;
+        .context("[stage:write_exe] Не удалось заменить nimbus.exe (возможно, файл занят)")?;
 
     let mut wrote_uninstaller = false;
     let mut wrote_uninstall_reg = false;
@@ -658,10 +694,12 @@ pub fn run_install(
                 )?;
                 wrote_uninstaller = true;
             }
-            let _ = run_with_deadline(
-                hidden_cmd("reg").args(["delete", LEGACY_UNINSTALL_REG_KEY, "/f"]),
-                "Удаление старой записи установщика",
-            );
+            for legacy_key in [LEGACY_RUSTSOUND_UNINSTALL_REG_KEY, LEGACY_UNINSTALL_REG_KEY] {
+                let _ = run_with_deadline(
+                    hidden_cmd("reg").args(["delete", legacy_key, "/f"]),
+                    "Удаление старой записи установщика",
+                );
+            }
             register_uninstall_entry(&opts.install_dir, &target_exe, &uninst_exe, written)
                 .context("[stage:uninstall_reg] Не удалось зарегистрировать удаление в Windows")?;
             wrote_uninstall_reg = true;
@@ -704,7 +742,7 @@ pub fn run_install(
         exe_result?;
         flag_result?;
         return Err(error).context(
-            "[stage:rollback] Файлы программы восстановлены. Подробности в %TEMP%\\Rustsound-Setup.log.",
+            "[stage:rollback] Файлы программы восстановлены. Подробности в %TEMP%\\Nimbus-Setup.log.",
         );
     }
 
@@ -715,8 +753,9 @@ pub fn run_install(
         on_progress(0.90, "Создание ярлыка на Рабочем столе...");
         setup_log("[stage:shortcut_desktop] Creating desktop shortcut via Shell COM");
         if let Some(desk) = dirs::desktop_dir() {
+            let _ = remove_shortcut_for_install(&desk.join("Rustsound.lnk"), &opts.install_dir);
             if let Err(err) =
-                create_shortcut(&desk.join("Rustsound.lnk"), &target_exe, &opts.install_dir)
+                create_shortcut(&desk.join("Nimbus.lnk"), &target_exe, &opts.install_dir)
             {
                 let msg = format!("Ярлык на Рабочем столе не создан: {err:#}");
                 setup_log(&format!("[stage:shortcut_desktop] WARN: {msg}"));
@@ -733,6 +772,9 @@ pub fn run_install(
         on_progress(0.95, "Создание ярлыка в меню Пуск...");
         setup_log("[stage:shortcut_start_menu] Creating Start Menu shortcut via Shell COM");
         if let Some(roaming) = dirs::config_dir() {
+            let legacy_sm = roaming
+                .join(r"Microsoft\Windows\Start Menu\Programs\Rustsound\Rustsound.lnk");
+            let _ = remove_shortcut_for_install(&legacy_sm, &opts.install_dir);
             let sm_dir = roaming
                 .join(r"Microsoft\Windows\Start Menu\Programs")
                 .join(APP_NAME);
@@ -740,7 +782,7 @@ pub fn run_install(
                 .context("Не удалось создать папку ярлыка в меню Пуск")
                 .and_then(|()| {
                     create_shortcut(
-                        &sm_dir.join("Rustsound.lnk"),
+                        &sm_dir.join("Nimbus.lnk"),
                         &target_exe,
                         &opts.install_dir,
                     )
@@ -757,7 +799,9 @@ pub fn run_install(
         }
     }
 
+    let _ = remove_owned_file(&opts.install_dir.join("rustsound.exe"));
     let _ = remove_owned_file(&opts.install_dir.join("rustcloud.exe"));
+    let _ = remove_owned_file(&opts.install_dir.join(LEGACY_SETUP_BACKUP_NAME));
     let _ = remove_owned_file(&opts.install_dir.join("first_profile.txt"));
     setup_log(&format!(
         "[stage:complete] Installed {} (warnings={})",
@@ -779,7 +823,7 @@ fn validate_install_path(path: &Path) -> Result<()> {
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
     {
-        bail!("Выбери отдельную папку Rustsound с полным путём.");
+        bail!("Выбери отдельную папку Nimbus с полным путём.");
     }
     for ancestor in path.ancestors() {
         if let Some(meta) = file_metadata(ancestor)?
@@ -858,11 +902,12 @@ fn remove_owned_data(path: &Path) -> Result<()> {
     if file_metadata(path)?.is_none() {
         return Ok(());
     }
-    let has_database = file_metadata(&path.join("rustsound.db"))?.is_some_and(|m| m.is_file())
+    let has_database = file_metadata(&path.join("nimbus.db"))?.is_some_and(|m| m.is_file())
+        || file_metadata(&path.join("rustsound.db"))?.is_some_and(|m| m.is_file())
         || file_metadata(&path.join("rustcloud.db"))?.is_some_and(|m| m.is_file());
     anyhow::ensure!(
         has_database,
-        "Не найдена база Rustsound в {}. Папка сохранена.",
+        "Не найдена база Nimbus в {}. Папка сохранена.",
         path.display()
     );
     check_owned_tree(path)?;
@@ -877,10 +922,12 @@ fn remove_program_files(install_dir: &Path, remove_user_data: bool) -> Result<()
         remove_owned_file(&install_dir.join("portable.flag"))?;
     }
     for name in [
+        APP_EXE,
         "rustsound.exe",
         "rustcloud.exe",
         "first_profile.txt",
         SETUP_BACKUP_NAME,
+        LEGACY_SETUP_BACKUP_NAME,
     ] {
         remove_owned_file(&install_dir.join(name))?;
     }
@@ -894,7 +941,11 @@ pub fn run_uninstall(
 ) -> Result<()> {
     let _operation = lock_setup_operation()?;
     let install_dir = checked_install_dir(install_dir)?;
-    let registered_here = [UNINSTALL_REG_KEY, LEGACY_UNINSTALL_REG_KEY]
+    let registered_here = [
+        UNINSTALL_REG_KEY,
+        LEGACY_RUSTSOUND_UNINSTALL_REG_KEY,
+        LEGACY_UNINSTALL_REG_KEY,
+    ]
         .into_iter()
         .filter(|key| {
             reg_query_value(key, "InstallLocation")
@@ -905,7 +956,7 @@ pub fn run_uninstall(
     let self_exe = std::env::current_exe()?.canonicalize()?;
     let uninstaller = install_dir.join("uninstall.exe");
     let owned_binary =
-        ["rustsound.exe", "rustcloud.exe"]
+        [APP_EXE, "rustsound.exe", "rustcloud.exe"]
             .into_iter()
             .try_fold(false, |found, name| {
                 Ok::<_, anyhow::Error>(
@@ -918,19 +969,19 @@ pub fn run_uninstall(
                 && (self_exe == uninstaller
                     || file_metadata(&install_dir.join("portable.flag"))?
                         .is_some_and(|m| m.is_file()))),
-        "Выбранная папка не подтверждена как установка Rustsound"
+        "Выбранная папка не подтверждена как установка Nimbus"
     );
-    on_progress(0.15, "Закрытие Rustsound...");
+    on_progress(0.15, "Закрытие Nimbus...");
     stop_running_rustsound(&install_dir)?;
 
-    on_progress(0.35, "Удаление файлов Rustsound...");
+    on_progress(0.35, "Удаление файлов Nimbus...");
     let portable = file_metadata(&install_dir.join("portable.flag"))?.is_some();
     if remove_user_data
         && !portable
         && !registered_here.is_empty()
         && let Some(roaming) = dirs::config_dir()
     {
-        for name in ["Rustsound", "RustCloud"] {
+        for name in ["Nimbus", "Rustsound", "RustCloud"] {
             let path = roaming.join(name);
             if path.exists() {
                 validate_install_path(&path)?;
@@ -943,24 +994,37 @@ pub fn run_uninstall(
         remove_owned_file(&uninstaller)?;
     }
     on_progress(0.75, "Удаление ярлыков и автозапуска...");
-    if let Some(value) = reg_query_value(RUN_REG_KEY, APP_NAME)
-        && let Some(target) = value
-            .trim()
-            .strip_prefix('"')
-            .and_then(|s| s.split_once('"'))
-            .map(|(target, _)| target)
-        && Path::new(target)
-            .parent()
-            .and_then(|path| path.canonicalize().ok())
-            .as_ref()
-            == Some(&install_dir)
-    {
-        reg_delete(RUN_REG_KEY, Some(APP_NAME))?;
+    for run_name in [APP_NAME, "Rustsound"] {
+        if let Some(value) = reg_query_value(RUN_REG_KEY, run_name)
+            && let Some(target) = value
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.split_once('"'))
+                .map(|(target, _)| target)
+            && Path::new(target)
+                .parent()
+                .and_then(|path| path.canonicalize().ok())
+                .as_ref()
+                == Some(&install_dir)
+        {
+            reg_delete(RUN_REG_KEY, Some(run_name))?;
+        }
     }
-    let desktop = dirs::desktop_dir().map(|dir| dir.join("Rustsound.lnk"));
-    let start_menu = dirs::config_dir()
+    let desktop_nimbus = dirs::desktop_dir().map(|dir| dir.join("Nimbus.lnk"));
+    let desktop_legacy = dirs::desktop_dir().map(|dir| dir.join("Rustsound.lnk"));
+    let start_menu_nimbus = dirs::config_dir()
+        .map(|dir| dir.join(r"Microsoft\Windows\Start Menu\Programs\Nimbus\Nimbus.lnk"));
+    let start_menu_legacy = dirs::config_dir()
         .map(|dir| dir.join(r"Microsoft\Windows\Start Menu\Programs\Rustsound\Rustsound.lnk"));
-    for link in [desktop, start_menu].into_iter().flatten() {
+    for link in [
+        desktop_nimbus,
+        desktop_legacy,
+        start_menu_nimbus,
+        start_menu_legacy,
+    ]
+    .into_iter()
+    .flatten()
+    {
         if let Err(err) = remove_shortcut_for_install(&link, &install_dir) {
             setup_log(&format!(
                 "[stage:uninstall] Non-fatal shortcut cleanup error for {}: {err:#}",
@@ -975,7 +1039,7 @@ pub fn run_uninstall(
         schedule_uninstaller_cleanup(&uninstaller)?;
     }
 
-    on_progress(1.0, "Rustsound удалён.");
+    on_progress(1.0, "Nimbus удалён.");
     Ok(())
 }
 
@@ -1123,7 +1187,7 @@ fn reg_delete(key: &str, value: Option<&str>) -> Result<()> {
     }
     anyhow::ensure!(
         run_with_deadline(&mut command, "Удаление записи реестра")?.success(),
-        "Не удалось удалить запись реестра Rustsound"
+        "Не удалось удалить запись реестра Nimbus"
     );
     Ok(())
 }
@@ -1221,7 +1285,7 @@ fn remove_shortcut_for_install(link: &Path, install_dir: &Path) -> Result<()> {
     if file_metadata(link)?.is_none() {
         return Ok(());
     }
-    let target = read_shortcut_target(link).context("Не удалось проверить ярлык Rustsound")?;
+    let target = read_shortcut_target(link).context("Не удалось проверить ярлык Nimbus")?;
     if target
         .parent()
         .is_some_and(|parent| normalize_path_key(parent) == normalize_path_key(install_dir))
@@ -1231,7 +1295,9 @@ fn remove_shortcut_for_install(link: &Path, install_dir: &Path) -> Result<()> {
             && parent
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME))
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case(APP_NAME) || n.eq_ignore_ascii_case("Rustsound")
+                })
         {
             let _ = std::fs::remove_dir(parent);
         }
@@ -1249,7 +1315,7 @@ fn register_uninstall_entry(
     let uninst_cmd = format!("\"{}\" --uninstall", uninst_exe.display());
     reg_add(UNINSTALL_REG_KEY, "DisplayName", "REG_SZ", APP_NAME)?;
     reg_add(UNINSTALL_REG_KEY, "DisplayVersion", "REG_SZ", APP_VERSION)?;
-    reg_add(UNINSTALL_REG_KEY, "Publisher", "REG_SZ", "RustSound")?;
+    reg_add(UNINSTALL_REG_KEY, "Publisher", "REG_SZ", APP_NAME)?;
     reg_add(
         UNINSTALL_REG_KEY,
         "InstallLocation",
@@ -1295,7 +1361,7 @@ pub(crate) fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Pat
 
     let target_w = to_wide_null(clean_target.as_os_str());
     let work_w = to_wide_null(clean_work.as_os_str());
-    let desc_w: Vec<u16> = "Rustsound — Native SoundCloud Client\0"
+    let desc_w: Vec<u16> = "Nimbus — Native SoundCloud Client\0"
         .encode_utf16()
         .collect();
     let lnk_w = to_wide_null(clean_lnk.as_os_str());
@@ -1341,11 +1407,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rustsound-update-fixture-{}-{tick}",
+            "nimbus-update-fixture-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&dir).unwrap();
-        let dest = dir.join("rustsound.exe");
+        let dest = dir.join(APP_EXE);
         let staged = dir.join("staged.exe");
         std::fs::write(&dest, b"old version").unwrap();
         std::fs::write(&staged, b"new version").unwrap();
@@ -1365,17 +1431,17 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rustsound-setup-fixture-{}-{tick}",
+            "nimbus-setup-fixture-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(dir.join("data")).unwrap();
         std::fs::write(dir.join("data/rustsound.db"), b"fixture data").unwrap();
         std::fs::write(dir.join("portable.flag"), b"portable").unwrap();
-        std::fs::write(dir.join("rustsound.exe"), b"fixture binary").unwrap();
+        std::fs::write(dir.join(APP_EXE), b"fixture binary").unwrap();
         std::fs::write(dir.join("user.txt"), b"user file").unwrap();
         remove_program_files(&dir, false).unwrap();
-        assert!(!dir.join("rustsound.exe").exists());
+        assert!(!dir.join(APP_EXE).exists());
         assert_eq!(
             std::fs::read(dir.join("data/rustsound.db")).unwrap(),
             b"fixture data"
@@ -1395,7 +1461,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "Rustsound Тест Ярлыки {}-{tick}",
+            "Nimbus Тест Ярлыки {}-{tick}",
             std::process::id()
         ));
         let install_a = root.join("Установка А (пробелы и кириллица)");
@@ -1405,12 +1471,12 @@ mod tests {
         std::fs::create_dir_all(&install_b).unwrap();
         std::fs::create_dir_all(&lnk_dir).unwrap();
 
-        let exe_a = install_a.join("rustsound.exe");
-        let exe_b = install_b.join("rustsound.exe");
+        let exe_a = install_a.join(APP_EXE);
+        let exe_b = install_b.join(APP_EXE);
         std::fs::write(&exe_a, b"MZ-a").unwrap();
         std::fs::write(&exe_b, b"MZ-b").unwrap();
 
-        let lnk_a = lnk_dir.join("Rustsound.lnk");
+        let lnk_a = lnk_dir.join("Nimbus.lnk");
         let lnk_b = lnk_dir.join("Other.lnk");
         create_shortcut(&lnk_a, &exe_a, &install_a).unwrap();
         create_shortcut(&lnk_b, &exe_b, &install_b).unwrap();
@@ -1440,11 +1506,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "Rustsound Изолированный Тест {}-{tick}",
+            "Nimbus Изолированный Тест {}-{tick}",
             std::process::id()
         ));
 
-        let payload_v1 = b"rustsound-v1-fixture-payload";
+        let payload_v1 = b"nimbus-v1-fixture-payload";
         let mut h1 = Sha256::new();
         h1.update(payload_v1);
         let sha1 = h1.finalize_hex();
@@ -1465,7 +1531,7 @@ mod tests {
         assert!(rep1.warnings.is_empty());
 
         // Reinstall/update with v2 creates backup of v1
-        let payload_v2 = b"rustsound-v2-updated-payload";
+        let payload_v2 = b"nimbus-v2-updated-payload";
         let mut h2 = Sha256::new();
         h2.update(payload_v2);
         let sha2 = h2.finalize_hex();
@@ -1479,7 +1545,7 @@ mod tests {
 
         // A new installer can replace v2 before a successful launch, while
         // keeping v1 available for recovery.
-        let payload_v3 = b"rustsound-v3-retry-payload";
+        let payload_v3 = b"nimbus-v3-retry-payload";
         let mut h3 = Sha256::new();
         h3.update(payload_v3);
         let mut enc3 = DeflateEncoder::new(Vec::new(), Compression::fast());
@@ -1501,7 +1567,7 @@ mod tests {
         std::fs::write(dir.join("data/rustsound.db"), b"db").unwrap();
         std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
         run_uninstall(&dir, false, |_, _| {}).unwrap();
-        assert!(!dir.join("rustsound.exe").exists());
+        assert!(!dir.join(APP_EXE).exists());
         assert!(dir.join("data/rustsound.db").exists());
         assert!(dir.join("notes.txt").exists());
 

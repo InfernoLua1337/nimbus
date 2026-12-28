@@ -1,7 +1,9 @@
 mod app;
-mod assets;
+pub mod assets;
 mod images;
 mod island;
+mod quote_card;
+mod season;
 mod smooth_scroll;
 mod text_input;
 mod theme;
@@ -46,7 +48,7 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
 
     let saved_win_size: [f32; 2] = storage
         .get_json::<[f32; 2]>("main_window_size_v1")
-        .unwrap_or([1320.0, 820.0]);
+        .unwrap_or([1200.0, 780.0]);
     let saved_prefs: AppPrefs = storage.get_json("app_prefs_v1").unwrap_or_default();
     let saved_theme: UiThemeState = storage.get_json("ui_theme_state_v2").unwrap_or_default();
     let saved_lang: LanguageSetting = storage
@@ -58,8 +60,8 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
     let net_cfg: NetConfig = storage.get_protected_json("net_config").ok().flatten().unwrap_or_default();
     let dsp_cfg: DspConfig = storage.get_json("dsp_config").unwrap_or_default();
     let discord_enabled: bool = storage
-        .get_json("discord_rpc")
-        .or_else(|| storage.get_json("discord_rpc_enabled"))
+        .get_json("discord_rpc_enabled")
+        .or_else(|| storage.get_json("discord_rpc"))
         .unwrap_or(true);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -70,13 +72,17 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
     let net = NetClient::new(net_cfg);
     let api = SoundCloudApi::new(net.clone(), storage.clone());
     let audio = AudioEngine::new(rt.handle().clone(), api.clone(), dsp_cfg, discord_enabled);
+    audio.set_discord_config(rc_audio::DiscordRpcConfig {
+        hide_on_pause: saved_prefs.discord_hide_on_pause,
+        status_display_type: saved_prefs.discord_status_display.to_audio(),
+    });
     audio.set_auto_skip_errors(saved_prefs.auto_skip_errors);
     audio.set_pause_on_device_disconnect(saved_prefs.pause_on_device_disconnect);
     audio.set_low_memory_mode(saved_prefs.performance_profile.is_lite());
 
     let wake_slot = opts.wake_slot.clone();
     let mut images = GpuiImageStore::new(rt.handle().clone(), net, &storage, wake_slot.clone());
-    images.set_max_entries(saved_prefs.performance_profile.max_cached_textures());
+    images.set_max_entries(saved_prefs.performance_profile.max_cached_textures().max(256));
     let hub = CoreHub::new(rt.handle().clone(), api, wake_slot.clone());
 
     let safe_mode = opts.safe_mode;
@@ -100,15 +106,26 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
         tray_snapshot,
     )));
 
-    let platform = Rc::new(WindowsPlatform::new(false)?);
+    let platform = Rc::new(
+        WindowsPlatform::new(false)
+            .map_err(|e| anyhow::anyhow!("GPUI WindowsPlatform initialization failed: {e:#}"))?,
+    );
     Application::with_platform(platform)
         .with_assets(assets::NimbusAssets)
         .run(move |cx: &mut App| {
         if let Err(err) = cx.text_system().add_fonts(assets::bundled_fonts()) {
             tracing::warn!("Failed to register bundled Golos Text fonts: {err:#}");
         }
-        let win_w = saved_win_size[0].clamp(860.0, 2560.0);
-        let win_h = saved_win_size[1].clamp(560.0, 1440.0);
+        let win_w = if saved_win_size[0].is_finite() {
+            saved_win_size[0].clamp(640.0, 7680.0)
+        } else {
+            1200.0
+        };
+        let win_h = if saved_win_size[1].is_finite() {
+            saved_win_size[1].clamp(440.0, 4320.0)
+        } else {
+            780.0
+        };
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -119,6 +136,7 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
             }),
             window_background: initial_bg,
             window_min_size: Some(size(px(400.0), px(140.0))),
+            is_resizable: true,
             show: !start_minimized,
             focus: !start_minimized,
             ..Default::default()
@@ -137,7 +155,7 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                 .expect("GPUI root window created once");
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
-            cx.new(|_| {
+            let entity = cx.new(|_| {
                 RustsoundGpuiApp::new(
                     hub,
                     audio,
@@ -153,7 +171,15 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                     tray_rx,
                     tray_snapshot,
                 )
-            })
+            });
+            let entity_for_close = entity.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                entity_for_close.update(cx, |app, cx| {
+                    app.handle_close_request(window, cx);
+                });
+                false
+            });
+            entity
         });
 
         cx.spawn(async move |cx: &mut gpui::AsyncApp| {
@@ -169,12 +195,24 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                     }
                     loop {
                         wake_notify.notified().await;
-                        if cx
-                            .update_window(handle.into(), |_, window, _| {
-                                window.refresh();
-                            })
-                            .is_err()
-                        {
+                        let mut alive = true;
+                        cx.update(|cx| {
+                            if handle
+                                .update(cx, |app, window, cx| {
+                                    // Drain tray commands even while hidden (SW_HIDE suppresses WM_PAINT).
+                                    app.drain_tray_and_ipc(window, cx);
+                                    let _ = app.process_global_hotkey_likes(cx);
+                                    let hwnd = RustsoundGpuiApp::window_hwnd(window);
+                                    if !rc_ui_core::win_sys::is_window_effectively_hidden(hwnd) {
+                                        window.refresh();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                alive = false;
+                            }
+                        });
+                        if !alive {
                             break;
                         }
                     }

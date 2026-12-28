@@ -251,7 +251,8 @@ pub fn is_current_process_foreground() -> bool {
     true
 }
 
-/// Returns true when another application (game, browser video, etc.) occupies the full monitor.
+/// Returns true when another application (game, browser video, etc.) occupies the full monitor,
+/// excluding Nimbus itself, the Windows desktop, and taskbar shell windows.
 #[cfg(target_os = "windows")]
 pub fn is_other_app_fullscreen() -> bool {
     use windows_sys::Win32::Foundation::RECT;
@@ -260,7 +261,7 @@ pub fn is_other_app_fullscreen() -> bool {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
         GetWindowThreadProcessId,
     };
     unsafe {
@@ -272,6 +273,17 @@ pub fn is_other_app_fullscreen() -> bool {
         GetWindowThreadProcessId(fg, &mut pid);
         if pid == GetCurrentProcessId() {
             return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
         }
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut wr) == 0 {
@@ -293,6 +305,35 @@ pub fn is_other_app_fullscreen() -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn is_other_app_fullscreen() -> bool {
+    false
+}
+
+/// Detects fullscreen games / exclusive D3D / borderless fullscreen foreground apps via
+/// `SHQueryUserNotificationState` combined with foreground monitor geometry check.
+#[cfg(target_os = "windows")]
+pub fn is_fullscreen_game_active() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
+        SHQueryUserNotificationState,
+    };
+    if is_current_process_foreground() || is_desktop_foreground() {
+        return false;
+    }
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    if hr == 0 {
+        if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
+        }
+        if state == QUNS_BUSY {
+            return is_other_app_fullscreen();
+        }
+    }
+    is_other_app_fullscreen()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_fullscreen_game_active() -> bool {
     false
 }
 
@@ -360,3 +401,330 @@ pub fn is_desktop_foreground() -> bool {
 pub fn is_desktop_foreground() -> bool {
     false
 }
+
+#[cfg(target_os = "windows")]
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe { IsIconic(hwnd as _) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_minimized(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_window_maximized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+    unsafe { IsZoomed(hwnd as _) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_maximized(_hwnd: isize) -> bool {
+    false
+}
+
+/// Returns physical window rect `[x, y, width, height]` if valid.
+#[cfg(target_os = "windows")]
+pub fn window_rect_physical(hwnd: isize) -> Option<[i32; 4]> {
+    if hwnd == 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd as _, &mut rc) == 0 {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w > 0 && h > 0 {
+            Some([rc.left, rc.top, w, h])
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_rect_physical(_hwnd: isize) -> Option<[i32; 4]> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn maximize_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindowAsync};
+    unsafe {
+        let _ = ShowWindowAsync(hwnd as _, SW_MAXIMIZE);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn maximize_window(_hwnd: isize) {}
+
+/// Restores resizable frame style bits (`WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX`)
+/// so manual edge/corner resizing continues to work after exiting fullscreen.
+#[cfg(target_os = "windows")]
+pub fn ensure_window_resizable(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_THICKFRAME,
+    };
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE);
+        let desired =
+            style | (WS_THICKFRAME as isize) | (WS_MAXIMIZEBOX as isize) | (WS_MINIMIZEBOX as isize);
+        if style != desired {
+            SetWindowLongPtrW(hwnd as _, GWL_STYLE, desired);
+            let _ = SetWindowPos(
+                hwnd as _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_window_resizable(_hwnd: isize) {}
+
+#[cfg(target_os = "windows")]
+pub fn is_window_visible(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    // SAFETY: `IsWindowVisible` safely inspects a window handle.
+    unsafe { IsWindowVisible(hwnd as _) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_visible(_hwnd: isize) -> bool {
+    true
+}
+
+/// Returns `true` when DWM has cloaked the window (e.g., it lives on another virtual desktop).
+#[cfg(target_os = "windows")]
+pub fn is_window_cloaked(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked: u32 = 0;
+    // SAFETY: `cloaked` is valid writable stack memory of size `sizeof::<u32>()`.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_cloaked(_hwnd: isize) -> bool {
+    false
+}
+
+/// Returns `true` when the window cannot be seen on screen (hidden to tray, minimized, or DWM-cloaked).
+pub fn is_window_effectively_hidden(hwnd: isize) -> bool {
+    !is_window_visible(hwnd) || is_window_minimized(hwnd) || is_window_cloaked(hwnd)
+}
+
+/// Returns physical client area size `[width, height]` if valid.
+#[cfg(target_os = "windows")]
+pub fn window_client_size_physical(hwnd: isize) -> Option<[u32; 2]> {
+    if hwnd == 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    // SAFETY: `rc` is valid writable stack memory passed to `GetClientRect`.
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd as _, &mut rc) == 0 {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w > 0 && h > 0 {
+            Some([w as u32, h as u32])
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_client_size_physical(_hwnd: isize) -> Option<[u32; 2]> {
+    None
+}
+
+/// Hides the window to the system tray (`SW_HIDE`) without terminating the process.
+#[cfg(target_os = "windows")]
+pub fn hide_window_to_tray(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    // SAFETY: `ShowWindow(SW_HIDE)` hides the caller's live window handle.
+    unsafe {
+        let _ = ShowWindow(hwnd as _, SW_HIDE);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_window_to_tray(_hwnd: isize) {}
+
+/// Restores a maximized/fullscreen window to a normal resizable windowed rect (or centered default 1200x780).
+#[cfg(target_os = "windows")]
+pub fn restore_window_to_rect(hwnd: isize, saved_rect: Option<[i32; 4]>) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, IsIconic, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+    };
+    unsafe {
+        if IsZoomed(hwnd as _) != 0 || IsIconic(hwnd as _) != 0 {
+            let _ = ShowWindow(hwnd as _, SW_RESTORE);
+        }
+        let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE);
+        let desired =
+            style | (WS_THICKFRAME as isize) | (WS_MAXIMIZEBOX as isize) | (WS_MINIMIZEBOX as isize);
+        if style != desired {
+            SetWindowLongPtrW(hwnd as _, GWL_STYLE, desired);
+        }
+
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let hmon = MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST);
+        let work = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            mi.rcWork
+        } else {
+            windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+        let work_w = (work.right - work.left).max(600);
+        let work_h = (work.bottom - work.top).max(400);
+
+        let [x, y, w, h] = match saved_rect {
+            Some([sx, sy, sw, sh])
+                if sw >= 400
+                    && sh >= 140
+                    && (sw < work_w - 4 || sh < work_h - 4) =>
+            {
+                let cw = sw.clamp(400, work_w);
+                let ch = sh.clamp(140, work_h);
+                let cx = sx.clamp(work.left, (work.right - cw).max(work.left));
+                let cy = sy.clamp(work.top, (work.bottom - ch).max(work.top));
+                [cx, cy, cw, ch]
+            }
+            _ => {
+                let cw = 1200.min((work_w as f32 * 0.88) as i32).max(400);
+                let ch = 780.min((work_h as f32 * 0.88) as i32).max(140);
+                let cx = work.left + (work_w - cw) / 2;
+                let cy = work.top + (work_h - ch) / 2;
+                [cx, cy, cw, ch]
+            }
+        };
+
+        let _ = SetWindowPos(
+            hwnd as _,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_window_to_rect(_hwnd: isize, _saved_rect: Option<[i32; 4]>) {}
+
+/// Restores a window (including from minimized or hidden-to-tray state) and brings it to the
+/// foreground reliably on Windows, even when invoked from a `WS_EX_NOACTIVATE` overlay thread.
+#[cfg(target_os = "windows")]
+pub fn restore_and_focus_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    unsafe {
+        let target = hwnd as HWND;
+        if IsWindow(target) == 0 {
+            return;
+        }
+        if IsWindowVisible(target) == 0 {
+            let _ = ShowWindow(target, SW_SHOW);
+        }
+        if IsIconic(target) != 0 {
+            let _ = ShowWindow(target, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(target, SW_SHOW);
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
+        let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+        let attach_tgt = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+        if attach_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 1);
+        }
+        if attach_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, 1);
+        }
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attach_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attach_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_and_focus_window(_hwnd: isize) {}

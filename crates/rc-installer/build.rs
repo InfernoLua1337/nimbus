@@ -68,11 +68,18 @@ fn main() {
         if Path::new(&ico).exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(ico.to_str().unwrap_or("../rc-app/assets/logo.ico"));
-            res.set("ProductName", "Rustsound Setup");
+            res.set("ProductName", "Nimbus Setup");
             res.set(
                 "FileDescription",
-                "Rustsound — Native SoundCloud Client Installer",
+                "Nimbus — Native SoundCloud Desktop Client Installer",
             );
+            res.set("CompanyName", "Nimbus");
+            res.set(
+                "LegalCopyright",
+                "Copyright (C) 2026 Nimbus Contributors (GPL-3.0-only)",
+            );
+            res.set("OriginalFilename", "Nimbus-Setup.exe");
+            res.set("InternalName", "nimbus-setup");
             let _ = res.compile();
         }
     }

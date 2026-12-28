@@ -1,25 +1,23 @@
 use crate::i18n::loc;
 use crate::net_draft::NetConfigDraft;
-use crate::prefs::{
-    AppPrefs, FeedDurationFilter, LibraryTab, NavPage, TrackSortMode, WhisperUiProgress,
-};
-use crate::{UiWakeSlot, wake_ui};
-use parking_lot::Mutex;
+use crate::prefs::{AppPrefs, FeedDurationFilter, LibraryTab, NavPage, TrackSortMode};
+use crate::{UiWakeFn, UiWakeSlot, wake_ui};
 use rc_audio::AudioEngine;
 use rc_core::{
-    ArtistPage, FeedItem, FileOperationReport, HomeShelf, LocalPlaylist, OfflineTrackEntry, Paged,
-    Playlist, PlaylistImportReport, ResolvedEntity, SearchResults, SocialKind, SocialOverview,
-    SoundCloudApi, Track, TrackComment, TrackLyrics, UserProfile,
+    ArtistPage, ContentBlocklist, FeedItem, FileOperationReport, FriendActivityItem,
+    FriendPresence, HiddenChannel, HomeShelf, JamClient, JamConnectionStatus, JamEventKind,
+    JamIncoming, JamRoomState, JamTrack, LocalPlaylist, MutationError, MutationErrorKind,
+    OfflineTrackEntry, Paged, Playlist, PlaylistImportReport, PresencePayload, ResolvedEntity,
+    SearchResults, SocialKind, SocialOverview, SoundCloudApi, Track, TrackComment, TrackLyrics,
+    UserProfile, classify_mutation_error, normalize_block_tag,
 };
 use rc_net::{DiagnosticReport, PersistedStrategyEntry, QuickSelftestResult};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-
-const CHALLENGE_ERR_SENTINEL: &str = "__SC_CHALLENGE__";
 
 #[derive(Debug, Clone)]
 pub enum AuthPhase {
@@ -41,9 +39,78 @@ pub struct CoreNavSnapshot {
     pub playlist_urn: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastKind {
+    #[default]
+    Info,
+    Success,
+    Error,
+    Save,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChallengeAction {
+    LikeTrack {
+        track: Track,
+        like: bool,
+    },
+    CreatePlaylist {
+        title: String,
+        tracks: Vec<Track>,
+        track_ids: Vec<u64>,
+        public: bool,
+    },
+    AddTrackToPlaylist {
+        playlist_id: u64,
+        playlist_title: String,
+        track: Option<Track>,
+        track_id: u64,
+    },
+    DeletePlaylist {
+        playlist_id: u64,
+        playlist_title: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityChallengePrompt {
+    pub title: String,
+    pub message: String,
+    pub challenge_url: Option<String>,
+    pub open_url: String,
+    pub action: ChallengeAction,
+    pub busy: bool,
+}
+
+impl SecurityChallengePrompt {
+    pub fn can_save_locally(&self) -> bool {
+        match &self.action {
+            ChallengeAction::LikeTrack { like: true, .. } => true,
+            ChallengeAction::CreatePlaylist { .. } => true,
+            ChallengeAction::AddTrackToPlaylist { track: Some(_), .. } => true,
+            _ => false,
+        }
+    }
+}
+
+fn safe_soundcloud_url(raw: Option<&str>) -> String {
+    if let Some(u) = raw.map(str::trim)
+        && (u.starts_with("https://soundcloud.com/")
+            || u == "https://soundcloud.com"
+            || u.starts_with("https://secure.soundcloud.com/")
+            || u == "https://secure.soundcloud.com")
+    {
+        return u.to_string();
+    }
+    "https://soundcloud.com/".to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct CoreToast {
+    pub seq: u64,
     pub text: String,
+    pub is_error: bool,
+    pub kind: ToastKind,
     pub created: Instant,
 }
 
@@ -78,8 +145,10 @@ enum CoreMsg {
     LoginResult(u64, u64, Result<UserProfile, String>),
     BrowserLaunchFailed,
     HomeLoaded(Result<Vec<HomeShelf>, String>),
+    HomePlaylistLoaded(String, u64, Option<Playlist>),
     StreamLoaded(bool, Result<Paged<FeedItem>, String>),
     LikesLoaded(bool, Result<Paged<Track>, String>),
+    RepostArchive(u64, Result<Vec<Track>, String>),
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
     HistoryLoaded(Result<Vec<Track>, String>),
     SearchLoaded(String, Result<SearchResults, String>),
@@ -87,17 +156,21 @@ enum CoreMsg {
     ResolvedUrlLoaded(Result<ResolvedEntity, String>),
     ArtistLoaded(u64, Result<ArtistPage, String>),
     PlaylistFullLoaded(u64, Result<Playlist, String>),
-    SocialUpdated(u64, SocialKind, u64, bool, Option<(usize, Track)>, Result<(), String>),
+    SocialUpdated(u64, SocialKind, u64, bool, Option<(usize, Track)>, Result<(), MutationError>),
     LocalTracksLoaded(u64, Vec<Track>, bool),
     OfflineListLoaded(Vec<OfflineTrackEntry>),
-    PlaylistMutated(Result<Playlist, String>, String),
-    PlaylistDeleted(u64, Result<(), String>),
+    PlaylistMutated(Result<Playlist, MutationError>, String, Option<ChallengeAction>),
+    PlaylistDeleted(u64, String, Result<(), MutationError>),
+    ChallengeSolved(Result<(), String>),
     CommentPosted(u64, Result<TrackComment, String>),
     SocialLoaded(Result<SocialOverview, String>),
-    FriendActivityLoaded(u64, Result<Vec<Track>, String>),
+    FriendActivityLoaded(u64, Result<Vec<FriendActivityItem>, String>),
+    ResolvedPlayTrack(Result<(Track, Option<f64>, bool), String>),
+    ResolvedJamTrack(u64, Result<Track, String>),
     ReelsLoaded(bool, Result<Vec<Track>, String>),
     WaveformLoaded(u64, Option<Vec<f32>>),
     CommentsLoaded(u64, Option<Vec<TrackComment>>),
+    RelatedLoaded(u64, u64, u64, Result<Vec<Track>, String>),
     LyricsLoaded(u64, u64, TrackLyrics),
     DiagnosticsDone(DiagnosticReport),
     SelftestDone(QuickSelftestResult),
@@ -121,6 +194,8 @@ pub struct CoreHub {
     pub rt: Handle,
     pub api: Arc<SoundCloudApi>,
     wake_slot: UiWakeSlot,
+    island_wake_slot: UiWakeSlot,
+    island_version: Arc<AtomicU64>,
     inbox: CoreTx<CoreMsg>,
     inbox_rx: std::sync::mpsc::Receiver<CoreMsg>,
     inbox_pending: Arc<AtomicUsize>,
@@ -149,7 +224,7 @@ pub struct CoreHub {
     navigation_epoch: u64,
     pub current_track_detail: Option<Arc<Track>>,
     pub current_artist: Option<Arc<ArtistPage>>,
-    current_artist_id: Option<u64>,
+    pub current_artist_id: Option<u64>,
     pub current_playlist: Option<Arc<Playlist>>,
     current_playlist_target: Option<(u64, Option<String>)>,
 
@@ -165,17 +240,26 @@ pub struct CoreHub {
     // Library & Playlists domain
     pub home_shelves: Vec<HomeShelf>,
     pub home_error: Option<String>,
+    home_playlist_epoch: u64,
+    home_playlist_requests: HashSet<String>,
+    home_playlist_pending: usize,
     pub stream_items: Vec<FeedItem>,
     pub stream_next_href: Option<String>,
     pub likes: Vec<Track>,
     likes_revision: u64,
     likes_filter_cache: Option<(u64, String, TrackSortMode, Arc<Vec<Track>>)>,
     pub likes_next_href: Option<String>,
+    likes_sync_task: Option<tokio::task::AbortHandle>,
     pub liked_ids: HashSet<u64>,
     pub followed_ids: HashSet<u64>,
     pub reposted_ids: HashSet<u64>,
+    pub archive_open: bool,
+    pub archive_loading: bool,
+    pub archive: Option<Vec<Track>>,
     social_pending: HashSet<(SocialKind, u64)>,
     pub last_failed_like: Option<(Track, bool)>,
+    pub last_failed_like_at: Option<Instant>,
+    pub security_challenge: Option<SecurityChallengePrompt>,
     pub playlists: Vec<Playlist>,
     pub playlist_create_pending: bool,
     pub add_to_playlist_track: Option<Track>,
@@ -194,6 +278,7 @@ pub struct CoreHub {
     // Filters & Search domain
     pub feed_hide_reposts: bool,
     pub feed_dur_filter: FeedDurationFilter,
+    pub blocklist: ContentBlocklist,
     pub likes_filter_query: String,
     pub likes_sort: TrackSortMode,
     pub playlist_filter_query: String,
@@ -208,6 +293,27 @@ pub struct CoreHub {
     pub social: SocialOverview,
     pub selected_friend: Option<UserProfile>,
     pub friend_activity: Vec<Track>,
+    pub friend_activity_items: Vec<FriendActivityItem>,
+    pub jam_client: JamClient,
+    jam_rx: tokio::sync::mpsc::UnboundedReceiver<JamIncoming>,
+    pub jam_status: JamConnectionStatus,
+    pub jam_last_error: Option<String>,
+    pub jam_ping_ms: Option<u64>,
+    pub jam_server_offset_ms: i64,
+    pub live_friends: HashMap<u64, FriendPresence>,
+    pub jam_room: Option<JamRoomState>,
+    pub jam_code_input: String,
+    pub jam_server_url_draft: String,
+    pub jam_pending_remote_sync: Option<JamRoomState>,
+    pub jam_pending_hard_seek: bool,
+    pub jam_pending_host_queue_sync: bool,
+    pub jam_room_closed_notice: bool,
+    pub jam_last_seen_revision: u64,
+    pub jam_last_playback_epoch: u64,
+    pub jam_last_room_code: Option<String>,
+    pub pending_play_request: Option<(Track, Option<f64>, bool)>,
+    pub pending_jam_track: Option<(u64, Result<Track, String>)>,
+    jam_identified_user_id: Option<u64>,
     pub reels_tracks: Vec<Track>,
     pub reels_index: usize,
     pub waveforms: HashMap<u64, Vec<f32>>,
@@ -215,11 +321,19 @@ pub struct CoreHub {
     pub comments: HashMap<u64, Vec<TrackComment>>,
     comments_pending: HashSet<u64>,
     pub comment_draft: String,
+    pub related_tracks: HashMap<u64, Vec<Track>>,
+    related_pending: HashSet<u64>,
+    related_req_ids: HashMap<u64, u64>,
+    related_retry_after: HashMap<u64, Instant>,
+    related_fetch_seq: u64,
+    active_related_track_id: Option<u64>,
+    pub loading_related_for: Option<u64>,
     pub lyrics_track_id: u64,
     pub current_lyrics: Option<TrackLyrics>,
     pub lyrics_loading: bool,
+    lyrics_loaded_at: Option<Instant>,
     lyrics_fetch_id: u64,
-    pub lyrics_whisper_progress: Arc<Mutex<Option<WhisperUiProgress>>>,
+    lyrics_prefetched: HashSet<u64>,
 
     // Import domain
     pub import_playlist_url: String,
@@ -244,6 +358,7 @@ pub struct CoreHub {
     pub loading_reels: bool,
     pub prefs: AppPrefs,
     pub toasts: Vec<CoreToast>,
+    pub toast_seq: u64,
     last_audio_toast: Option<(String, Instant)>,
 }
 
@@ -261,6 +376,7 @@ impl CoreHub {
             };
         let net_draft = NetConfigDraft::from_config(&api.net().config());
         let recent_searches = api.storage().get_search_history(8);
+        let blocklist = api.storage().load_blocklist();
         let mut prefs: AppPrefs = api.storage().get_json("app_prefs_v1").unwrap_or_default();
         prefs.autostart_windows = crate::win_sys::is_windows_autostart_enabled();
 
@@ -300,10 +416,15 @@ impl CoreHub {
             AuthPhase::Required { error: None }
         };
 
+        let mut prefs = prefs;
+        let jam_url_init = prefs.effective_jam_server_url();
+        let (jam_client, jam_rx) = JamClient::spawn(&rt, jam_url_init.clone());
         let mut hub = Self {
             rt,
             api,
             wake_slot,
+            island_wake_slot: crate::new_wake_slot(),
+            island_version: Arc::new(AtomicU64::new(1)),
             inbox,
             inbox_rx,
             inbox_pending,
@@ -340,17 +461,26 @@ impl CoreHub {
             selftest_running: false,
             home_shelves: Vec::new(),
             home_error: None,
+            home_playlist_epoch: 0,
+            home_playlist_requests: HashSet::new(),
+            home_playlist_pending: 0,
             stream_items: Vec::new(),
             stream_next_href: None,
             likes: Vec::new(),
             likes_revision: 1,
             likes_filter_cache: None,
             likes_next_href: None,
+            likes_sync_task: None,
             liked_ids,
             followed_ids,
             reposted_ids,
+            archive_open: false,
+            archive_loading: false,
+            archive: None,
             social_pending: HashSet::new(),
             last_failed_like: None,
+            last_failed_like_at: None,
+            security_challenge: None,
             playlists: Vec::new(),
             playlist_create_pending: false,
             add_to_playlist_track: None,
@@ -367,6 +497,7 @@ impl CoreHub {
             local_scan: 0,
             feed_hide_reposts: false,
             feed_dur_filter: FeedDurationFilter::All,
+            blocklist,
             likes_filter_query: String::new(),
             likes_sort: TrackSortMode::Newest,
             playlist_filter_query: String::new(),
@@ -379,6 +510,27 @@ impl CoreHub {
             social: SocialOverview::default(),
             selected_friend: None,
             friend_activity: Vec::new(),
+            friend_activity_items: Vec::new(),
+            jam_client,
+            jam_rx,
+            jam_status: JamConnectionStatus::Disconnected,
+            jam_last_error: None,
+            jam_ping_ms: None,
+            jam_server_offset_ms: 0,
+            live_friends: HashMap::new(),
+            jam_room: None,
+            jam_code_input: String::new(),
+            jam_server_url_draft: jam_url_init,
+            jam_pending_remote_sync: None,
+            jam_pending_hard_seek: false,
+            jam_pending_host_queue_sync: false,
+            jam_room_closed_notice: false,
+            jam_last_seen_revision: 0,
+            jam_last_playback_epoch: 0,
+            jam_last_room_code: None,
+            pending_play_request: None,
+            pending_jam_track: None,
+            jam_identified_user_id: None,
             reels_tracks: Vec::new(),
             reels_index: 0,
             waveforms: HashMap::new(),
@@ -386,11 +538,19 @@ impl CoreHub {
             comments: HashMap::new(),
             comments_pending: HashSet::new(),
             comment_draft: String::new(),
+            related_tracks: HashMap::new(),
+            related_pending: HashSet::new(),
+            related_req_ids: HashMap::new(),
+            related_retry_after: HashMap::new(),
+            related_fetch_seq: 0,
+            active_related_track_id: None,
+            loading_related_for: None,
             lyrics_track_id: 0,
             current_lyrics: None,
             lyrics_loading: false,
+            lyrics_loaded_at: None,
             lyrics_fetch_id: 0,
-            lyrics_whisper_progress: Arc::new(Mutex::new(None)),
+            lyrics_prefetched: HashSet::new(),
             import_playlist_url: String::new(),
             import_running: false,
             import_error: None,
@@ -411,6 +571,7 @@ impl CoreHub {
             loading_reels: false,
             prefs,
             toasts: Vec::new(),
+            toast_seq: 0,
             last_audio_toast: None,
         };
 
@@ -432,15 +593,185 @@ impl CoreHub {
             + self.global_inbox_pending.load(Ordering::Relaxed)
     }
 
+    pub fn hide_channel(&mut self, user_id: u64, username: &str) {
+        if user_id == 0 {
+            return;
+        }
+        let clean_name = if username.trim().is_empty() {
+            format!("id {user_id}")
+        } else {
+            username.trim().to_string()
+        };
+        if let Err(err) = self.api.storage().hide_channel(user_id, &clean_name) {
+            tracing::warn!("hide_channel failed: {err}");
+        }
+        self.blocklist.hidden_channels.retain(|c| c.user_id != user_id);
+        self.blocklist.hidden_channels.insert(
+            0,
+            HiddenChannel {
+                user_id,
+                username: clean_name.clone(),
+            },
+        );
+        self.prune_blocked_cached_items();
+        self.push_toast(format!(
+            "{} «{}»",
+            loc("Hidden channel", "Канал скрыт"),
+            clean_name
+        ));
+    }
+
+    pub fn unhide_channel(&mut self, user_id: u64) {
+        if let Err(err) = self.api.storage().unhide_channel(user_id) {
+            tracing::warn!("unhide_channel failed: {err}");
+        }
+        self.blocklist.hidden_channels.retain(|c| c.user_id != user_id);
+    }
+
+    pub fn toggle_blocked_tag(&mut self, tag: &str) {
+        let norm = normalize_block_tag(tag);
+        if norm.is_empty() {
+            return;
+        }
+        let currently = self.blocklist.blocked_tags.iter().any(|t| t == &norm);
+        if let Err(err) = self.api.storage().set_blocked_tag(&norm, !currently) {
+            tracing::warn!("set_blocked_tag failed: {err}");
+        }
+        if currently {
+            self.blocklist.blocked_tags.retain(|t| t != &norm);
+        } else {
+            self.blocklist.blocked_tags.push(norm);
+            self.prune_blocked_cached_items();
+        }
+    }
+
+    pub fn add_blocked_tag(&mut self, tag: &str) {
+        let norm = normalize_block_tag(tag);
+        if norm.is_empty() {
+            return;
+        }
+        if self.blocklist.blocked_tags.iter().any(|t| t == &norm) {
+            return;
+        }
+        if let Err(err) = self.api.storage().set_blocked_tag(&norm, true) {
+            tracing::warn!("add_blocked_tag failed: {err}");
+        }
+        self.blocklist.blocked_tags.push(norm);
+        self.prune_blocked_cached_items();
+    }
+
+    pub fn remove_blocked_tag(&mut self, tag: &str) {
+        let norm = normalize_block_tag(tag);
+        if norm.is_empty() {
+            return;
+        }
+        if let Err(err) = self.api.storage().set_blocked_tag(&norm, false) {
+            tracing::warn!("remove_blocked_tag failed: {err}");
+        }
+        self.blocklist.blocked_tags.retain(|t| t != &norm);
+    }
+
+    fn prune_blocked_cached_items(&mut self) {
+        let bl = &self.blocklist;
+        self.stream_items.retain(|i| !bl.is_track_blocked(&i.track));
+        for list in self.related_tracks.values_mut() {
+            list.retain(|t| !bl.is_track_blocked(t));
+        }
+    }
+
+    /// Registers a dedicated wake callback for the background Dynamic Island sync loop.
+    /// Fires whenever track lyrics, liked state, failed-like retry state, or relevant prefs change,
+    /// even when the main window is hidden or minimized.
+    pub fn set_island_wake(&mut self, cb: UiWakeFn) {
+        *self.island_wake_slot.lock() = Some(cb);
+    }
+
+    /// Clears the registered Dynamic Island wake callback.
+    pub fn clear_island_wake(&mut self) {
+        *self.island_wake_slot.lock() = None;
+    }
+
+    /// Returns a shareable handle to the Dynamic Island wake slot.
+    pub fn wake_slot(&self) -> UiWakeSlot {
+        self.wake_slot.clone()
+    }
+
+    pub fn island_wake_slot(&self) -> UiWakeSlot {
+        self.island_wake_slot.clone()
+    }
+
+    /// Monotonic counter bumped whenever Dynamic Island-relevant state changes in `CoreHub`.
+    pub fn island_version(&self) -> u64 {
+        self.island_version.load(Ordering::Acquire)
+    }
+
+    /// Returns a lock-free handle to the Dynamic Island state version counter.
+    pub fn island_version_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.island_version)
+    }
+
+    fn notify_island(&self) {
+        self.island_version.fetch_add(1, Ordering::Release);
+        wake_ui(&self.island_wake_slot);
+    }
+
+    /// Read-only helper returning the active synced lyric line for `track_id` at `pos_secs`.
+    /// Returns `None` during intros, instrumental breaks, or when lyrics are unavailable/mismatched.
+    pub fn current_lyric_line(&self, track_id: u64, pos_secs: f32) -> Option<String> {
+        if track_id == 0 || !pos_secs.is_finite() || self.lyrics_track_id != track_id {
+            return None;
+        }
+        let lyr = self.current_lyrics.as_ref()?;
+        if lyr.track_id != track_id || !lyr.found || lyr.instrumental || lyr.synced.is_empty() {
+            return None;
+        }
+        let est_duration = lyr.synced.last().map(|l| l.time_secs + 6.0).unwrap_or(0.0);
+        let pos = (pos_secs as f64).max(0.0);
+        match lyr.playback_cursor(pos, est_duration)? {
+            rc_core::LyricCursor::ActiveLine { idx, .. } => lyr
+                .synced
+                .get(idx)
+                .map(|l| l.text.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+
     pub fn push_toast(&mut self, msg: impl Into<String>) {
+        let text = msg.into();
+        let lower = text.to_lowercase();
+        let is_error = lower.contains("ошибка")
+            || lower.contains("не удалось")
+            || lower.contains("таймаут")
+            || lower.contains("audio:")
+            || lower.contains("error");
+        let kind = if is_error {
+            ToastKind::Error
+        } else {
+            ToastKind::Info
+        };
+        self.push_toast_with_kind(kind, text);
+    }
+
+    pub fn push_toast_with_kind(&mut self, kind: ToastKind, msg: impl Into<String>) {
+        let text = msg.into();
+        let is_error = kind == ToastKind::Error;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toasts.push(CoreToast {
-            text: msg.into(),
+            seq: self.toast_seq,
+            text,
+            is_error,
+            kind,
             created: Instant::now(),
         });
         if self.toasts.len() > 5 {
             self.toasts.remove(0);
         }
         wake_ui(&self.wake_slot);
+    }
+
+    pub fn push_error_toast(&mut self, msg: impl Into<String>) {
+        self.push_toast_with_kind(ToastKind::Error, msg);
     }
 
     pub fn push_dedup_audio_toast(&mut self, msg: impl Into<String>) {
@@ -462,6 +793,7 @@ impl CoreHub {
         self.rt.spawn_blocking(move || {
             let _ = storage.set_json("app_prefs_v1", &prefs);
         });
+        self.notify_island();
     }
 
     /// Drains pending messages within a strict 2ms / 64-message UI frame budget.
@@ -473,6 +805,13 @@ impl CoreHub {
         const BUDGET: Duration = Duration::from_millis(2);
 
         self.toasts.retain(|t| t.created.elapsed() < Duration::from_secs(4));
+        if let Some(at) = self.last_failed_like_at
+            && at.elapsed() >= Duration::from_secs(6)
+        {
+            self.last_failed_like = None;
+            self.last_failed_like_at = None;
+            self.notify_island();
+        }
 
         if let Some(due) = self.pending_session_reverify_at
             && Instant::now() >= due
@@ -511,6 +850,9 @@ impl CoreHub {
         if processed >= MAX_MSGS || start.elapsed() >= BUDGET {
             more = self.pending_inbox_depth() > 0;
         }
+        if self.poll_jam() {
+            more = true;
+        }
         more
     }
 
@@ -529,6 +871,7 @@ impl CoreHub {
                 let need_load = self.home_shelves.is_empty();
                 self.auth = AuthPhase::Authenticated(prof);
                 self.refresh_account_ids();
+                self.sync_jam_identity();
                 if need_load {
                     self.refresh_initial_library();
                 }
@@ -588,6 +931,7 @@ impl CoreHub {
                 self.push_toast(format!("Вход выполнен: {}", prof.display_name()));
                 self.auth = AuthPhase::Authenticated(prof);
                 self.refresh_account_ids();
+                self.sync_jam_identity();
                 self.refresh_initial_library();
             }
             CoreMsg::LoginResult(_, _, Err(e)) => {
@@ -602,6 +946,9 @@ impl CoreHub {
                     Ok(shelves) => {
                         self.home_error = None;
                         self.home_shelves = shelves;
+                        self.home_playlist_epoch = self.home_playlist_epoch.wrapping_add(1);
+                        self.home_playlist_requests.clear();
+                        self.home_playlist_pending = 0;
                     }
                     Err(e) => {
                         self.home_error = Some(e.clone());
@@ -609,20 +956,49 @@ impl CoreHub {
                     }
                 }
             }
+            CoreMsg::HomePlaylistLoaded(key, epoch, result) => {
+                self.home_playlist_pending = self.home_playlist_pending.saturating_sub(1);
+                if epoch == self.home_playlist_epoch
+                    && let Some(details) = result
+                {
+                    let resolved_art = details.best_artwork_url();
+                    let resolved_count = details.track_count.max(details.tracks.len() as u64);
+                    for playlist in self.home_shelves.iter_mut().flat_map(|s| &mut s.playlists) {
+                        if Self::home_playlist_key(playlist) == key {
+                            if playlist.artwork_url.as_deref().is_none_or(str::is_empty)
+                                && let Some(ref art) = resolved_art
+                            {
+                                playlist.artwork_url = Some(art.clone());
+                            }
+                            if playlist.track_count == 0 && resolved_count > 0 {
+                                playlist.track_count = resolved_count;
+                            }
+                            if playlist.tracks.is_empty() && !details.tracks.is_empty() {
+                                playlist.tracks = details.tracks.clone();
+                            }
+                        }
+                    }
+                }
+            }
             CoreMsg::StreamLoaded(append, res) => {
                 self.loading_stream = false;
                 if let Ok(paged) = res {
                     self.stream_next_href = paged.next_href;
+                    let filtered: Vec<FeedItem> = paged
+                        .items
+                        .into_iter()
+                        .filter(|i| !self.blocklist.is_track_blocked(&i.track))
+                        .collect();
                     if append {
                         let existing: HashSet<u64> =
                             self.stream_items.iter().map(|i| i.track.id).collect();
-                        for item in paged.items {
+                        for item in filtered {
                             if !existing.contains(&item.track.id) {
                                 self.stream_items.push(item);
                             }
                         }
                     } else {
-                        self.stream_items = paged.items;
+                        self.stream_items = filtered;
                     }
                 }
             }
@@ -654,8 +1030,19 @@ impl CoreHub {
                             self.likes = paged.items;
                         }
                         self.likes_revision = self.likes_revision.wrapping_add(1);
+                        self.notify_island();
                     }
                     Err(err) => self.push_toast(format!("Не удалось загрузить лайки: {err}")),
+                }
+            }
+            CoreMsg::RepostArchive(account_id, res) => {
+                if self.api.current_profile().map(|p| p.id) != Some(account_id) {
+                    return;
+                }
+                self.archive_loading = false;
+                match res {
+                    Ok(list) => self.archive = Some(list),
+                    Err(err) => self.push_toast(err),
                 }
             }
             CoreMsg::PlaylistsLoaded(res) => {
@@ -738,10 +1125,12 @@ impl CoreHub {
                             && self.last_failed_like.as_ref().is_some_and(|(t, _)| t.id == id)
                         {
                             self.last_failed_like = None;
+                            self.last_failed_like_at = None;
                         }
                     }
                     Err(error) => {
                         self.set_social_ui(kind, id, !desired);
+                        let mut failed_like_track: Option<Track> = None;
                         if kind == SocialKind::Like {
                             let retry_t = if let Some((idx, track)) = removed {
                                 let c = track.clone();
@@ -757,14 +1146,76 @@ impl CoreHub {
                                 found
                             };
                             if let Some(tr) = retry_t {
+                                failed_like_track = Some(tr.clone());
                                 self.last_failed_like = Some((tr, desired));
+                                self.last_failed_like_at = Some(Instant::now());
                             }
                             self.likes_revision = self.likes_revision.wrapping_add(1);
                         }
-                        if error != CHALLENGE_ERR_SENTINEL {
-                            self.push_toast(error);
+                        let kind_label = match kind {
+                            SocialKind::Like => "like",
+                            SocialKind::Follow => "follow",
+                            SocialKind::Repost => "repost",
+                        };
+                        tracing::warn!(
+                            kind = kind_label,
+                            id,
+                            error_kind = ?error.kind,
+                            status = ?error.status,
+                            message = %error.message,
+                            "social mutation failed"
+                        );
+                        if kind == SocialKind::Like {
+                            let short_title: String = failed_like_track
+                                .as_ref()
+                                .map(|t| t.title.chars().take(32).collect())
+                                .unwrap_or_else(|| "трек".to_string());
+                            let op_label = if desired {
+                                format!("лайк «{short_title}»")
+                            } else {
+                                format!("снятие лайка «{short_title}»")
+                            };
+                            let msg = error.display_ru(&op_label);
+                            self.push_error_toast(msg);
+                            if error.kind == MutationErrorKind::Captcha
+                                && let Some(tr) = failed_like_track
+                            {
+                                let open_url =
+                                    safe_soundcloud_url(tr.permalink_url.as_deref());
+                                self.security_challenge = Some(SecurityChallengePrompt {
+                                    title: loc(
+                                        "SoundCloud verification required",
+                                        "Требуется проверка SoundCloud",
+                                    )
+                                    .to_string(),
+                                    message: format!(
+                                        "SoundCloud запросил проверку безопасности при операции «{op_label}». Можно пройти проверку в видимом окне, открыть трек в браузере или сохранить его в локальный плейлист."
+                                    ),
+                                    challenge_url: error.challenge_url.clone(),
+                                    open_url,
+                                    action: ChallengeAction::LikeTrack {
+                                        track: tr,
+                                        like: desired,
+                                    },
+                                    busy: false,
+                                });
+                            }
+                        } else {
+                            let action = match kind {
+                                SocialKind::Follow => {
+                                    if desired { "подписка" } else { "отписка" }
+                                }
+                                SocialKind::Repost => {
+                                    if desired { "репост" } else { "снятие репоста" }
+                                }
+                                SocialKind::Like => "лайк",
+                            };
+                            self.push_error_toast(error.display_ru(action));
                         }
                     }
+                }
+                if kind == SocialKind::Like {
+                    self.notify_island();
                 }
             }
             CoreMsg::LocalTracksLoaded(id, tracks, notify) => {
@@ -781,7 +1232,7 @@ impl CoreHub {
                 self.offline_queue_arc = Arc::new(entries.iter().map(|e| e.track.clone()).collect());
                 self.offline = entries;
             }
-            CoreMsg::PlaylistMutated(res, ok_msg) => {
+            CoreMsg::PlaylistMutated(res, ok_msg, pending_action) => {
                 self.playlist_create_pending = false;
                 match res {
                     Ok(pl) => {
@@ -793,11 +1244,62 @@ impl CoreHub {
                         }
                         self.load_playlists();
                     }
-                    Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
-                    Err(e) => self.push_toast(format!("Ошибка плейлиста: {e}")),
+                    Err(error) => {
+                        let op_label = match &pending_action {
+                            Some(ChallengeAction::CreatePlaylist { title, .. }) => {
+                                format!("создание плейлиста «{title}»")
+                            }
+                            Some(ChallengeAction::AddTrackToPlaylist {
+                                playlist_title, ..
+                            }) => format!("добавление в плейлист «{playlist_title}»"),
+                            _ => "изменение плейлиста".to_string(),
+                        };
+                        tracing::warn!(
+                            error_kind = ?error.kind,
+                            status = ?error.status,
+                            message = %error.message,
+                            "playlist mutation failed"
+                        );
+                        self.push_error_toast(error.display_ru(&op_label));
+                        if error.kind == MutationErrorKind::Captcha
+                            && let Some(action) = pending_action
+                        {
+                            let raw_url = match &action {
+                                ChallengeAction::AddTrackToPlaylist {
+                                    playlist_id,
+                                    track,
+                                    ..
+                                } => self
+                                    .playlists
+                                    .iter()
+                                    .find(|p| p.id == *playlist_id)
+                                    .and_then(|p| p.permalink_url.as_deref())
+                                    .or_else(|| {
+                                        track.as_ref().and_then(|t| t.permalink_url.as_deref())
+                                    }),
+                                _ => None,
+                            };
+                            let open_url = safe_soundcloud_url(raw_url);
+                            self.add_to_playlist_track = None;
+                            self.security_challenge = Some(SecurityChallengePrompt {
+                                title: loc(
+                                    "SoundCloud verification required",
+                                    "Требуется проверка SoundCloud",
+                                )
+                                .to_string(),
+                                message: format!(
+                                    "SoundCloud запросил проверку безопасности при операции «{op_label}». Можно пройти проверку в видимом окне, открыть страницу в браузере или сохранить локально."
+                                ),
+                                challenge_url: error.challenge_url.clone(),
+                                open_url,
+                                action,
+                                busy: false,
+                            });
+                        }
+                    }
                 }
             }
-            CoreMsg::PlaylistDeleted(pid, res) => match res {
+            CoreMsg::PlaylistDeleted(pid, pl_title, res) => match res {
                 Ok(()) => {
                     self.playlists.retain(|p| p.id != pid);
                     if self.current_playlist.as_ref().is_some_and(|p| p.id == pid) {
@@ -806,7 +1308,59 @@ impl CoreHub {
                     }
                     self.push_toast(loc("Playlist deleted", "Плейлист удалён"));
                 }
-                Err(e) => self.push_toast(format!("Ошибка удаления: {e}")),
+                Err(error) => {
+                    let op_label = format!("удаление плейлиста «{pl_title}»");
+                    tracing::warn!(
+                        error_kind = ?error.kind,
+                        status = ?error.status,
+                        message = %error.message,
+                        "playlist delete failed"
+                    );
+                    self.push_error_toast(error.display_ru(&op_label));
+                    if error.kind == MutationErrorKind::Captcha {
+                        let open_url = safe_soundcloud_url(
+                            self.playlists
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .and_then(|p| p.permalink_url.as_deref()),
+                        );
+                        self.security_challenge = Some(SecurityChallengePrompt {
+                            title: loc(
+                                "SoundCloud verification required",
+                                "Требуется проверка SoundCloud",
+                            )
+                            .to_string(),
+                            message: format!(
+                                "SoundCloud запросил проверку безопасности при операции «{op_label}». Можно пройти проверку в видимом окне или открыть плейлист в браузере."
+                            ),
+                            challenge_url: error.challenge_url.clone(),
+                            open_url,
+                            action: ChallengeAction::DeletePlaylist {
+                                playlist_id: pid,
+                                playlist_title: pl_title,
+                            },
+                            busy: false,
+                        });
+                    }
+                }
+            },
+            CoreMsg::ChallengeSolved(res) => match res {
+                Ok(()) => {
+                    self.push_toast_with_kind(
+                        ToastKind::Success,
+                        loc(
+                            "Verification completed — retrying…",
+                            "Проверка пройдена — повторяем действие…",
+                        ),
+                    );
+                    self.retry_security_challenge_action();
+                }
+                Err(err) => {
+                    if let Some(prompt) = self.security_challenge.as_mut() {
+                        prompt.busy = false;
+                    }
+                    self.push_error_toast(err);
+                }
             },
             CoreMsg::CommentPosted(tid, res) => match res {
                 Ok(c) => {
@@ -824,15 +1378,32 @@ impl CoreHub {
                         self.followed_ids.insert(u.id);
                     }
                     self.social = soc;
+                    self.jam_update_friends();
                 }
             }
             CoreMsg::FriendActivityLoaded(uid, res) => {
                 if self.selected_friend.as_ref().is_some_and(|u| u.id == uid) {
                     self.loading_friend_activity = false;
-                    if let Ok(tracks) = res {
-                        self.friend_activity = tracks;
+                    if let Ok(items) = res {
+                        self.friend_activity = items.iter().map(|it| it.track.clone()).collect();
+                        self.friend_activity_items = items;
                     }
                 }
+            }
+            CoreMsg::ResolvedPlayTrack(res) => match res {
+                Ok(req) => {
+                    if !self.jam_is_guest() {
+                        self.pending_play_request = Some(req);
+                    }
+                }
+                Err(err) => {
+                    if !self.jam_is_guest() {
+                        self.push_error_toast(format!("Не удалось открыть трек: {err}"));
+                    }
+                }
+            },
+            CoreMsg::ResolvedJamTrack(track_id, res) => {
+                self.pending_jam_track = Some((track_id, res));
             }
             CoreMsg::ReelsLoaded(append, res) => {
                 self.loading_reels = false;
@@ -852,20 +1423,79 @@ impl CoreHub {
             }
             CoreMsg::WaveformLoaded(id, peaks) => {
                 self.waveforms_pending.remove(&id);
-                if let Some(p) = peaks {
-                    self.waveforms.insert(id, p);
+                if self.waveforms.len() >= 256 && !self.waveforms.contains_key(&id) {
+                    if let Some(&evict_id) = self.waveforms.keys().next() {
+                        self.waveforms.remove(&evict_id);
+                    }
                 }
+                // Cache empty vec on failure too so Feed never re-fetches broken waveforms every frame
+                self.waveforms.insert(id, peaks.unwrap_or_default());
             }
             CoreMsg::CommentsLoaded(id, list) => {
                 self.comments_pending.remove(&id);
-                if let Some(c) = list {
-                    self.comments.insert(id, c);
+                if self.comments.len() >= 64 && !self.comments.contains_key(&id) {
+                    if let Some(&evict_id) = self.comments.keys().next() {
+                        self.comments.remove(&evict_id);
+                    }
+                }
+                self.comments.insert(id, list.unwrap_or_default());
+            }
+            CoreMsg::RelatedLoaded(id, req_id, session_gen, res) => {
+                if session_gen != self.api.session_generation() {
+                    return;
+                }
+                if self.related_req_ids.get(&id) != Some(&req_id) {
+                    return;
+                }
+                self.related_req_ids.remove(&id);
+                self.related_pending.remove(&id);
+                if self.loading_related_for == Some(id) {
+                    self.loading_related_for = None;
+                }
+                match res {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        let tracks: Vec<Track> = tracks
+                            .into_iter()
+                            .filter(|t| !self.blocklist.is_track_blocked(t))
+                            .collect();
+                        self.related_retry_after.remove(&id);
+                        if self.related_tracks.len() >= 64 && !self.related_tracks.contains_key(&id) {
+                            let evict_id = self
+                                .related_tracks
+                                .keys()
+                                .copied()
+                                .find(|&k| k != id && Some(k) != self.active_related_track_id)
+                                .or_else(|| self.related_tracks.keys().copied().find(|&k| k != id));
+                            if let Some(evict_id) = evict_id {
+                                self.related_tracks.remove(&evict_id);
+                            }
+                        }
+                        self.related_tracks.insert(id, tracks);
+                    }
+                    other => {
+                        let is_err = other.is_err();
+                        let now = Instant::now();
+                        if self.related_retry_after.len() >= 128 {
+                            self.related_retry_after.retain(|_, &mut until| until > now);
+                            if self.related_retry_after.len() >= 128
+                                && let Some(&evict_id) = self.related_retry_after.keys().next()
+                            {
+                                self.related_retry_after.remove(&evict_id);
+                            }
+                        }
+                        // Never permanently poison `related_tracks` with an empty list on error/empty;
+                        // apply a cooldown so render loops don't hammer the API while still allowing retry.
+                        let delay = Duration::from_secs(if is_err { 15 } else { 60 });
+                        self.related_retry_after.insert(id, now + delay);
+                    }
                 }
             }
             CoreMsg::LyricsLoaded(tid, req, lyrics) => {
                 if tid == self.lyrics_track_id && req == self.lyrics_fetch_id {
                     self.lyrics_loading = false;
+                    self.lyrics_loaded_at = Some(Instant::now());
                     self.current_lyrics = Some(lyrics);
+                    self.notify_island();
                 }
             }
             CoreMsg::DiagnosticsDone(rep) => {
@@ -1116,12 +1746,21 @@ impl CoreHub {
         self.inbox_rx = rx;
         self.home_shelves.clear();
         self.home_error = None;
+        self.home_playlist_epoch = self.home_playlist_epoch.wrapping_add(1);
+        self.home_playlist_requests.clear();
+        self.home_playlist_pending = 0;
         self.stream_items.clear();
         self.stream_next_href = None;
         self.likes.clear();
         self.likes_next_href = None;
+        if let Some(t) = self.likes_sync_task.take() {
+            t.abort();
+        }
         self.likes_revision = self.likes_revision.wrapping_add(1);
         self.likes_filter_cache = None;
+        self.archive = None;
+        self.archive_loading = false;
+        self.archive_open = false;
         self.playlists.clear();
         self.playlist_create_pending = false;
         self.add_to_playlist_track = None;
@@ -1132,9 +1771,17 @@ impl CoreHub {
         self.reposted_ids.clear();
         self.social_pending.clear();
         self.last_failed_like = None;
+        self.last_failed_like_at = None;
+        self.security_challenge = None;
         self.social = SocialOverview::default();
         self.selected_friend = None;
         self.friend_activity.clear();
+        self.friend_activity_items.clear();
+        self.live_friends.clear();
+        self.clear_jam_local_state();
+        self.jam_identified_user_id = None;
+        self.jam_client.leave_room();
+        self.jam_client.clear_presence();
         self.reels_tracks.clear();
         self.reels_index = 0;
         self.waveforms.clear();
@@ -1142,9 +1789,18 @@ impl CoreHub {
         self.comments.clear();
         self.comments_pending.clear();
         self.comment_draft.clear();
+        self.related_tracks.clear();
+        self.related_pending.clear();
+        self.related_req_ids.clear();
+        self.related_retry_after.clear();
+        self.related_fetch_seq = self.related_fetch_seq.wrapping_add(1);
+        self.active_related_track_id = None;
+        self.loading_related_for = None;
         self.lyrics_track_id = 0;
         self.current_lyrics = None;
         self.lyrics_loading = false;
+        self.lyrics_loaded_at = None;
+        self.lyrics_prefetched.clear();
         self.search_results = SearchResults::default();
         self.live_search_results = SearchResults::default();
         self.recent_searches.clear();
@@ -1176,6 +1832,38 @@ impl CoreHub {
         self.live_search_seq = self.live_search_seq.wrapping_add(1);
         self.page = NavPage::Home;
         self.auth = AuthPhase::Required { error };
+        self.notify_island();
+    }
+
+    pub fn home_playlist_key(playlist: &Playlist) -> String {
+        playlist
+            .urn
+            .clone()
+            .unwrap_or_else(|| format!("playlist:{}", playlist.id))
+    }
+
+    pub fn request_home_playlist_details(&mut self, playlist: &Playlist) {
+        let local_art = playlist.best_artwork_url().is_some();
+        if self.loading_home
+            || self.home_playlist_pending >= 6
+            || (local_art && playlist.track_count > 0)
+        {
+            return;
+        }
+        let key = Self::home_playlist_key(playlist);
+        if !self.home_playlist_requests.insert(key.clone()) {
+            return;
+        }
+        self.home_playlist_pending += 1;
+        let epoch = self.home_playlist_epoch;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let id = playlist.id;
+        let urn = playlist.urn.clone();
+        self.rt.spawn(async move {
+            let result = api.get_playlist_full_ref(id, urn.as_deref()).await.ok();
+            inbox.send(CoreMsg::HomePlaylistLoaded(key, epoch, result));
+        });
     }
 
     // ---- Network Domain ----
@@ -1355,8 +2043,28 @@ impl CoreHub {
         }
     }
 
+    /// Steps back in navigation history, or returns directly to Home from another page.
+    /// Returns `true` when navigation changed, or `false` if already at Home with no back history.
+    pub fn navigate_back_or_home(&mut self) -> bool {
+        if self.can_go_back() {
+            self.go_back();
+            true
+        } else if self.page != NavPage::Home {
+            self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+            self.page = NavPage::Home;
+            self.nav_forward.clear();
+            if self.api.has_token() && self.home_shelves.is_empty() {
+                self.load_home();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn navigate_to(&mut self, page: NavPage) {
-        if self.page != page {
+        let was_different = self.page != page;
+        if was_different {
             self.push_nav_snapshot();
             self.page = page;
         }
@@ -1375,7 +2083,9 @@ impl CoreHub {
                 }
             }
             NavPage::Friends if self.social.followings.is_empty() => self.load_social(),
-            NavPage::Reels if self.reels_tracks.is_empty() => self.load_reels(false),
+            NavPage::Reels if was_different || self.reels_tracks.is_empty() => {
+                self.load_reels(false);
+            }
             _ => {}
         }
     }
@@ -1384,6 +2094,7 @@ impl CoreHub {
         let tid = track.id;
         self.request_waveform(&track);
         self.request_comments(tid);
+        self.ensure_related_for_track(&track);
         self.push_nav_snapshot();
         self.current_track_detail = Some(Arc::new(track));
         self.page = NavPage::TrackDetail;
@@ -1441,6 +2152,7 @@ impl CoreHub {
         self.liked_ids = self.api.account_social_ids(SocialKind::Like);
         self.followed_ids = self.api.account_social_ids(SocialKind::Follow);
         self.reposted_ids = self.api.account_social_ids(SocialKind::Repost);
+        self.notify_island();
     }
 
     pub fn refresh_initial_library(&mut self) {
@@ -1463,6 +2175,26 @@ impl CoreHub {
         });
     }
 
+    pub fn load_archive(&mut self) {
+        if self.archive_loading {
+            return;
+        }
+        let Some(profile) = self.api.current_profile() else {
+            return;
+        };
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.archive_loading = true;
+        self.rt.spawn(async move {
+            let result = api
+                .personal_reposts(profile.id)
+                .await
+                .map(|(tracks, _)| tracks)
+                .map_err(|_| "SoundCloud не вернул архив репостов. Проверь подключение и вход.".to_owned());
+            inbox.send(CoreMsg::RepostArchive(profile.id, result));
+        });
+    }
+
     pub fn load_stream(&mut self) {
         if self.loading_stream {
             return;
@@ -1479,6 +2211,25 @@ impl CoreHub {
         });
     }
 
+    pub fn load_more_stream(&mut self) {
+        if self.loading_stream {
+            return;
+        }
+        let Some(next) = self.stream_next_href.clone() else {
+            return;
+        };
+        self.loading_stream = true;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let res = api
+                .get_stream_feed_page(40, Some(&next))
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::StreamLoaded(true, res));
+        });
+    }
+
     pub fn load_likes(&mut self) {
         let Some(prof) = self.api.current_profile() else {
             return;
@@ -1486,15 +2237,106 @@ impl CoreHub {
         if self.loading_likes || prof.id == 0 {
             return;
         }
+        if let Some(prev) = self.likes_sync_task.take() {
+            prev.abort();
+        }
+        self.loading_likes = true;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let gen_id = api.session_generation();
+        let task = self.rt.spawn(async move {
+            const MAX_PAGES: usize = 80; // up to ~8,000 likes safely without runaway loops
+            let mut next_href: Option<String> = None;
+            let mut seen_hrefs: HashSet<String> = HashSet::new();
+
+            for page_idx in 0..MAX_PAGES {
+                if api.session_generation() != gen_id {
+                    break;
+                }
+                let is_append = page_idx > 0;
+                let mut page_res: Result<Paged<Track>, String> = Err("timeout".into());
+                for attempt in 0..3u32 {
+                    if api.session_generation() != gen_id {
+                        return;
+                    }
+                    let req = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        api.get_user_likes_page(prof.id, 100, next_href.as_deref()),
+                    )
+                    .await;
+                    match req {
+                        Ok(Ok(paged)) => {
+                            page_res = Ok(paged);
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            page_res = Err(msg.clone());
+                            // Gentle backoff on transient network / 429 rate-limit errors
+                            let backoff_ms = 1000u64 << attempt;
+                            if attempt < 2 && !msg.contains("401") && !msg.contains("Аккаунт изменился") {
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            page_res = Err("Таймаут загрузки лайков".into());
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(1200u64 << attempt)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                match page_res {
+                    Ok(paged) => {
+                        let next = paged.next_href.clone();
+                        inbox.send(CoreMsg::LikesLoaded(is_append, Ok(paged)));
+                        let Some(nh) = next else {
+                            break;
+                        };
+                        if !seen_hrefs.insert(nh.clone()) {
+                            break;
+                        }
+                        next_href = Some(nh);
+                        // Gentle inter-page pacing keeps CPU/network calm and avoids SoundCloud 429s
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                    }
+                    Err(e) => {
+                        // On page 0 report error; on later pages stop quietly and keep already-loaded likes!
+                        if !is_append {
+                            inbox.send(CoreMsg::LikesLoaded(false, Err(e)));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        self.likes_sync_task = Some(task.abort_handle());
+    }
+
+    pub fn load_more_likes(&mut self) {
+        let Some(prof) = self.api.current_profile() else {
+            return;
+        };
+        if self.loading_likes || prof.id == 0 {
+            return;
+        }
+        let Some(next) = self.likes_next_href.clone() else {
+            return;
+        };
         self.loading_likes = true;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
             let res = api
-                .get_user_likes_page(prof.id, 60, None)
+                .get_user_likes_page(prof.id, 60, Some(&next))
                 .await
                 .map_err(|e| e.to_string());
-            inbox.send(CoreMsg::LikesLoaded(false, res));
+            inbox.send(CoreMsg::LikesLoaded(true, res));
         });
     }
 
@@ -1550,9 +2392,415 @@ impl CoreHub {
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            let res = api.get_friend_activity(uid).await.map_err(|e| e.to_string());
+            let res = api
+                .get_friend_activity_feed(uid)
+                .await
+                .map_err(|e| e.to_string());
             inbox.send(CoreMsg::FriendActivityLoaded(uid, res));
         });
+    }
+
+    pub fn current_user_id(&self) -> Option<u64> {
+        match &self.auth {
+            AuthPhase::Authenticated(prof) => Some(prof.id),
+            _ => None,
+        }
+    }
+
+    /// Returns a known SoundCloud profile `permalink_url` for `user_id` without issuing network I/O.
+    pub fn user_permalink_url(&self, user_id: u64) -> Option<String> {
+        if user_id == 0 {
+            return None;
+        }
+        if let AuthPhase::Authenticated(ref prof) = self.auth
+            && prof.id == user_id
+            && let Some(ref url) = prof.permalink_url
+            && !url.trim().is_empty()
+        {
+            return Some(url.clone());
+        }
+        self.social
+            .mutual_friends
+            .iter()
+            .chain(self.social.followings.iter())
+            .chain(self.social.followers.iter())
+            .find(|u| u.id == user_id)
+            .and_then(|u| u.permalink_url.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    }
+
+    fn collect_friend_ids(&self) -> Vec<u64> {
+        let mut set: HashSet<u64> = self.followed_ids.iter().copied().collect();
+        for u in &self.social.mutual_friends {
+            set.insert(u.id);
+        }
+        for u in &self.social.followings {
+            set.insert(u.id);
+        }
+        for u in &self.social.followers {
+            set.insert(u.id);
+        }
+        if let Some(me) = self.current_user_id() {
+            set.remove(&me);
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn sync_jam_identity(&mut self) {
+        let AuthPhase::Authenticated(ref prof) = self.auth else {
+            return;
+        };
+        let friend_ids = self.collect_friend_ids();
+        self.jam_identified_user_id = Some(prof.id);
+        self.jam_client.identify(
+            prof.id,
+            prof.display_name().to_string(),
+            prof.avatar_hq(),
+            friend_ids,
+            self.prefs.share_listening_with_friends,
+        );
+    }
+
+    pub fn jam_update_friends(&self) {
+        if self.jam_identified_user_id.is_some() {
+            self.jam_client.update_friends(self.collect_friend_ids());
+        }
+    }
+
+    pub fn jam_apply_server_url(&mut self) {
+        let trimmed = self.jam_server_url_draft.trim();
+        let next = if trimmed.is_empty() {
+            self.prefs.jam_server_url_custom = false;
+            let def = rc_core::default_jam_ws_url();
+            self.jam_server_url_draft = def.clone();
+            def
+        } else {
+            self.prefs.jam_server_url_custom = true;
+            trimmed.to_string()
+        };
+        self.prefs.jam_server_url = next.clone();
+        self.save_prefs();
+        self.jam_client.set_server_url(next);
+        self.sync_jam_identity();
+        self.push_toast(loc(
+            "Nimbus Server URL updated",
+            "Адрес Nimbus Server обновлён",
+        ));
+    }
+
+    pub fn jam_set_share_listening(&mut self, share: bool) {
+        self.prefs.share_listening_with_friends = share;
+        self.save_prefs();
+        self.jam_client.set_share_presence(share);
+        if !share {
+            self.jam_client.clear_presence();
+        }
+    }
+
+    pub fn jam_is_host(&self) -> bool {
+        self.jam_room
+            .as_ref()
+            .is_some_and(|r| self.current_user_id() == Some(r.host_user_id))
+    }
+
+    pub fn jam_is_guest(&self) -> bool {
+        self.jam_room.is_some() && !self.jam_is_host()
+    }
+
+    pub fn jam_can_add_to_queue(&self) -> bool {
+        match self.jam_room {
+            Some(ref r) => self.jam_is_host() || r.guests_can_add_to_queue,
+            None => true,
+        }
+    }
+
+    pub fn jam_host_name(&self) -> String {
+        self.jam_room
+            .as_ref()
+            .and_then(|r| r.host_name().map(str::to_string))
+            .unwrap_or_else(|| loc("Host", "Хост").to_string())
+    }
+
+    fn clear_jam_local_state(&mut self) {
+        self.jam_room = None;
+        self.jam_pending_remote_sync = None;
+        self.jam_pending_hard_seek = false;
+        self.jam_pending_host_queue_sync = false;
+        self.jam_last_seen_revision = 0;
+        self.jam_last_playback_epoch = 0;
+        self.jam_last_room_code = None;
+        self.pending_jam_track = None;
+    }
+
+    pub fn jam_create_room(
+        &mut self,
+        track: Option<JamTrack>,
+        is_playing: bool,
+        position_ms: u64,
+        queue: Vec<JamTrack>,
+    ) {
+        if self.jam_identified_user_id.is_none() {
+            self.sync_jam_identity();
+        }
+        self.jam_client
+            .create_room(track, is_playing, position_ms, queue, true);
+    }
+
+    pub fn jam_join_room(&mut self, raw_code: &str) {
+        let code = raw_code.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            self.push_error_toast(loc("Enter a room code", "Введи код комнаты"));
+            return;
+        }
+        if self.jam_identified_user_id.is_none() {
+            self.sync_jam_identity();
+        }
+        self.jam_client.join_room(code);
+    }
+
+    pub fn jam_leave_room(&mut self) {
+        self.jam_client.leave_room();
+        self.clear_jam_local_state();
+        self.jam_room_closed_notice = true;
+    }
+
+    pub fn jam_end_room(&mut self) {
+        self.jam_client.end_room();
+        self.clear_jam_local_state();
+        self.jam_room_closed_notice = true;
+        self.push_toast(loc("You ended the Jam", "Вы завершили Jam"));
+    }
+
+    pub fn jam_toggle_guest_queue(&mut self) {
+        if let Some(ref room) = self.jam_room
+            && self.jam_is_host()
+        {
+            self.jam_client
+                .set_permissions(!room.guests_can_add_to_queue);
+        }
+    }
+
+    pub fn jam_add_track_to_queue(&mut self, track: &Track) {
+        if self.jam_room.is_some() {
+            self.jam_client.add_to_queue(JamTrack::from_track(track));
+        }
+    }
+
+    pub fn jam_play_next_track(&mut self, track: &Track) {
+        if self.jam_room.is_some() {
+            self.jam_client.play_next(JamTrack::from_track(track));
+        }
+    }
+
+    pub fn jam_send_presence(&self, payload: PresencePayload) {
+        if self.prefs.share_listening_with_friends {
+            self.jam_client.send_presence(payload);
+        }
+    }
+
+    pub fn resolve_jam_track(&self, track_id: u64, permalink_url: Option<String>) {
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let mut found: Option<Track> = None;
+            if track_id != 0
+                && let Ok(Some(t)) = api.get_track_by_id(track_id).await
+            {
+                found = Some(t);
+            }
+            if found.is_none()
+                && let Some(ref url) = permalink_url
+                && let Ok(ResolvedEntity::Track(t)) = api.resolve_url(url).await
+            {
+                found = Some(t);
+            }
+            let res = found.ok_or_else(|| "Трек недоступен в SoundCloud".to_string());
+            inbox.send(CoreMsg::ResolvedJamTrack(track_id, res));
+        });
+    }
+
+    pub fn resolve_and_play_track(
+        &mut self,
+        track_id: Option<u64>,
+        permalink_url: Option<String>,
+        seek_secs: Option<f64>,
+        should_play: bool,
+    ) {
+        if self.jam_is_guest() {
+            self.push_toast(loc(
+                "Playback is controlled by the host — leave Jam to play your own track",
+                "Воспроизведением управляет хост — выйдите из Jam, чтобы включить свой трек",
+            ));
+            return;
+        }
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let mut found: Option<Track> = None;
+            if let Some(id) = track_id
+                && id != 0
+                && let Ok(Some(t)) = api.get_track_by_id(id).await
+            {
+                found = Some(t);
+            }
+            if found.is_none()
+                && let Some(ref url) = permalink_url
+                && let Ok(ResolvedEntity::Track(t)) = api.resolve_url(url).await
+            {
+                found = Some(t);
+            }
+            let res = found
+                .map(|t| (t, seek_secs, should_play))
+                .ok_or_else(|| "Трек недоступен в SoundCloud".to_string());
+            inbox.send(CoreMsg::ResolvedPlayTrack(res));
+        });
+    }
+
+    fn poll_jam(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(evt) = self.jam_rx.try_recv() {
+            any = true;
+            match evt {
+                JamIncoming::StatusChanged { status, error } => {
+                    let prev = self.jam_status;
+                    self.jam_status = status;
+                    self.jam_last_error = error;
+                    if status == JamConnectionStatus::Disconnected {
+                        self.live_friends.clear();
+                        self.jam_ping_ms = None;
+                    } else if status == JamConnectionStatus::Connected
+                        && prev != JamConnectionStatus::Connected
+                        && self.jam_room.is_some()
+                    {
+                        // Immediately request fresh authoritative snapshot after reconnect.
+                        self.jam_client.request_snapshot();
+                        self.jam_pending_hard_seek = true;
+                    }
+                }
+                JamIncoming::FriendsSnapshot(list) => {
+                    self.live_friends.clear();
+                    for p in list {
+                        self.live_friends.insert(p.sc_user_id, p);
+                    }
+                }
+                JamIncoming::FriendPresenceChanged(p) => {
+                    self.live_friends.insert(p.sc_user_id, p);
+                }
+                JamIncoming::FriendPresenceRemoved(uid) => {
+                    self.live_friends.remove(&uid);
+                }
+                JamIncoming::RoomState(room) => {
+                    let same_room = self.jam_last_room_code.as_deref() == Some(room.code.as_str());
+                    // Ignore stale out-of-order snapshots for the same room.
+                    if same_room
+                        && room.revision > 0
+                        && self.jam_last_seen_revision > 0
+                        && room.revision < self.jam_last_seen_revision
+                    {
+                        continue;
+                    }
+                    let prev_tid = self
+                        .jam_room
+                        .as_ref()
+                        .and_then(|r| r.current_track.as_ref().map(|t| t.id));
+                    let next_tid = room.current_track.as_ref().map(|t| t.id);
+                    let prev_playing = self.jam_room.as_ref().map(|r| r.is_playing);
+                    let prev_queue = self.jam_room.as_ref().map(|r| &r.queue);
+                    let queue_changed = prev_queue != Some(&room.queue);
+
+                    let major_playback_change = !same_room
+                        || room.playback_epoch != self.jam_last_playback_epoch
+                        || prev_tid != next_tid
+                        || prev_playing != Some(room.is_playing);
+
+                    self.jam_last_room_code = Some(room.code.clone());
+                    self.jam_last_seen_revision = room.revision;
+                    self.jam_last_playback_epoch = room.playback_epoch;
+
+                    let is_host = self.current_user_id() == Some(room.host_user_id);
+                    if !is_host {
+                        if major_playback_change {
+                            self.jam_pending_hard_seek = true;
+                        }
+                        self.jam_pending_remote_sync = Some(room.clone());
+                    } else if queue_changed || !same_room {
+                        self.jam_pending_host_queue_sync = true;
+                    }
+                    self.jam_room = Some(room);
+                }
+                JamIncoming::RoomEvent {
+                    kind,
+                    username,
+                    detail,
+                    ..
+                } => {
+                    let msg = match kind {
+                        JamEventKind::MemberJoined => {
+                            format!("Jam: {username} зашёл в комнату")
+                        }
+                        JamEventKind::MemberLeft => {
+                            format!("Jam: {username} вышел из комнаты")
+                        }
+                        JamEventKind::TrackAdded => {
+                            let tr = detail.as_deref().unwrap_or("трек");
+                            format!("Jam: {username} добавил «{tr}»")
+                        }
+                        JamEventKind::TrackPlayNext => {
+                            let tr = detail.as_deref().unwrap_or("трек");
+                            format!("Jam: {username} поставил следующим «{tr}»")
+                        }
+                        JamEventKind::QueueUpdated => {
+                            loc("Jam: queue updated", "Jam: очередь обновлена").to_string()
+                        }
+                        JamEventKind::HostChanged => {
+                            format!("Jam: {username} теперь хост")
+                        }
+                        JamEventKind::PermissionsChanged => {
+                            loc("Jam: queue permissions updated", "Jam: права очереди обновлены")
+                                .to_string()
+                        }
+                    };
+                    self.push_toast(msg);
+                }
+                JamIncoming::RoomLeft { reason } => {
+                    self.clear_jam_local_state();
+                    self.jam_room_closed_notice = true;
+                    if let Some(r) = reason {
+                        let text = if r == "host_ended" {
+                            loc("You ended the Jam", "Вы завершили Jam").to_string()
+                        } else {
+                            format!("Jam: {r}")
+                        };
+                        self.push_toast(text);
+                    }
+                }
+                JamIncoming::RoomClosed { reason, .. } => {
+                    self.clear_jam_local_state();
+                    self.jam_room_closed_notice = true;
+                    let text = match reason.as_str() {
+                        "host_ended" => loc("Host ended the Jam", "Хост завершил Jam").to_string(),
+                        "host_disconnected" => {
+                            loc("Host disconnected — Jam ended", "Хост отключился — Jam завершён")
+                                .to_string()
+                        }
+                        other => format!("Jam завершён: {other}"),
+                    };
+                    self.push_toast(text);
+                }
+                JamIncoming::PingUpdated {
+                    ping_ms,
+                    server_offset_ms,
+                } => {
+                    self.jam_ping_ms = Some(ping_ms);
+                    self.jam_server_offset_ms = server_offset_ms;
+                }
+                JamIncoming::ServerError(msg) => {
+                    self.push_error_toast(format!("Jam: {msg}"));
+                }
+            }
+        }
+        any
     }
 
     pub fn load_reels(&mut self, append: bool) {
@@ -1560,7 +2808,15 @@ impl CoreHub {
             return;
         }
         self.loading_reels = true;
-        let mut seeds: Vec<u64> = self.likes.iter().take(5).map(|t| t.id).collect();
+        // Sample seeds across the user's likes & recent history so fresh visits discover varied music.
+        let mut seed_pool: Vec<u64> = self.likes.iter().take(40).map(|t| t.id).collect();
+        if seed_pool.len() < 10 {
+            for t in self.history.iter().take(20) {
+                if !seed_pool.contains(&t.id) {
+                    seed_pool.push(t.id);
+                }
+            }
+        }
         let mut exclude: HashSet<u64> = self.reels_tracks.iter().map(|t| t.id).collect();
         for &id in &self.liked_ids {
             exclude.insert(id);
@@ -1568,17 +2824,17 @@ impl CoreHub {
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            if seeds.is_empty() {
-                seeds = api
+            if seed_pool.is_empty() {
+                seed_pool = api
                     .storage()
                     .list_play_history()
                     .into_iter()
-                    .take(5)
+                    .take(25)
                     .map(|r| r.track_id)
                     .collect();
             }
             let res = api
-                .get_discovery_reels(&seeds, &exclude, 20)
+                .get_discovery_reels(&seed_pool, &exclude, 20)
                 .await
                 .map_err(|e| e.to_string());
             inbox.send(CoreMsg::ReelsLoaded(append, res));
@@ -1707,6 +2963,7 @@ impl CoreHub {
     }
 
     pub fn retry_last_failed_like(&mut self) {
+        self.last_failed_like_at = None;
         if let Some((tr, _)) = self.last_failed_like.take() {
             self.toggle_like(&tr);
         }
@@ -1743,15 +3000,166 @@ impl CoreHub {
         let api = self.api.clone();
         let tid = track.id;
         let inbox = self.inbox.clone();
+        self.notify_island();
         self.rt.spawn(async move {
             let result = api
                 .set_track_like(prof.id, tid, now_liked)
                 .await
-                .map_err(|e| format!("Ошибка синхронизации лайка: {e}"));
+                .map_err(|e| classify_mutation_error(&e));
             inbox.send(CoreMsg::SocialUpdated(
                 prof.id, kind, tid, now_liked, removed, result,
             ));
         });
+    }
+
+    pub fn toggle_follow(&mut self, user_id: u64, username: &str) {
+        let Some(account) = self.api.current_profile() else {
+            return;
+        };
+        if user_id == 0 {
+            return;
+        }
+        let kind = SocialKind::Follow;
+        if !self.social_pending.insert((kind, user_id)) {
+            return;
+        }
+        let now_follow = !self.followed_ids.contains(&user_id);
+        self.set_social_ui(kind, user_id, now_follow);
+        let msg = if now_follow {
+            format!("{}: {}", loc("Subscribed to", "Подписка на"), username)
+        } else {
+            format!("{}: {}", loc("Unsubscribed from", "Отписка от"), username)
+        };
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let result = api
+                .set_follow_user(account.id, user_id, now_follow)
+                .await
+                .map_err(|e| classify_mutation_error(&e));
+            if result.is_ok() {
+                inbox.send(CoreMsg::Toast(msg));
+            }
+            inbox.send(CoreMsg::SocialUpdated(
+                account.id, kind, user_id, now_follow, None, result,
+            ));
+        });
+    }
+
+    pub fn toggle_repost(&mut self, track: &Track) {
+        let Some(account) = self.api.current_profile() else {
+            return;
+        };
+        if track.id == 0 || track.is_local() {
+            return;
+        }
+        let kind = SocialKind::Repost;
+        if !self.social_pending.insert((kind, track.id)) {
+            return;
+        }
+        let now_rep = !self.reposted_ids.contains(&track.id);
+        self.set_social_ui(kind, track.id, now_rep);
+        let message = if now_rep {
+            loc("Reposted to your profile", "Репост опубликован")
+        } else {
+            loc("Repost removed", "Репост снят")
+        };
+        let api = self.api.clone();
+        let tid = track.id;
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let result = api
+                .set_track_repost(account.id, tid, now_rep)
+                .await
+                .map_err(|e| classify_mutation_error(&e));
+            if result.is_ok() {
+                inbox.send(CoreMsg::Toast(message.to_string()));
+            }
+            inbox.send(CoreMsg::SocialUpdated(
+                account.id, kind, tid, now_rep, None, result,
+            ));
+        });
+    }
+
+    /// Inserts up to 5 similar tracks right after the current track without wiping the queue.
+    pub fn queue_similar_vibe(&mut self, track: Track, audio: Arc<AudioEngine>) {
+        if self.jam_room.is_some() && !self.jam_can_add_to_queue() {
+            self.push_toast(loc(
+                "Host disabled guest queue additions",
+                "Хост отключил добавление в очередь",
+            ));
+            return;
+        }
+        let jam_client_opt = self.jam_room.is_some().then(|| self.jam_client.clone());
+        self.push_toast(loc("Finding similar vibe…", "Ищем похожий вайб…"));
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let tid = track.id;
+        let session = api.session_generation();
+        self.rt.spawn(async move {
+            match api.get_related_tracks(tid, 10).await {
+                Ok(rel) if !rel.is_empty() => {
+                    if api.session_generation() == session
+                        && (jam_client_opt.is_some()
+                            || (!audio.is_jam_guest_locked()
+                                && audio.current_track().is_some_and(|t| t.id == tid)))
+                    {
+                        let picked: Vec<Track> = rel
+                            .into_iter()
+                            .filter(|t| t.id != tid)
+                            .take(5)
+                            .collect();
+                        let count = picked.len();
+                        if let Some(ref jc) = jam_client_opt {
+                            for t in picked.into_iter().rev() {
+                                jc.play_next(JamTrack::from_track(&t));
+                            }
+                        } else {
+                            for t in picked.into_iter().rev() {
+                                audio.enqueue_next(t);
+                            }
+                        }
+                        if count > 0 {
+                            inbox.send(CoreMsg::Toast(format!(
+                                "{count} {}",
+                                loc("similar tracks queued next", "похожих трека добавлены далее")
+                            )));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    inbox.send(CoreMsg::Toast(
+                        loc("No similar tracks found", "Похожие треки не найдены").to_string(),
+                    ));
+                }
+                Err(e) => {
+                    inbox.send(CoreMsg::Toast(format!("{}: {e}", loc("Error", "Ошибка"))));
+                }
+            }
+        });
+    }
+
+    fn find_cached_track(&self, track_id: u64) -> Option<Track> {
+        if track_id == 0 {
+            return None;
+        }
+        if let Some(ref tr) = self.add_to_playlist_track
+            && tr.id == track_id
+        {
+            return Some(tr.clone());
+        }
+        if let Some(ref tr) = self.current_track_detail
+            && tr.id == track_id
+        {
+            return Some(tr.as_ref().clone());
+        }
+        self.likes
+            .iter()
+            .chain(self.history.iter())
+            .chain(self.reels_tracks.iter())
+            .chain(self.search_results.tracks.iter())
+            .find(|t| t.id == track_id)
+            .cloned()
     }
 
     pub fn create_playlist_with_tracks(&mut self, title: String, track_ids: Vec<u64>, public: bool) {
@@ -1759,6 +3167,16 @@ impl CoreHub {
         if clean.is_empty() || self.playlist_create_pending {
             return;
         }
+        let tracks: Vec<Track> = track_ids
+            .iter()
+            .filter_map(|&id| self.find_cached_track(id))
+            .collect();
+        let pending = ChallengeAction::CreatePlaylist {
+            title: clean.clone(),
+            tracks,
+            track_ids: track_ids.clone(),
+            public,
+        };
         self.playlist_create_pending = true;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1767,8 +3185,8 @@ impl CoreHub {
             let res = api
                 .create_playlist(&clean, &track_ids, public)
                 .await
-                .map_err(|e| e.to_string());
-            inbox.send(CoreMsg::PlaylistMutated(res, msg));
+                .map_err(|e| classify_mutation_error(&e));
+            inbox.send(CoreMsg::PlaylistMutated(res, msg, Some(pending)));
         });
     }
 
@@ -1776,14 +3194,31 @@ impl CoreHub {
         if playlist_id == 0 || track_id == 0 {
             return;
         }
+        let playlist_title = self
+            .playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| format!("#{playlist_id}"));
+        let track = self.find_cached_track(track_id);
+        let pending = ChallengeAction::AddTrackToPlaylist {
+            playlist_id,
+            playlist_title,
+            track,
+            track_id,
+        };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
             let res = api
                 .edit_playlist_track(playlist_id, track_id, true)
                 .await
-                .map_err(|e| e.to_string());
-            inbox.send(CoreMsg::PlaylistMutated(res, "Трек добавлен в плейлист".into()));
+                .map_err(|e| classify_mutation_error(&e));
+            inbox.send(CoreMsg::PlaylistMutated(
+                res,
+                "Трек добавлен в плейлист".into(),
+                Some(pending),
+            ));
         });
     }
 
@@ -1791,12 +3226,172 @@ impl CoreHub {
         if playlist_id == 0 {
             return;
         }
+        let playlist_title = self
+            .playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| format!("#{playlist_id}"));
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            let res = api.delete_playlist(playlist_id).await.map_err(|e| e.to_string());
-            inbox.send(CoreMsg::PlaylistDeleted(playlist_id, res));
+            let res = api
+                .delete_playlist(playlist_id)
+                .await
+                .map_err(|e| classify_mutation_error(&e));
+            inbox.send(CoreMsg::PlaylistDeleted(playlist_id, playlist_title, res));
         });
+    }
+
+    pub fn add_track_to_local_playlist(&mut self, title: String, track: Track) {
+        if let Some(ref err) = self.local_playlists_corrupt_error {
+            self.push_toast(format!("Локальные плейлисты повреждены ({err})."));
+            return;
+        }
+        let clean = title.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .local_playlists
+            .iter()
+            .position(|p| p.title.eq_ignore_ascii_case(&clean))
+        {
+            let prev = self.local_playlists[pos].clone();
+            if self.local_playlists[pos].tracks.iter().any(|t| t.id == track.id) {
+                self.push_toast(format!("Уже в локальном плейлисте: {clean}"));
+                return;
+            }
+            self.local_playlists[pos].tracks.push(track);
+            self.local_playlists[pos].touch();
+            if let Err(err) = self.api.storage().save_local_playlists(&self.local_playlists) {
+                self.local_playlists[pos] = prev;
+                self.push_error_toast(format!("Ошибка сохранения локального плейлиста: {err:#}"));
+                return;
+            }
+            self.push_toast_with_kind(
+                ToastKind::Save,
+                format!("Сохранено в локальный плейлист: {clean}"),
+            );
+        } else {
+            self.create_local_playlist(clean, vec![track]);
+        }
+    }
+
+    pub fn dismiss_security_challenge(&mut self) {
+        self.security_challenge = None;
+    }
+
+    pub fn start_security_challenge_window(&mut self) {
+        let Some(prompt) = self.security_challenge.as_mut() else {
+            return;
+        };
+        if prompt.busy {
+            return;
+        }
+        if !cfg!(target_os = "windows") {
+            let url = prompt.open_url.clone();
+            let _ = rc_core::auth::open_in_default_browser(&url);
+            self.push_toast(loc(
+                "Opened SoundCloud in your browser — complete verification there and retry",
+                "Открыли SoundCloud в браузере — пройди проверку там и нажми «Повторить»",
+            ));
+            return;
+        }
+        prompt.busy = true;
+        let challenge_url = prompt.challenge_url.clone();
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let res = api
+                .solve_security_challenge(challenge_url.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::ChallengeSolved(res));
+        });
+    }
+
+    pub fn open_security_challenge_in_browser(&mut self) {
+        let Some(url) = self.security_challenge.as_ref().map(|p| p.open_url.clone()) else {
+            return;
+        };
+        if rc_core::auth::open_in_default_browser(&url) {
+            self.push_toast(loc(
+                "Opened SoundCloud in your browser",
+                "Открыли SoundCloud в браузере",
+            ));
+        } else {
+            self.push_error_toast(loc(
+                "Could not open SoundCloud in browser",
+                "Не удалось открыть SoundCloud в браузере",
+            ));
+        }
+    }
+
+    pub fn save_challenge_action_locally(&mut self) {
+        let Some(prompt) = self.security_challenge.take() else {
+            return;
+        };
+        match prompt.action {
+            ChallengeAction::LikeTrack { track, like: true } => {
+                self.add_track_to_local_playlist(
+                    loc("Favorites (local)", "Избранное (локально)").to_string(),
+                    track,
+                );
+            }
+            ChallengeAction::CreatePlaylist { title, tracks, .. } => {
+                self.create_local_playlist(title, tracks);
+            }
+            ChallengeAction::AddTrackToPlaylist {
+                playlist_title,
+                track: Some(tr),
+                ..
+            } => {
+                self.add_track_to_local_playlist(playlist_title, tr);
+            }
+            _ => {
+                self.push_toast(loc(
+                    "Local fallback is not available for this action",
+                    "Для этого действия локальное сохранение недоступно",
+                ));
+            }
+        }
+    }
+
+    pub fn retry_security_challenge_action(&mut self) {
+        let Some(prompt) = self.security_challenge.take() else {
+            return;
+        };
+        match prompt.action {
+            ChallengeAction::LikeTrack { track, like } => {
+                if self.liked_ids.contains(&track.id) != like {
+                    self.toggle_like(&track);
+                } else {
+                    self.push_toast(loc(
+                        "Track already in desired state",
+                        "Состояние лайка уже обновлено",
+                    ));
+                }
+            }
+            ChallengeAction::CreatePlaylist {
+                title,
+                track_ids,
+                public,
+                ..
+            } => {
+                self.create_playlist_with_tracks(title, track_ids, public);
+            }
+            ChallengeAction::AddTrackToPlaylist {
+                playlist_id,
+                track_id,
+                ..
+            } => {
+                self.add_track_to_playlist(playlist_id, track_id);
+            }
+            ChallengeAction::DeletePlaylist { playlist_id, .. } => {
+                self.delete_playlist_by_id(playlist_id);
+            }
+        }
     }
 
     pub fn reset_corrupt_local_playlists(&mut self) {
@@ -1850,6 +3445,35 @@ impl CoreHub {
         }
     }
 
+    pub fn download_track_offline(&mut self, track: Track, audio: Arc<AudioEngine>) {
+        if track.is_local() {
+            return;
+        }
+        let short_title: String = track.title.chars().take(28).collect();
+        self.push_toast(format!(
+            "{}: {short_title}",
+            loc("Downloading offline", "Скачиваем оффлайн")
+        ));
+        let storage = self.api.storage();
+        let inbox = self.global_inbox.clone();
+        audio.download_offline(track, None, move |res| match res {
+            Ok(_) => {
+                let entries = storage.list_offline_tracks();
+                inbox.send(CoreMsg::OfflineListLoaded(entries));
+                inbox.send(CoreMsg::Toast(format!(
+                    "{}: {short_title}",
+                    loc("Saved offline", "Сохранено оффлайн")
+                )));
+            }
+            Err(e) => {
+                inbox.send(CoreMsg::Toast(format!(
+                    "{}: {e}",
+                    loc("Offline download failed", "Ошибка скачивания")
+                )));
+            }
+        });
+    }
+
     pub fn reload_offline_list(&self) {
         let storage = self.api.storage();
         let inbox = self.global_inbox.clone();
@@ -1896,8 +3520,20 @@ impl CoreHub {
     }
 
     pub fn start_track_radio(&mut self, track: Track, audio: Arc<AudioEngine>) {
+        if self.jam_is_guest() {
+            self.push_toast(loc(
+                "Playback is controlled by the host — leave Jam to start radio",
+                "Воспроизведением управляет хост — выйдите из Jam, чтобы включить радио",
+            ));
+            return;
+        }
+        let jam_host_client = self.jam_is_host().then(|| self.jam_client.clone());
         audio.play_single(track.clone());
         let radio_gen = audio.radio_generation();
+        if let Some(ref jc) = jam_host_client {
+            jc.play_track(JamTrack::from_track(&track), 0, true);
+            jc.set_queue(Vec::new());
+        }
         self.push_toast(format!("Запускаем радио: {}", track.title));
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1907,13 +3543,34 @@ impl CoreHub {
             match api.get_related_tracks(tid, 15).await {
                 Ok(rel) if !rel.is_empty() => {
                     if api.session_generation() == session
+                        && !audio.is_jam_guest_locked()
                         && audio.current_track().is_some_and(|t| t.id == tid)
                     {
-                        let _ = audio.enqueue_radio_batch(radio_gen, rel);
+                        let filtered: Vec<Track> =
+                            rel.into_iter().filter(|t| t.id != tid).collect();
+                        if !filtered.is_empty() {
+                            let enqueued = audio.enqueue_radio_batch(radio_gen, filtered.clone());
+                            if enqueued && let Some(ref jc) = jam_host_client {
+                                let upcoming: Vec<JamTrack> = filtered
+                                    .iter()
+                                    .take(80)
+                                    .map(JamTrack::from_track)
+                                    .collect();
+                                jc.set_queue(upcoming);
+                            }
+                        }
                     }
                 }
-                Ok(_) => inbox.send(CoreMsg::Toast("Похожие треки для радио не найдены".into())),
-                Err(e) => inbox.send(CoreMsg::Toast(format!("Ошибка радио: {e}"))),
+                Ok(_) => {
+                    if !audio.is_jam_guest_locked() {
+                        inbox.send(CoreMsg::Toast("Похожие треки для радио не найдены".into()));
+                    }
+                }
+                Err(e) => {
+                    if !audio.is_jam_guest_locked() {
+                        inbox.send(CoreMsg::Toast(format!("Ошибка радио: {e}")));
+                    }
+                }
             }
         });
     }
@@ -1949,6 +3606,80 @@ impl CoreHub {
         });
     }
 
+    /// Ensures related tracks are auto-loaded for `track`, skipping local tracks and respecting
+    /// in-flight requests and failure cooldowns.
+    pub fn ensure_related_for_track(&mut self, track: &Track) {
+        if track.id == 0 || track.is_local() {
+            self.active_related_track_id = None;
+            return;
+        }
+        self.spawn_related_fetch(track.id, false);
+    }
+
+    pub fn request_related_tracks(&mut self, track_id: u64) {
+        self.spawn_related_fetch(track_id, false);
+    }
+
+    /// Forces a fresh reload of related tracks for `track_id`, bypassing cache and retry cooldown.
+    pub fn refresh_related_tracks(&mut self, track_id: u64) {
+        self.spawn_related_fetch(track_id, true);
+    }
+
+    fn spawn_related_fetch(&mut self, track_id: u64, force: bool) {
+        if track_id == 0 {
+            return;
+        }
+        self.active_related_track_id = Some(track_id);
+        if !force && self.related_tracks.get(&track_id).is_some_and(|v| !v.is_empty()) {
+            self.loading_related_for = None;
+            return;
+        }
+        if !force && self.related_pending.contains(&track_id) {
+            self.loading_related_for = Some(track_id);
+            return;
+        }
+        if !force
+            && self
+                .related_retry_after
+                .get(&track_id)
+                .is_some_and(|&until| Instant::now() < until)
+        {
+            if self.loading_related_for != Some(track_id) {
+                self.loading_related_for = None;
+            }
+            return;
+        }
+        self.related_retry_after.remove(&track_id);
+        self.related_pending.insert(track_id);
+        self.related_fetch_seq = self.related_fetch_seq.wrapping_add(1);
+        let req_id = self.related_fetch_seq;
+        self.related_req_ids.insert(track_id, req_id);
+        self.loading_related_for = Some(track_id);
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let session_gen = api.session_generation();
+        self.rt.spawn(async move {
+            let mut api_res = api.get_related_tracks(track_id, 15).await;
+            if api_res.is_err() && api.session_generation() == session_gen {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if api.session_generation() == session_gen {
+                    api_res = api.get_related_tracks(track_id, 15).await;
+                }
+            }
+            let res = api_res
+                .map(|list| {
+                    let mut seen = HashSet::with_capacity(list.len());
+                    list.into_iter()
+                        .filter(|t| t.id != track_id && seen.insert(t.id))
+                        .collect()
+                })
+                .map_err(|e| e.to_string());
+            if api.session_generation() == session_gen {
+                inbox.send(CoreMsg::RelatedLoaded(track_id, req_id, session_gen, res));
+            }
+        });
+    }
+
     pub fn post_comment(&mut self, track_id: u64, body: String, timestamp_ms: u64) {
         let clean = body.trim().to_string();
         if clean.is_empty() || track_id == 0 {
@@ -1965,13 +3696,67 @@ impl CoreHub {
         });
     }
 
-    pub fn ensure_lyrics_for_track(&mut self, track: &Track) {
-        if self.lyrics_track_id == track.id && (self.current_lyrics.is_some() || self.lyrics_loading) {
+    /// Sets and persists the per-track lyrics sync offset in milliseconds (`-30_000..=30_000`).
+    pub fn set_lyrics_offset_ms(&mut self, track_id: u64, offset_ms: i64) {
+        if track_id == 0 {
             return;
+        }
+        let clamped = offset_ms.clamp(-30_000, 30_000);
+        if let Err(err) = self.api.storage().set_lyrics_offset_ms(track_id, clamped) {
+            tracing::warn!(track_id, offset_ms = clamped, %err, "failed to persist lyrics offset");
+        }
+        if self.lyrics_track_id == track_id
+            && let Some(ref mut lyr) = self.current_lyrics
+        {
+            lyr.offset_secs = clamped as f64 / 1000.0;
+            if lyr.track_id == track_id {
+                rc_core::save_lyrics_offset(&self.api.storage(), lyr);
+            }
+            self.notify_island();
+        }
+        wake_ui(&self.wake_slot);
+    }
+
+    /// Adjusts the per-track lyrics sync offset by `delta_ms` relative to the current offset.
+    pub fn nudge_lyrics_offset_ms(&mut self, track_id: u64, delta_ms: i64) {
+        if track_id == 0 {
+            return;
+        }
+        let current = if self.lyrics_track_id == track_id
+            && let Some(ref lyr) = self.current_lyrics
+        {
+            (lyr.offset_secs * 1000.0).round() as i64
+        } else {
+            self.api.storage().get_lyrics_offset_ms(track_id)
+        };
+        self.set_lyrics_offset_ms(track_id, current.saturating_add(delta_ms));
+    }
+
+    /// Resets the per-track lyrics sync offset back to `0 ms`.
+    pub fn reset_lyrics_offset(&mut self, track_id: u64) {
+        self.set_lyrics_offset_ms(track_id, 0);
+    }
+
+    pub fn ensure_lyrics_for_track(&mut self, track: &Track) {
+        if self.lyrics_track_id == track.id {
+            if self.lyrics_loading {
+                return;
+            }
+            if let Some(ref cur) = self.current_lyrics {
+                if cur.found {
+                    return;
+                }
+                let ttl = Duration::from_secs(rc_core::NEGATIVE_CACHE_TTL_SECS as u64);
+                if self.lyrics_loaded_at.is_some_and(|at| at.elapsed() < ttl) {
+                    return;
+                }
+            }
         }
         self.lyrics_track_id = track.id;
         self.current_lyrics = None;
+        self.lyrics_loaded_at = None;
         self.lyrics_loading = true;
+        self.notify_island();
         self.lyrics_fetch_id = self.lyrics_fetch_id.wrapping_add(1);
         let req = self.lyrics_fetch_id;
         let tid = track.id;
@@ -1981,6 +3766,79 @@ impl CoreHub {
         self.rt.spawn(async move {
             let lyr = rc_core::fetch_track_lyrics(&api.net(), &api.storage(), &trk).await;
             inbox.send(CoreMsg::LyricsLoaded(tid, req, lyr));
+        });
+    }
+
+    pub fn refresh_lyrics_for_track(&mut self, track: &Track) {
+        self.lyrics_track_id = track.id;
+        self.current_lyrics = None;
+        self.lyrics_loaded_at = None;
+        self.lyrics_loading = true;
+        self.notify_island();
+        self.lyrics_fetch_id = self.lyrics_fetch_id.wrapping_add(1);
+        let req = self.lyrics_fetch_id;
+        let tid = track.id;
+        let trk = track.clone();
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let lyr = rc_core::fetch_track_lyrics_with_override(
+                &api.net(),
+                &api.storage(),
+                &trk,
+                None,
+                true,
+            )
+            .await;
+            inbox.send(CoreMsg::LyricsLoaded(tid, req, lyr));
+        });
+    }
+
+    pub fn search_lyrics_custom(&mut self, track: &Track, query: &str) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.refresh_lyrics_for_track(track);
+            return;
+        }
+        self.lyrics_track_id = track.id;
+        self.current_lyrics = None;
+        self.lyrics_loaded_at = None;
+        self.lyrics_loading = true;
+        self.notify_island();
+        self.lyrics_fetch_id = self.lyrics_fetch_id.wrapping_add(1);
+        let req = self.lyrics_fetch_id;
+        let tid = track.id;
+        let trk = track.clone();
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let lyr = rc_core::fetch_track_lyrics_with_override(
+                &api.net(),
+                &api.storage(),
+                &trk,
+                Some(&q),
+                true,
+            )
+            .await;
+            inbox.send(CoreMsg::LyricsLoaded(tid, req, lyr));
+        });
+    }
+
+    /// Silently prefetches lyrics into SQLite cache for the next queued track without updating UI state.
+    pub fn prefetch_lyrics_for_track(&mut self, track: &Track) {
+        if track.id == 0 || track.is_local() {
+            return;
+        }
+        if self.lyrics_prefetched.len() >= 256 {
+            self.lyrics_prefetched.clear();
+        }
+        if !self.lyrics_prefetched.insert(track.id) {
+            return;
+        }
+        let trk = track.clone();
+        let api = self.api.clone();
+        self.rt.spawn(async move {
+            let _ = rc_core::fetch_track_lyrics(&api.net(), &api.storage(), &trk).await;
         });
     }
 
@@ -2198,6 +4056,207 @@ mod tests {
             "[BENCH_10K] cold_filter_10k={cold_us}us warm_arc_hit={warm_us}us matched={} save_prefs={save_ms:.3}ms poll_500_chunks={chunks} max_poll={max_poll_ms:.3}ms",
             cold.len()
         );
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn navigate_back_or_home_handles_history_and_root() {
+        let (_rt, mut hub, root) = mk_hub();
+
+        assert_eq!(hub.page, NavPage::Home);
+        assert!(!hub.navigate_back_or_home());
+
+        hub.navigate_to(NavPage::Library);
+        hub.navigate_to(NavPage::Settings);
+        assert!(hub.navigate_back_or_home());
+        assert_eq!(hub.page, NavPage::Library);
+
+        // Simulate being on a non-Home page with empty back stack and stale forward stack.
+        hub.nav_back.clear();
+        assert!(!hub.nav_forward.is_empty());
+        assert!(hub.navigate_back_or_home());
+        assert_eq!(hub.page, NavPage::Home);
+        assert!(hub.nav_back.is_empty());
+        assert!(hub.nav_forward.is_empty());
+        assert!(!hub.navigate_back_or_home());
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyrics_offset_api_clamps_persists_updates_current_and_wakes_ui() {
+        let (_rt, mut hub, root) = mk_hub();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        *hub.wake_slot.lock() = Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let track_id = 4242_u64;
+        let other_id = 9999_u64;
+        let mut lyr = TrackLyrics::not_found(track_id, None);
+        lyr.found = true;
+        hub.lyrics_track_id = track_id;
+        hub.current_lyrics = Some(lyr);
+
+        hub.set_lyrics_offset_ms(track_id, 45_000);
+        assert_eq!(hub.api.storage().get_lyrics_offset_ms(track_id), 30_000);
+        assert!((hub.current_lyrics.as_ref().unwrap().offset_secs - 30.0).abs() < 1e-6);
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        hub.nudge_lyrics_offset_ms(track_id, -65_000);
+        assert_eq!(hub.api.storage().get_lyrics_offset_ms(track_id), -30_000);
+        assert!((hub.current_lyrics.as_ref().unwrap().offset_secs - (-30.0)).abs() < 1e-6);
+
+        hub.nudge_lyrics_offset_ms(track_id, 500);
+        assert_eq!(hub.api.storage().get_lyrics_offset_ms(track_id), -29_500);
+
+        // Updating another track persists to storage without overwriting active track's lyrics.
+        hub.set_lyrics_offset_ms(other_id, 1250);
+        assert_eq!(hub.api.storage().get_lyrics_offset_ms(other_id), 1250);
+        assert!((hub.current_lyrics.as_ref().unwrap().offset_secs - (-29.5)).abs() < 1e-6);
+
+        hub.reset_lyrics_offset(track_id);
+        assert_eq!(hub.api.storage().get_lyrics_offset_ms(track_id), 0);
+        assert!((hub.current_lyrics.as_ref().unwrap().offset_secs).abs() < 1e-6);
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_prefs_deserializes_legacy_removed_fields() {
+        let legacy = r#"{
+            "onboarding_done": true,
+            "center_player_controls": true,
+            "linked_player": true,
+            "linked_player_offset": [12.0, -4.0],
+            "auto_download_likes": true,
+            "auto_trim_ram_cache": false,
+            "whisper_model": "Small",
+            "cache_quota_mb": 750,
+            "transparent_window": true
+        }"#;
+        let prefs: AppPrefs = serde_json::from_str(legacy).unwrap();
+        assert_eq!(prefs.cache_quota_mb, 750);
+        assert!(prefs.transparent_window);
+        assert!(prefs.animations_enabled);
+    }
+
+    #[test]
+    fn island_wake_version_and_current_lyric_line() {
+        let (_rt, mut hub, root) = mk_hub();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        hub.set_island_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let v0 = hub.island_version();
+        let track_id = 777_u64;
+        let mut lyr = TrackLyrics::not_found(track_id, None);
+        lyr.found = true;
+        lyr.synced = vec![
+            rc_core::LyricLine {
+                time_secs: 5.0,
+                end_secs: Some(9.0),
+                text: "First line".into(),
+                words: Vec::new(),
+                section: None,
+            },
+            rc_core::LyricLine {
+                time_secs: 25.0,
+                end_secs: Some(29.0),
+                text: "After break".into(),
+                words: Vec::new(),
+                section: None,
+            },
+        ];
+        hub.lyrics_track_id = track_id;
+        hub.lyrics_fetch_id = 1;
+        hub.handle_msg(CoreMsg::LyricsLoaded(track_id, 1, lyr));
+
+        assert!(hub.island_version() > v0);
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+        assert_eq!(hub.current_lyric_line(track_id, 2.0), None);
+        assert_eq!(
+            hub.current_lyric_line(track_id, 6.0).as_deref(),
+            Some("First line")
+        );
+        assert_eq!(hub.current_lyric_line(track_id, 16.0), None);
+        assert_eq!(
+            hub.current_lyric_line(track_id, 26.0).as_deref(),
+            Some("After break")
+        );
+        assert_eq!(hub.current_lyric_line(888, 6.0), None);
+        assert_eq!(hub.current_lyric_line(track_id, f32::NAN), None);
+
+        let v1 = hub.island_version();
+        hub.set_lyrics_offset_ms(track_id, 4_000);
+        assert!(hub.island_version() > v1);
+        assert_eq!(
+            hub.current_lyric_line(track_id, 2.0).as_deref(),
+            Some("First line")
+        );
+
+        let v2 = hub.island_version();
+        let wakes_before_clear = wakes.load(Ordering::Relaxed);
+        hub.clear_island_wake();
+        hub.save_prefs();
+        assert!(hub.island_version() > v2);
+        assert_eq!(wakes.load(Ordering::Relaxed), wakes_before_clear);
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn related_tracks_guards_stale_responses_and_avoids_permanent_empty_poisoning() {
+        let (_rt, mut hub, root) = mk_hub();
+        let sess = hub.api.session_generation();
+
+        hub.active_related_track_id = Some(20);
+        hub.loading_related_for = Some(20);
+        hub.related_pending.insert(10);
+        hub.related_req_ids.insert(10, 2);
+
+        let t_ok = Track {
+            id: 901,
+            title: "Sim A".into(),
+            ..Default::default()
+        };
+        // Stale req_id must be ignored.
+        hub.handle_msg(CoreMsg::RelatedLoaded(10, 1, sess, Ok(vec![t_ok.clone()])));
+        assert!(!hub.related_tracks.contains_key(&10));
+        assert!(hub.related_pending.contains(&10));
+        assert_eq!(hub.loading_related_for, Some(20));
+
+        // Stale session_gen must be ignored.
+        hub.handle_msg(CoreMsg::RelatedLoaded(
+            10,
+            2,
+            sess.wrapping_add(1),
+            Ok(vec![t_ok.clone()]),
+        ));
+        assert!(!hub.related_tracks.contains_key(&10));
+        assert!(hub.related_pending.contains(&10));
+
+        // Valid response for track 10 caches it without clearing loading_related_for(20).
+        hub.handle_msg(CoreMsg::RelatedLoaded(10, 2, sess, Ok(vec![t_ok])));
+        assert_eq!(hub.related_tracks.get(&10).map(Vec::len), Some(1));
+        assert!(!hub.related_pending.contains(&10));
+        assert_eq!(hub.loading_related_for, Some(20));
+
+        // Error response for track 20 clears loading flag and sets retry cooldown instead of poisoning cache.
+        hub.related_pending.insert(20);
+        hub.related_req_ids.insert(20, 3);
+        hub.handle_msg(CoreMsg::RelatedLoaded(20, 3, sess, Err("timeout".into())));
+        assert!(!hub.related_tracks.contains_key(&20));
+        assert_eq!(hub.loading_related_for, None);
+        assert!(hub.related_retry_after.contains_key(&20));
 
         drop(hub);
         let _ = std::fs::remove_dir_all(&root);

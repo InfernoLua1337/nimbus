@@ -27,9 +27,9 @@ pub struct NetConfigDraft {
 impl Default for NetConfigDraft {
     fn default() -> Self {
         Self {
-            mode: NetMode::AutoAntiBlock,
-            use_doh: true,
-            use_cf_edge_pool: true,
+            mode: NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
             auto_refresh_routes: true,
             desync: DesyncStrategy::Auto,
             data_saver_mode: false,
@@ -82,6 +82,17 @@ impl NetConfigDraft {
             return false;
         }
         self.mode = new_mode;
+        match new_mode {
+            NetMode::AutoAntiBlock => {
+                self.use_doh = true;
+                self.use_cf_edge_pool = true;
+            }
+            NetMode::Direct => {
+                self.use_doh = false;
+                self.use_cf_edge_pool = false;
+            }
+            NetMode::UpstreamProxy => {}
+        }
         self.dirty = true;
         self.last_validation_error = None;
         self.probe_result = None;

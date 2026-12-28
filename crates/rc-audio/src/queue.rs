@@ -1,6 +1,38 @@
 use rc_core::Track;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SHUFFLE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn next_shuffle_seed() -> u64 {
+    let time_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517C_C1B7_2722_0A95);
+    let nonce = SHUFFLE_NONCE.fetch_add(1, Ordering::Relaxed);
+    splitmix64(time_ns ^ nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Unbiased in-place Fisher-Yates shuffle seeded with SplitMix64.
+fn fisher_yates_shuffle<T>(slice: &mut [T], mut seed: u64) {
+    if slice.len() <= 1 {
+        return;
+    }
+    for i in (1..slice.len()).rev() {
+        seed = splitmix64(seed);
+        let j = (seed as usize) % (i + 1);
+        slice.swap(i, j);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct QueueEntry {
@@ -8,7 +40,8 @@ pub struct QueueEntry {
     pub track: Track,
 }
 
-/// Manages playback queue order, unique entry IDs, shuffle playback history,
+/// Manages playback queue order, unique entry IDs, true Fisher-Yates shuffle order
+/// (with original order preserved for clean unshuffle), playback history,
 /// explicit "Play Next" priority entries, and unified next-track planning for prebuffer/crossfade.
 #[derive(Debug, Clone)]
 pub struct QueueState {
@@ -17,6 +50,7 @@ pub struct QueueState {
     current_index: usize,
     next_entry_id: u64,
     pub shuffle: bool,
+    original_order: Option<Vec<u64>>,
     shuffle_played_entries: HashSet<u64>,
     shuffle_history: Vec<u64>,
     priority_next: VecDeque<u64>,
@@ -30,13 +64,21 @@ impl Default for QueueState {
 
 impl QueueState {
     pub fn new(tracks: Vec<Track>, start_index: usize, shuffle: bool) -> Self {
+        Self::new_with_seed(tracks, start_index, shuffle, next_shuffle_seed())
+    }
+
+    pub fn new_with_seed(
+        tracks: Vec<Track>,
+        start_index: usize,
+        shuffle: bool,
+        seed: u64,
+    ) -> Self {
         let mut next_id = 1u64;
         let entries: Vec<QueueEntry> = tracks
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|track| {
                 let id = next_id;
-                next_id += 1;
+                next_id = next_id.wrapping_add(1).max(1);
                 QueueEntry {
                     entry_id: id,
                     track,
@@ -48,16 +90,23 @@ impl QueueState {
         } else {
             start_index.min(entries.len() - 1)
         };
-        Self {
+        let mut state = Self {
             entries,
-            tracks_arc: Arc::new(tracks),
+            tracks_arc: Arc::new(Vec::new()),
             current_index,
             next_entry_id: next_id,
-            shuffle,
+            shuffle: false,
+            original_order: None,
             shuffle_played_entries: HashSet::new(),
             shuffle_history: Vec::new(),
             priority_next: VecDeque::new(),
+        };
+        if shuffle {
+            state.set_shuffle_with_seed(true, seed);
+        } else {
+            state.rebuild_arc();
         }
+        state
     }
 
     fn rebuild_arc(&mut self) {
@@ -101,15 +150,103 @@ impl QueueState {
         *self = Self::new(tracks, start_index, shuffle);
     }
 
+    /// Replaces only the upcoming tracks after `current_index` without disturbing the current track.
+    pub fn replace_upcoming(&mut self, upcoming: Vec<Track>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let keep_len = (self.current_index + 1).min(self.entries.len());
+        self.entries.truncate(keep_len);
+        self.priority_next.clear();
+        for track in upcoming {
+            let id = self.next_entry_id;
+            self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+            self.entries.push(QueueEntry {
+                entry_id: id,
+                track,
+            });
+        }
+        self.rebuild_arc();
+    }
+
     pub fn clear_shuffle_state(&mut self) {
         self.shuffle_played_entries.clear();
         self.shuffle_history.clear();
     }
 
     pub fn set_shuffle(&mut self, enabled: bool) {
-        self.shuffle = enabled;
+        self.set_shuffle_with_seed(enabled, next_shuffle_seed());
+    }
+
+    /// Enables or disables Fisher-Yates shuffle deterministically using `seed`.
+    /// When enabling: pins the currently playing track at index `0`, keeps any explicit
+    /// `priority_next` items right after it, and Fisher-Yates shuffles the remaining entries.
+    /// When disabling: restores the original pre-shuffle order while keeping the current track selected.
+    pub fn set_shuffle_with_seed(&mut self, enabled: bool, seed: u64) {
         self.shuffle_played_entries.clear();
         self.shuffle_history.clear();
+
+        if enabled {
+            if !self.shuffle {
+                self.original_order = Some(self.entries.iter().map(|e| e.entry_id).collect());
+            }
+            self.shuffle = true;
+            if self.entries.len() > 1 {
+                // Pin currently playing track at front (index 0).
+                if self.current_index < self.entries.len() && self.current_index != 0 {
+                    self.entries.swap(0, self.current_index);
+                }
+                self.current_index = 0;
+
+                // Keep explicit "Play Next" entries right after current, then shuffle the rest.
+                let mut rest_start = 1usize;
+                let prio_ids: Vec<u64> = self.priority_next.iter().copied().collect();
+                for pid in prio_ids {
+                    if let Some(pos) = self.entries[rest_start..]
+                        .iter()
+                        .position(|e| e.entry_id == pid)
+                    {
+                        let abs_pos = rest_start + pos;
+                        if abs_pos != rest_start {
+                            let item = self.entries.remove(abs_pos);
+                            self.entries.insert(rest_start, item);
+                        }
+                        rest_start += 1;
+                    }
+                }
+                if rest_start < self.entries.len() {
+                    fisher_yates_shuffle(&mut self.entries[rest_start..], seed);
+                }
+            }
+            self.rebuild_arc();
+        } else {
+            let cur_id = self.current_entry_id();
+            self.shuffle = false;
+            if let Some(orig_ids) = self.original_order.take() {
+                let mut by_id: HashMap<u64, QueueEntry> = self
+                    .entries
+                    .drain(..)
+                    .map(|e| (e.entry_id, e))
+                    .collect();
+                let mut restored = Vec::with_capacity(by_id.len());
+                for id in orig_ids {
+                    if let Some(entry) = by_id.remove(&id) {
+                        restored.push(entry);
+                    }
+                }
+                // Preserve any entries that were somehow not in original_order at the end.
+                if !by_id.is_empty() {
+                    let mut leftovers: Vec<QueueEntry> = by_id.into_values().collect();
+                    leftovers.sort_by_key(|e| e.entry_id);
+                    restored.extend(leftovers);
+                }
+                self.entries = restored;
+                self.current_index = cur_id
+                    .and_then(|id| self.entries.iter().position(|e| e.entry_id == id))
+                    .unwrap_or(0);
+            }
+            self.rebuild_arc();
+        }
     }
 
     fn alloc_entry(&mut self, track: Track) -> QueueEntry {
@@ -121,21 +258,36 @@ impl QueueState {
         }
     }
 
+    fn insert_after_current_in_original(&mut self, anchor_id: Option<u64>, new_ids: &[u64]) {
+        let Some(ref mut orig) = self.original_order else {
+            return;
+        };
+        if let Some(aid) = anchor_id
+            && let Some(pos) = orig.iter().position(|&id| id == aid)
+        {
+            orig.splice((pos + 1)..(pos + 1), new_ids.iter().copied());
+        } else {
+            orig.extend(new_ids.iter().copied());
+        }
+    }
+
     /// Inserts `track` right after the current track AND prioritizes it in `priority_next`
     /// so it ALWAYS plays next even when Shuffle is active (and even if that track ID played earlier).
     pub fn enqueue_next(&mut self, track: Track) {
+        let anchor_id = self.current_entry_id();
         let entry = self.alloc_entry(track);
         let eid = entry.entry_id;
         if self.entries.is_empty() {
             self.entries.push(entry);
             self.current_index = 0;
         } else {
-            // Insert right after current_index + any already-queued priority items so repeated
-            // "Play Next" calls stack predictably (newest plays immediately next).
+            // Insert right after current_index so repeated "Play Next" calls stack predictably
+            // (newest plays immediately next).
             let insert_at = (self.current_index + 1).min(self.entries.len());
             self.entries.insert(insert_at, entry);
             self.priority_next.push_front(eid);
         }
+        self.insert_after_current_in_original(anchor_id, &[eid]);
         self.rebuild_arc();
     }
 
@@ -149,16 +301,23 @@ impl QueueState {
             self.replace_all(tracks, 0);
             return;
         }
+        let anchor_id = self.current_entry_id();
         let insert_at = (self.current_index + 1).min(self.entries.len());
         let new_entries: Vec<QueueEntry> =
             tracks.into_iter().map(|t| self.alloc_entry(t)).collect();
+        let new_ids: Vec<u64> = new_entries.iter().map(|e| e.entry_id).collect();
         self.entries.splice(insert_at..insert_at, new_entries);
+        self.insert_after_current_in_original(anchor_id, &new_ids);
         self.rebuild_arc();
     }
 
     pub fn enqueue_end(&mut self, track: Track) {
         let entry = self.alloc_entry(track);
+        let eid = entry.entry_id;
         self.entries.push(entry);
+        if let Some(ref mut orig) = self.original_order {
+            orig.push(eid);
+        }
         self.rebuild_arc();
     }
 
@@ -166,9 +325,14 @@ impl QueueState {
         if tracks.is_empty() {
             return;
         }
+        let mut new_ids = Vec::with_capacity(tracks.len());
         for t in tracks {
             let entry = self.alloc_entry(t);
+            new_ids.push(entry.entry_id);
             self.entries.push(entry);
+        }
+        if let Some(ref mut orig) = self.original_order {
+            orig.extend(new_ids);
         }
         self.rebuild_arc();
     }
@@ -185,6 +349,9 @@ impl QueueState {
             .map(|e| e.entry_id)
             .collect();
         self.current_index = self.current_index.saturating_sub(safe_count);
+        if let Some(ref mut orig) = self.original_order {
+            orig.retain(|id| !removed.contains(id));
+        }
         self.shuffle_played_entries.retain(|id| !removed.contains(id));
         self.shuffle_history.retain(|id| !removed.contains(id));
         self.priority_next.retain(|id| !removed.contains(id));
@@ -198,6 +365,9 @@ impl QueueState {
         let removed = self.entries.remove(idx);
         if idx < self.current_index {
             self.current_index = self.current_index.saturating_sub(1);
+        }
+        if let Some(ref mut orig) = self.original_order {
+            orig.retain(|&id| id != removed.entry_id);
         }
         self.shuffle_played_entries.remove(&removed.entry_id);
         self.shuffle_history.retain(|&id| id != removed.entry_id);
@@ -233,6 +403,9 @@ impl QueueState {
             let cur_id = cur.entry_id;
             self.entries = vec![cur];
             self.current_index = 0;
+            if let Some(ref mut orig) = self.original_order {
+                orig.retain(|&id| id == cur_id);
+            }
             self.shuffle_played_entries.retain(|&id| id == cur_id);
             self.shuffle_history.clear();
             self.priority_next.clear();
@@ -259,12 +432,23 @@ impl QueueState {
     }
 
     pub fn can_advance(&self, wave: bool, repeat_all: bool) -> bool {
-        !self.entries.is_empty() && ((!wave && repeat_all)
-            || if self.shuffle && !wave {
-                self.has_unplayed_shuffle_track()
-            } else {
-                self.current_index + 1 < self.len() || !self.priority_next.is_empty()
-            })
+        !self.entries.is_empty()
+            && ((!wave && repeat_all)
+                || if self.shuffle && !wave {
+                    self.has_unplayed_shuffle_track()
+                } else {
+                    self.current_index + 1 < self.len() || !self.priority_next.is_empty()
+                })
+    }
+
+    pub fn can_advance_available(
+        &self,
+        wave: bool,
+        repeat_all: bool,
+        unavailable: &HashSet<u64>,
+    ) -> bool {
+        self.peek_next_available_index(wave, repeat_all, unavailable)
+            .is_some()
     }
 
     pub fn has_unplayed_shuffle_track(&self) -> bool {
@@ -290,73 +474,142 @@ impl QueueState {
         self.entries.iter().position(|e| e.entry_id == entry_id)
     }
 
-    /// Deterministically previews the next track index (when predictable) for prebuffering & crossfade.
-    pub fn peek_next_index(&self, personal_wave: bool, repeat_all: bool) -> Option<usize> {
+    /// Unified next-track index selection shared by prebuffering, auto-advance, and unavailable-track skipping.
+    /// Because `self.entries` holds the active Fisher-Yates shuffled order when `self.shuffle` is enabled,
+    /// both `next()` and the UI Queue tab follow the exact same order.
+    fn next_index_candidate(
+        &self,
+        personal_wave: bool,
+        repeat_all: bool,
+        unavailable: &HashSet<u64>,
+    ) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
         }
+        let is_avail = |idx: usize| !unavailable.contains(&self.entries[idx].track.id);
+
+        // 1. Explicit "Play Next" priority ALWAYS wins (skipping unavailable entries).
         for &eid in &self.priority_next {
-            if let Some(idx) = self.find_index_by_entry_id(eid) {
+            if let Some(idx) = self.find_index_by_entry_id(eid)
+                && is_avail(idx)
+            {
                 return Some(idx);
             }
         }
+
+        let len = self.entries.len();
         if self.shuffle && !personal_wave {
+            if len == 1 {
+                return (repeat_all && is_avail(0)).then_some(0);
+            }
+            // Prefer unplayed entries forward from current_index, then wrap for any skipped entries.
+            for offset in 1..len {
+                let idx = (self.current_index + offset) % len;
+                let entry = &self.entries[idx];
+                if !self.shuffle_played_entries.contains(&entry.entry_id) && is_avail(idx) {
+                    return Some(idx);
+                }
+            }
+            // All unplayed entries exhausted (or unavailable): only wrap if repeat_all is enabled.
+            if repeat_all {
+                for offset in 1..=len {
+                    let idx = (self.current_index + offset) % len;
+                    if is_avail(idx) {
+                        return Some(idx);
+                    }
+                }
+            }
             return None;
         }
-        if self.current_index + 1 < self.entries.len() {
-            Some(self.current_index + 1)
-        } else if repeat_all && !personal_wave && self.entries.len() > 1 {
-            Some(0)
-        } else {
-            None
+
+        // Linear order (or personal wave).
+        for idx in (self.current_index + 1)..len {
+            if is_avail(idx) {
+                return Some(idx);
+            }
         }
+        if repeat_all && !personal_wave {
+            for idx in 0..=self.current_index {
+                if idx < len && is_avail(idx) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Deterministically previews the next track index for prebuffering & crossfade.
+    pub fn peek_next_index(&self, personal_wave: bool, repeat_all: bool) -> Option<usize> {
+        let empty = HashSet::new();
+        self.next_index_candidate(personal_wave, repeat_all, &empty)
+    }
+
+    /// Previews the next available (non-unavailable) track index.
+    pub fn peek_next_available_index(
+        &self,
+        personal_wave: bool,
+        repeat_all: bool,
+        unavailable: &HashSet<u64>,
+    ) -> Option<usize> {
+        self.next_index_candidate(personal_wave, repeat_all, unavailable)
     }
 
     /// Advances to the next track respecting:
-    /// 1. Explicit "Play Next" (`priority_next`) entries FIRST (even in shuffle or for already-played tracks!).
-    /// 2. Shuffle unplayed pool (pushing current entry onto `shuffle_history` so "Prev" goes back accurately!).
-    /// 3. Linear order otherwise.
-    pub fn advance_next(&mut self, personal_wave: bool, seed: usize) -> Option<Track> {
+    /// 1. Explicit "Play Next" (`priority_next`) entries FIRST.
+    /// 2. Active queue order (`entries`, which IS Fisher-Yates shuffled when `shuffle` is enabled).
+    /// 3. Recorded `shuffle_history` so `step_prev()` accurately navigates back.
+    pub fn advance_next(&mut self, personal_wave: bool, _seed: usize) -> Option<Track> {
+        let empty = HashSet::new();
+        self.advance_next_skipping_unavailable(personal_wave, true, &empty)
+    }
+
+    /// Advances to the next available track, skipping any track ID present in `unavailable`.
+    /// Returns `None` if no eligible track remains (preventing infinite loops).
+    pub fn advance_next_skipping_unavailable(
+        &mut self,
+        personal_wave: bool,
+        repeat_all: bool,
+        unavailable: &HashSet<u64>,
+    ) -> Option<Track> {
         if self.entries.is_empty() {
             return None;
         }
-        if let Some(cur_id) = self.current_entry_id() {
-            self.push_history(cur_id);
-        }
+        let prev_cur_id = self.current_entry_id();
 
         // 1. Explicit "Play Next" priority ALWAYS wins.
         while let Some(prio_eid) = self.priority_next.pop_front() {
-            if let Some(idx) = self.find_index_by_entry_id(prio_eid) {
-                if let Some(cur_id) = self.current_entry_id() {
-                    self.shuffle_played_entries.insert(cur_id);
+            if let Some(idx) = self.find_index_by_entry_id(prio_eid)
+                && !unavailable.contains(&self.entries[idx].track.id)
+            {
+                if let Some(cid) = prev_cur_id {
+                    self.push_history(cid);
+                    if self.shuffle {
+                        self.shuffle_played_entries.insert(cid);
+                    }
                 }
                 self.current_index = idx;
                 return Some(self.entries[idx].track.clone());
             }
         }
 
-        // 2. Shuffle mode (unless in linear personal wave).
-        if self.shuffle && !personal_wave && self.entries.len() > 1 {
-            let cur_id = self.entries[self.current_index].entry_id;
-            if !self.has_unplayed_shuffle_track() {
-                self.shuffle_played_entries.clear();
+        // 2. Follow active queue order (already Fisher-Yates shuffled when shuffle is on).
+        let target_idx = if self.shuffle && !personal_wave && !self.has_unplayed_shuffle_track() {
+            if !repeat_all {
+                return None;
             }
-            self.shuffle_played_entries.insert(cur_id);
-            let candidates: Vec<usize> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !self.shuffle_played_entries.contains(&e.entry_id))
-                .map(|(idx, _)| idx)
-                .collect();
-            self.current_index = if candidates.is_empty() {
-                (self.current_index + 1) % self.entries.len()
-            } else {
-                candidates[seed % candidates.len()]
-            };
+            self.shuffle_played_entries.clear();
+            self.next_index_candidate(personal_wave, true, unavailable)?
         } else {
-            self.current_index = (self.current_index + 1) % self.entries.len();
+            self.next_index_candidate(personal_wave, repeat_all, unavailable)?
+        };
+
+        if let Some(cid) = prev_cur_id {
+            self.push_history(cid);
+            if self.shuffle {
+                self.shuffle_played_entries.insert(cid);
+            }
         }
+        self.current_index = target_idx;
         Some(self.entries[self.current_index].track.clone())
     }
 
@@ -383,6 +636,24 @@ impl QueueState {
         }
         Some(self.entries[self.current_index].track.clone())
     }
+}
+
+/// Returns true when an error message indicates a track is likely unavailable
+/// (deleted, 404, 403 geo-block/forbidden, missing local file, no transcodings).
+pub fn is_permanent_unavailable_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("404")
+        || low.contains("not found")
+        || low.contains("не найден")
+        || low.contains("deleted")
+        || low.contains("удалён")
+        || low.contains("удален")
+        || low.contains("geo")
+        || low.contains("гео")
+        || low.contains("no transcoding")
+        || low.contains("нет доступных потоков")
+        || low.contains("403")
+        || low.contains("forbidden")
 }
 
 /// Classifies why playback of the active track failed.
@@ -522,36 +793,170 @@ mod tests {
 
     #[test]
     fn manual_jump_counts_as_played_in_shuffle() {
-        let mut q = QueueState::new(vec![mk_track(1,"A"),mk_track(2,"B"),mk_track(3,"C")],0,true);
+        let mut q = QueueState::new_with_seed(
+            vec![mk_track(1, "A"), mk_track(2, "B"), mk_track(3, "C")],
+            0,
+            true,
+            42,
+        );
+        // Track 1 is pinned at index 0.
+        assert_eq!(q.current_index(), 0);
+        assert_eq!(q.current_track().unwrap().id, 1);
+        let idx1_id = q.get(1).unwrap().id;
+        let idx2_id = q.get(2).unwrap().id;
+        assert_ne!(idx1_id, 1);
+        assert_ne!(idx2_id, 1);
+        assert_ne!(idx1_id, idx2_id);
+
         q.jump_to(1);
-        assert_eq!(q.advance_next(false,0).unwrap().id,3);
+        assert_eq!(q.advance_next(false, 0).unwrap().id, idx2_id);
     }
 
     #[test]
     fn moving_priority_track_respects_new_position() {
-        let mut q = QueueState::new(vec![mk_track(1,"A"),mk_track(2,"B")],0,false);
-        q.enqueue_next(mk_track(3,"C"));
-        q.move_item(1,2);
-        assert_eq!(q.peek_next_index(false,false),Some(1));
-        assert_eq!(q.advance_next(false,0).unwrap().id,2);
+        let mut q = QueueState::new(vec![mk_track(1, "A"), mk_track(2, "B")], 0, false);
+        q.enqueue_next(mk_track(3, "C"));
+        q.move_item(1, 2);
+        assert_eq!(q.peek_next_index(false, false), Some(1));
+        assert_eq!(q.advance_next(false, 0).unwrap().id, 2);
     }
 
     #[test]
     fn shuffle_prev_returns_actual_previous_track() {
-        let mut q = QueueState::new(
+        let mut q = QueueState::new_with_seed(
             vec![mk_track(1, "A"), mk_track(2, "B"), mk_track(3, "C")],
             0,
             true,
+            7,
         );
-        // From A (idx 0), seed=1 picks index 2 ("C") among unplayed [1, 2]
-        let next = q.advance_next(false, 1).unwrap();
-        assert_eq!(next.id, 3);
-        assert_eq!(q.current_index(), 2);
+        assert_eq!(q.current_track().unwrap().id, 1);
+        assert_eq!(q.current_index(), 0);
+        let expected_next_id = q.get(1).unwrap().id;
 
-        // Pressing Prev must return A (id 1), NOT neighbor B (id 2)!
+        // Advancing moves to index 1 in the shuffled order.
+        let next = q.advance_next(false, 0).unwrap();
+        assert_eq!(next.id, expected_next_id);
+        assert_eq!(q.current_index(), 1);
+
+        // Pressing Prev returns A (id 1) at index 0.
         let prev = q.step_prev().unwrap();
         assert_eq!(prev.id, 1);
         assert_eq!(q.current_index(), 0);
+
+        // Manual jump from index 0 to index 2 -> Prev returns A (id 1), not neighbor at index 1.
+        let jumped_id = q.jump_to(2).unwrap().id;
+        assert_eq!(jumped_id, q.get(2).unwrap().id);
+        let prev_after_jump = q.step_prev().unwrap();
+        assert_eq!(prev_after_jump.id, 1);
+        assert_eq!(q.current_index(), 0);
+    }
+
+    #[test]
+    fn shuffle_fisher_yates_changes_order_and_pins_current_track() {
+        let tracks: Vec<Track> = (1..=12).map(|i| mk_track(i, &format!("T{i}"))).collect();
+        let original_ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+        let mut q = QueueState::new(tracks, 4, false);
+        assert_eq!(q.current_track().unwrap().id, 5);
+        assert_eq!(q.current_index(), 4);
+
+        q.set_shuffle_with_seed(true, 0xDEAD_BEEF_CAFE_BABEu64);
+        assert!(q.shuffle);
+        // Current track (id 5) must stay pinned at index 0 so enabling shuffle never jumps tracks.
+        assert_eq!(q.current_index(), 0);
+        assert_eq!(q.current_track().unwrap().id, 5);
+
+        let shuffled_ids: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(shuffled_ids.len(), original_ids.len());
+        assert_ne!(
+            shuffled_ids[1..],
+            original_ids.iter().copied().filter(|&id| id != 5).collect::<Vec<_>>(),
+            "Fisher-Yates shuffle must actually permute the upcoming queue"
+        );
+        let mut sorted_shuffled = shuffled_ids.clone();
+        sorted_shuffled.sort();
+        assert_eq!(sorted_shuffled, original_ids);
+
+        // Stepping next() must follow the exact shuffled order visible in tracks_slice().
+        let mut visited = vec![q.current_track().unwrap().id];
+        for _ in 1..shuffled_ids.len() {
+            visited.push(q.advance_next(false, 0).unwrap().id);
+        }
+        assert_eq!(visited, shuffled_ids);
+
+        // Stepping prev() must walk back through the exact shuffled order.
+        for expected in shuffled_ids[..shuffled_ids.len() - 1].iter().rev() {
+            assert_eq!(q.step_prev().unwrap().id, *expected);
+        }
+
+        // peek_next_index must be deterministic in shuffle mode for gapless prebuffering.
+        assert_eq!(q.peek_next_index(false, false), Some(1));
+    }
+
+    #[test]
+    fn unshuffle_restores_original_order_and_keeps_current_track() {
+        let tracks: Vec<Track> = (1..=10).map(|i| mk_track(i, &format!("T{i}"))).collect();
+        let original_ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+        let mut q = QueueState::new(tracks, 2, false);
+        q.set_shuffle_with_seed(true, 12345);
+        // Advance a few tracks into the shuffled order.
+        let _ = q.advance_next(false, 0);
+        let current_before_unshuffle = q.advance_next(false, 0).unwrap().id;
+        let expected_restored_idx = original_ids
+            .iter()
+            .position(|&id| id == current_before_unshuffle)
+            .unwrap();
+
+        // Disable shuffle: original order restored AND currently playing track stays selected.
+        q.set_shuffle_with_seed(false, 0);
+        assert!(!q.shuffle);
+        let restored_ids: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(restored_ids, original_ids);
+        assert_eq!(q.current_track().unwrap().id, current_before_unshuffle);
+        assert_eq!(q.current_index(), expected_restored_idx);
+    }
+
+    #[test]
+    fn shuffle_preserves_original_order_across_enqueue_and_remove() {
+        let tracks: Vec<Track> = (1..=6).map(|i| mk_track(i, &format!("T{i}"))).collect();
+        let mut q = QueueState::new(tracks, 0, false);
+        q.set_shuffle_with_seed(true, 999);
+        q.enqueue_end(mk_track(99, "End"));
+        if let Some(rm_idx) = q.tracks_slice().iter().position(|t| t.id == 3) {
+            assert!(q.remove_at(rm_idx));
+        }
+        q.set_shuffle_with_seed(false, 0);
+        let ids: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 4, 5, 6, 99]);
+        assert_eq!(q.current_track().unwrap().id, 1);
+    }
+
+    #[test]
+    fn advance_next_skips_unavailable_and_stops_when_all_unavailable() {
+        let mut q = QueueState::new(
+            vec![mk_track(1, "A"), mk_track(2, "Bad1"), mk_track(3, "Bad2"), mk_track(4, "Good")],
+            0,
+            false,
+        );
+        let mut unavailable = HashSet::new();
+        unavailable.insert(2);
+        unavailable.insert(3);
+
+        assert_eq!(q.peek_next_available_index(false, false, &unavailable), Some(3));
+        assert!(q.can_advance_available(false, false, &unavailable));
+        assert_eq!(
+            q.advance_next_skipping_unavailable(false, false, &unavailable)
+                .unwrap()
+                .id,
+            4
+        );
+        // Mark remaining tracks unavailable as well -> must terminate cleanly with None.
+        unavailable.insert(1);
+        unavailable.insert(4);
+        assert!(!q.can_advance_available(false, true, &unavailable));
+        assert!(
+            q.advance_next_skipping_unavailable(false, true, &unavailable)
+                .is_none()
+        );
     }
 
     #[test]

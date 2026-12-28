@@ -3,50 +3,107 @@
 mod crash;
 mod tray_menu;
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-use eframe::egui_wgpu::{self, wgpu};
 use parking_lot::Mutex;
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-use rc_ui::RustsoundApp;
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, new_wake_slot, wake_ui};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // High-resolution master logo (preserves exact aspect ratio when rendered to icons & taskbar)
-const LOGO_HD_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
+const LOGO_HD_PNG: &[u8] = include_bytes!("../assets/logo_hd.png");
 
-// A minimized winit window may stop receiving frames altogether.
-// Ask Windows to reclaim cold resident pages once per idle period,
-// never during active playback or on every background tick.
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-fn watch_idle_window(hwnd: isize, snapshot: Arc<Mutex<TrayMenuSnapshot>>) {
-    use std::time::Duration;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+thread_local! {
+    static LAST_PANIC_LOC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
-    let _ = std::thread::Builder::new().name("idle-memory".into()).spawn(move || {
-        let mut idle_ticks = 0u8;
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if unsafe { IsWindow(hwnd as *mut _) } == 0 {
-                break;
-            }
-            if !rc_ui::win_dwm::is_window_hidden_or_minimized(hwnd) || snapshot.lock().is_playing {
-                idle_ticks = 0;
-                continue;
-            }
-            idle_ticks = idle_ticks.saturating_add(1);
-            if idle_ticks == 5 {
-                // Both sentinel values trim the working set without setting a permanent cap.
-                unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn is_graphics_related_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "window initialization",
+        "open_window",
+        "windowsplatform",
+        "d3d11",
+        "d3d_",
+        "dxgi",
+        "directx",
+        "directcomposition",
+        "swapchain",
+        "swap chain",
+        "shader",
+        "hlsl",
+        "gpu",
+        "adapter",
+        "graphics",
+        "renderer",
+        "warp",
+        "device removed",
+        "device lost",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_graphics_panic_location(loc: &str) -> bool {
+    let lower = loc.to_ascii_lowercase();
+    [
+        "gpui_renderer_d3d11",
+        "gpui_platform_windows",
+        "directx_renderer",
+        "directx_devices",
+        "directx_atlas",
+        "d3d11",
+        "dxgi",
+        "wgpu",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn install_nimbus_crash_log_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        LAST_PANIC_LOC.with(|slot| {
+            *slot.borrow_mut() = Some(loc.clone());
+        });
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let dir = std::path::PathBuf::from(appdata).join("Nimbus");
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("crash.log");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                use std::io::Write as _;
+                let payload = panic_payload_message(info.payload());
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(
+                    file,
+                    "\n=== Nimbus Panic ===\nLocation: {loc}\nMessage: {payload}\nBacktrace:\n{bt}"
+                );
             }
         }
-    });
+        prev(info);
+    }));
 }
 
 fn main() {
     crash::install_crash_hook();
+    install_nimbus_crash_log_hook();
     let _ = tracing_subscriber::fmt()
         // A GUI launch can inherit closed console pipes. Logging must not panic
         // on a second write to stderr when the primary writer is gone.
@@ -104,12 +161,10 @@ fn main() {
     let tray_snapshot: Arc<Mutex<TrayMenuSnapshot>> =
         Arc::new(Mutex::new(TrayMenuSnapshot::default()));
     let (_tray_guard, tray_rx) = setup_system_tray(wake_slot.clone(), tray_snapshot.clone());
-
-    let app_init_error = Arc::new(Mutex::new(None::<String>));
+    spawn_window_icon_setter();
 
     #[cfg(feature = "gpui-ui")]
     let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
-        let _ = &app_init_error;
         let opts = rc_gpui::GpuiLaunchOptions {
             start_minimized: start_minimized && _tray_guard.is_some(),
             safe_mode,
@@ -123,111 +178,45 @@ fn main() {
         }))
     };
 
-    #[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-    let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
-        let window_icon = build_window_icon();
-        let preopened_storage = rc_core::Storage::open().ok();
-        let saved_win_size: [f32; 2] = preopened_storage
-            .as_ref()
-            .and_then(|st| st.get_json::<[f32; 2]>("main_window_size_v1"))
-            .unwrap_or([1360.0, 840.0]);
-        let (initial_size, initial_pos) = initial_window_geometry(saved_win_size);
-
-        // DX12 primary for crisp DWM Acrylic/Mica on Win10/11 with safe fallback to Vulkan/GL + LowPower GPU!
-        let mut wgpu_config = egui_wgpu::WgpuConfiguration::default();
-        if let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_config.wgpu_setup {
-            setup.instance_descriptor.backends = if warp_mode {
-                setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-                    adapters
-                        .iter()
-                        .find(|adapter| {
-                            adapter.get_info().device_type == wgpu::DeviceType::Cpu
-                                && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
-                        })
-                        .cloned()
-                        .ok_or_else(|| "Microsoft WARP adapter unavailable".to_string())
-                }));
-                wgpu::Backends::DX12
-            } else if safe_mode {
-                wgpu::Backends::VULKAN | wgpu::Backends::GL
-            } else {
-                wgpu::Backends::DX12 | wgpu::Backends::GL
-            };
-            setup.power_preference = wgpu::PowerPreference::LowPower;
-        }
-
-        let mut viewport = egui::ViewportBuilder::default()
-            .with_title("Nimbus")
-            .with_inner_size(initial_size)
-            .with_min_inner_size([560.0, 460.0])
-            .with_decorations(false)
-            .with_maximized(true)
-            .with_transparent(!safe_mode)
-            .with_visible(!start_minimized || _tray_guard.is_none());
-        if let Some(pos) = initial_pos {
-            viewport = viewport.with_position(pos);
-        }
-        if let Some(ico) = window_icon {
-            viewport = viewport.with_icon(Arc::new(ico));
-        }
-
-        let native_options = eframe::NativeOptions {
-            viewport,
-            wgpu_options: wgpu_config,
-            ..Default::default()
-        };
-
-        let wake_for_app = wake_slot.clone();
-        let tray_snap_for_app = tray_snapshot.clone();
-        let init_error = app_init_error.clone();
-        let mut preopened_storage = preopened_storage;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            eframe::run_native(
-                "Nimbus",
-                native_options,
-                Box::new(move |cc| {
-                    let hwnd = rc_ui::win_dwm::extract_hwnd(cc);
-                    let idle_snapshot = tray_snap_for_app.clone();
-                    let egui_ctx = cc.egui_ctx.clone();
-                    *wake_for_app.lock() = Some(Arc::new(move || egui_ctx.request_repaint()));
-                    let app = RustsoundApp::launch(
-                        cc,
-                        tray_rx,
-                        tray_snap_for_app,
-                        safe_mode,
-                        preopened_storage.take(),
-                    )
-                    .map_err(|error| {
-                        *init_error.lock() = Some(format!("{error:#}"));
-                        Box::<dyn std::error::Error + Send + Sync>::from(error)
-                    })?;
-                    if hwnd != 0 {
-                        watch_idle_window(hwnd, idle_snapshot);
-                    }
-                    Ok(app)
-                }),
-            )
-            .map_err(|e| format!("{e}"))
-        }))
-    };
-
-    #[cfg(not(any(feature = "egui-ui", feature = "gpui-ui")))]
-    compile_error!("Enable either the `egui-ui` or `gpui-ui` feature on `rc-app`.");
+    #[cfg(not(feature = "gpui-ui"))]
+    compile_error!("Enable the `gpui-ui` feature on `rc-app`.");
 
     match run_result {
         Ok(Ok(())) => {}
         other => {
-            let reason = match &other {
-                Ok(Err(e)) => e.clone(),
-                _ => "Сбой инициализации графики (GPU)".to_string(),
+            let (reason, is_panic, is_graphics_failure) = match &other {
+                Ok(Err(e)) => (e.clone(), false, is_graphics_related_error(e)),
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    let loc = LAST_PANIC_LOC.with(|slot| slot.borrow_mut().take());
+                    let gfx = is_graphics_related_error(&msg)
+                        || loc.as_deref().is_some_and(is_graphics_panic_location);
+                    let details = match loc.as_deref() {
+                        Some(l) => format!("PANIC at {l}: {msg}"),
+                        None => format!("PANIC: {msg}"),
+                    };
+                    (details, true, gfx)
+                }
+                Ok(Ok(())) => unreachable!(),
             };
-            let init_error = app_init_error.lock().take();
-            startup_log(stage, init_error.as_deref().unwrap_or(&reason));
-            if let Some(error) = init_error {
+            startup_log(stage, &reason);
+            if !is_graphics_failure {
+                let extra_log = if is_panic {
+                    "\nЖурнал падения: %APPDATA%\\Nimbus\\crash.log"
+                } else {
+                    ""
+                };
+                let title = if is_panic {
+                    "Внутренняя ошибка Nimbus (не связана с видеокартой):"
+                } else {
+                    "Не удалось запустить Nimbus:"
+                };
                 show_startup_error(&format!(
-                    "Не удалось открыть Nimbus.\n\n{error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                    "{title}\n\n{reason}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log{extra_log}"
                 ));
-            } else if !warp_mode {
+                std::process::exit(1);
+            }
+            if !warp_mode {
                 let next_stage = if safe_mode { "--safe-warp" } else { "--safe" };
                 // Event loop permits one instance per process.
                 drop(_tray_guard);
@@ -243,12 +232,12 @@ fn main() {
                 }) {
                     Ok(_) => return,
                     Err(error) => show_startup_error(&format!(
-                        "Не удалось запустить режим совместимости: {error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                        "Не удалось запустить режим совместимости: {error}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log"
                     )),
                 }
             } else {
                 show_startup_error(&format!(
-                    "Не удалось открыть окно Rustsound через программный рендерер.\n\n{reason}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                    "Не удалось открыть окно Nimbus через программный рендерер.\n\n{reason}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log"
                 ));
             }
             std::process::exit(1);
@@ -256,44 +245,9 @@ fn main() {
     }
 }
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-fn initial_window_geometry(saved_size: [f32; 2]) -> ([f32; 2], Option<egui::Pos2>) {
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetDC, GetDeviceCaps, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, ReleaseDC,
-    };
-    unsafe {
-        let dc = GetDC(std::ptr::null_mut());
-        let dpi = GetDeviceCaps(dc, 90).max(96) as f32;
-        let _ = ReleaseDC(std::ptr::null_mut(), dc);
-        let scale = dpi / 96.0;
-        let mon = MonitorFromPoint(
-            windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-            MONITOR_DEFAULTTOPRIMARY,
-        );
-        if mon.is_null() {
-            return ([saved_size[0].clamp(680.0, 1920.0), saved_size[1].clamp(540.0, 1200.0)], None);
-        }
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut info) == 0 {
-            return ([saved_size[0].clamp(680.0, 1920.0), saved_size[1].clamp(540.0, 1200.0)], None);
-        }
-        let work_w = ((info.rcWork.right - info.rcWork.left) as f32 / scale).max(600.0);
-        let work_h = ((info.rcWork.bottom - info.rcWork.top) as f32 / scale).max(480.0);
-        let min_w = (work_w - 24.0).clamp(560.0, 960.0);
-        let min_h = (work_h - 32.0).clamp(460.0, 640.0);
-        let logical_w = saved_size[0].clamp(min_w, (work_w - 16.0).max(min_w));
-        let logical_h = saved_size[1].clamp(min_h, (work_h - 24.0).max(min_h));
-        let x = info.rcWork.left as f32 / scale + (work_w - logical_w) * 0.5;
-        let y = info.rcWork.top as f32 / scale + (work_h - logical_h) * 0.5;
-        ([logical_w, logical_h], Some(egui::Pos2::new(x, y)))
-    }
-}
-
 fn startup_log(stage: &str, message: &str) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("Rustsound-Startup.log");
+    let path = std::env::temp_dir().join("Nimbus-Startup.log");
     if std::fs::metadata(&path).is_ok_and(|info| info.len() > 256 * 1024) {
         let _ = std::fs::remove_file(&path);
     }
@@ -305,7 +259,7 @@ fn startup_log(stage: &str, message: &str) {
 fn show_startup_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-    let title: Vec<u16> = "Rustsound".encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Nimbus".encode_utf16().chain([0]).collect();
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -329,7 +283,7 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Ensures only one Rustsound instance runs at a time; focuses the existing window and forwards URLs if already open.
+/// Ensures only one Nimbus instance runs at a time; focuses the existing window and forwards URLs if already open.
 fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -337,14 +291,14 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
         FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
 
-    let mutex_name: Vec<u16> = "Local\\Rustsound_SingleInstance_Mutex_v1\0"
+    let mutex_name: Vec<u16> = "Local\\Nimbus_SingleInstance_Mutex_v1\0"
         .encode_utf16()
         .collect();
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
         if handle.is_null() {
             show_startup_error(
-                "Не удалось создать блокировку экземпляра Rustsound. Повтори запуск.",
+                "Не удалось создать блокировку экземпляра Nimbus. Повтори запуск.",
             );
             return None;
         }
@@ -354,8 +308,12 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
                     show_startup_error("Не удалось передать ссылку SoundCloud.");
                 }
             }
-            let title: Vec<u16> = "Rustsound\0".encode_utf16().collect();
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            let title_nimbus: Vec<u16> = "Nimbus\0".encode_utf16().collect();
+            let title_legacy: Vec<u16> = "Rustsound\0".encode_utf16().collect();
+            let mut hwnd = FindWindowW(std::ptr::null(), title_nimbus.as_ptr());
+            if hwnd.is_null() {
+                hwnd = FindWindowW(std::ptr::null(), title_legacy.as_ptr());
+            }
             if !hwnd.is_null() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -368,71 +326,134 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
     }
 }
 
-/// Builds a razor-sharp, aspect-ratio-preserving icon inside a rounded dark obsidian badge (zero horizontal squashing!).
+/// Resizes the full-color high-resolution Nimbus squircle app icon (`LOGO_HD_PNG`) cleanly for tray/taskbar icons.
 fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
     let img = image::load_from_memory(LOGO_HD_PNG).ok()?;
-    let (src_w, src_h) = (img.width().max(1), img.height().max(1));
-    let pad = ((target_sz as f32) * 0.13).round() as u32;
-    let inner = target_sz.saturating_sub(pad * 2).max(8);
-
-    let scale = (inner as f32 / src_w as f32).min(inner as f32 / src_h as f32);
-    let draw_w = ((src_w as f32 * scale).round() as u32).clamp(1, inner);
-    let draw_h = ((src_h as f32 * scale).round() as u32).clamp(1, inner);
-    let logo_scaled = img
-        .resize_exact(draw_w, draw_h, image::imageops::FilterType::Lanczos3)
+    let resized = img
+        .resize_exact(target_sz, target_sz, image::imageops::FilterType::Lanczos3)
         .to_rgba8();
-
-    let mut out = vec![0u8; (target_sz * target_sz * 4) as usize];
-    let fw = target_sz as f32;
-    let r = fw * 0.23;
-
-    // 1. Draw anti-aliased rounded obsidian square background
-    for y in 0..target_sz {
-        for x in 0..target_sz {
-            let idx = ((y * target_sz + x) * 4) as usize;
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let qx = (px - fw * 0.5).abs() - (fw * 0.5 - r);
-            let qy = (py - fw * 0.5).abs() - (fw * 0.5 - r);
-            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - r;
-            let coverage = (0.5 - dist).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
-            }
-            out[idx] = 16;
-            out[idx + 1] = 17;
-            out[idx + 2] = 21;
-            out[idx + 3] = (coverage * 255.0).round() as u8;
-        }
-    }
-
-    // 2. Alpha-composite centered aspect-preserved crisp white logo on top
-    let ox = (target_sz - draw_w) / 2;
-    let oy = (target_sz - draw_h) / 2;
-    for y in 0..draw_h {
-        for x in 0..draw_w {
-            let sp = logo_scaled.get_pixel(x, y);
-            let fa = sp[3] as f32 / 255.0;
-            if fa <= 0.001 {
-                continue;
-            }
-            let idx = (((oy + y) * target_sz + (ox + x)) * 4) as usize;
-            out[idx] = (255.0 * fa + out[idx] as f32 * (1.0 - fa)).round() as u8;
-            out[idx + 1] = (255.0 * fa + out[idx + 1] as f32 * (1.0 - fa)).round() as u8;
-            out[idx + 2] = (255.0 * fa + out[idx + 2] as f32 * (1.0 - fa)).round() as u8;
-        }
-    }
-    Some(out)
+    Some(resized.into_raw())
 }
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
-fn build_window_icon() -> Option<egui::IconData> {
-    let rgba = render_crisp_badge_rgba(256)?;
-    Some(egui::IconData {
-        rgba,
-        width: 256,
-        height: 256,
-    })
+/// Converts RGBA pixels into a 32-bit alpha Windows `HICON`.
+unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    // Negative height creates a top-down DIB matching image row order.
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbm_color = unsafe {
+        CreateDIBSection(
+            std::ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if hbm_color.is_null() || bits.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let px_count = (w * h) as usize;
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, px_count * 4) };
+    for i in 0..px_count {
+        let s = i * 4;
+        // Windows HICON uses BGRA channel order.
+        dst[s] = rgba[s + 2];
+        dst[s + 1] = rgba[s + 1];
+        dst[s + 2] = rgba[s];
+        dst[s + 3] = rgba[s + 3];
+    }
+
+    let hbm_mask = unsafe { CreateBitmap(w, h, 1, 1, std::ptr::null()) };
+    if hbm_mask.is_null() {
+        unsafe {
+            DeleteObject(hbm_color);
+        }
+        return std::ptr::null_mut();
+    }
+
+    let ii = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let hicon = unsafe { CreateIconIndirect(&ii) };
+    unsafe {
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+    }
+    hicon
+}
+
+/// Applies the full-color multi-size Nimbus icon to the main window (`ICON_SMALL` + `ICON_BIG`)
+/// via `WM_SETICON` once the GPUI window is registered, ensuring crisp titlebar, taskbar, and Alt+Tab icons.
+fn spawn_window_icon_setter() {
+    let _ = std::thread::Builder::new()
+        .name("rc-window-icon".to_string())
+        .spawn(|| {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, GetSystemMetrics, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+                SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+            };
+
+            let title: Vec<u16> = "Nimbus\0".encode_utf16().collect();
+            let my_pid = std::process::id();
+            let mut target_hwnd = std::ptr::null_mut();
+
+            for _ in 0..80 {
+                let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+                if !hwnd.is_null() {
+                    let mut pid = 0u32;
+                    unsafe {
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                    }
+                    if pid == my_pid {
+                        target_hwnd = hwnd;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if target_hwnd.is_null() {
+                return;
+            }
+
+            let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.clamp(32, 256) as u32;
+            let sm_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
+
+            if let Some(big_rgba) = render_crisp_badge_rgba(big_sz) {
+                let hicon_big = unsafe { create_hicon_from_rgba(&big_rgba, big_sz as i32, big_sz as i32) };
+                if !hicon_big.is_null() {
+                    unsafe {
+                        SendMessageW(target_hwnd, WM_SETICON, ICON_BIG as usize, hicon_big as isize);
+                    }
+                }
+            }
+            if let Some(sm_rgba) = render_crisp_badge_rgba(sm_sz) {
+                let hicon_sm = unsafe { create_hicon_from_rgba(&sm_rgba, sm_sz as i32, sm_sz as i32) };
+                if !hicon_sm.is_null() {
+                    unsafe {
+                        SendMessageW(target_hwnd, WM_SETICON, ICON_SMALL as usize, hicon_sm as isize);
+                    }
+                }
+            }
+        });
 }
 
 fn setup_system_tray(
@@ -445,7 +466,7 @@ fn setup_system_tray(
     };
 
     let Ok(tray) = TrayIconBuilder::new()
-        .with_tooltip("Rustsound — Native SoundCloud Client")
+        .with_tooltip("Nimbus — Native SoundCloud Client")
         .with_icon(icon)
         .build()
     else {
@@ -455,8 +476,8 @@ fn setup_system_tray(
     let (tx, rx) = mpsc::channel();
 
     // Event-driven TrayIconEvent listener:
-    // - Left click / double click: open Rustsound window
-    // - Right click: open custom obsidian-dark + orange owner-drawn Rustsound tray menu!
+    // - Left click / double click: open Nimbus window
+    // - Right click: open custom obsidian-dark + orange owner-drawn Nimbus tray menu!
     let _ = std::thread::Builder::new()
         .name("rc-tray-click".to_string())
         .spawn(move || {
@@ -486,4 +507,44 @@ fn setup_system_tray(
         });
 
     (Some(tray), Some(rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_error_classifier_skips_ui_layout_panics() {
+        let msg = "min > max, or either was NaN. min = 200.0, max = 164.8";
+        let loc = "crates/rc-gpui/src/views/shell.rs:722:10";
+        assert!(!is_graphics_related_error(msg));
+        assert!(!is_graphics_panic_location(loc));
+        assert!(!is_graphics_related_error("database disk image is malformed"));
+    }
+
+    #[test]
+    fn graphics_error_classifier_matches_real_gpu_failures() {
+        assert!(is_graphics_related_error(
+            "GPUI window initialization failed: DXGI_ERROR_DEVICE_REMOVED"
+        ));
+        assert!(is_graphics_related_error(
+            "GPUI WindowsPlatform initialization failed: error"
+        ));
+        assert!(is_graphics_panic_location(
+            "vendor/gpui_renderer_d3d11/src/directx_devices.rs:155:10"
+        ));
+        assert!(is_graphics_panic_location(
+            "crates/gpui_platform_windows/src/window.rs:42:5"
+        ));
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_str_and_string() {
+        let s: &str = "layout boom";
+        let owned = String::from("owned boom");
+        let other: i32 = 42;
+        assert_eq!(panic_payload_message(&s), "layout boom");
+        assert_eq!(panic_payload_message(&owned), "owned boom");
+        assert_eq!(panic_payload_message(&other), "non-string panic payload");
+    }
 }

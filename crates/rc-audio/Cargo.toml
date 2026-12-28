@@ -16,6 +16,7 @@ bytemuck.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+flate2.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 symphonia.workspace = true

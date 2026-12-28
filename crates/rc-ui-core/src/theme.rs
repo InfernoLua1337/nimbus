@@ -285,12 +285,12 @@ impl CustomStudioConfig {
         Self {
             preset_name: "New Dark".to_string(),
             dynamic_album_accent: false,
-            accent_color: [245, 246, 250, 255],
-            secondary_accent: [108, 134, 186, 255],
-            bg_tint: [10, 13, 20, 255],
-            card_tint: [22, 26, 36, 210],
-            text_primary: [244, 246, 251, 255],
-            text_secondary: [154, 162, 180, 255],
+            accent_color: [245, 245, 245, 255],
+            secondary_accent: [148, 148, 148, 255],
+            bg_tint: [14, 14, 14, 255],
+            card_tint: [26, 26, 26, 210],
+            text_primary: [245, 245, 245, 255],
+            text_secondary: [176, 176, 176, 255],
             blur_strength: 0.85,
             panel_opacity: 0.72,
             border_opacity: 0.08,
@@ -329,12 +329,12 @@ impl CustomStudioConfig {
     pub fn preset_new_light() -> Self {
         let mut s = Self::preset_new_dark();
         s.preset_name = "New Light".to_string();
-        s.accent_color = [20, 24, 34, 255];
-        s.secondary_accent = [110, 138, 196, 255];
-        s.bg_tint = [238, 242, 249, 255];
+        s.accent_color = [24, 24, 24, 255];
+        s.secondary_accent = [132, 132, 132, 255];
+        s.bg_tint = [240, 240, 240, 255];
         s.card_tint = [255, 255, 255, 214];
-        s.text_primary = [18, 22, 32, 255];
-        s.text_secondary = [92, 100, 120, 255];
+        s.text_primary = [20, 20, 20, 255];
+        s.text_secondary = [88, 88, 88, 255];
         s.border_opacity = 0.10;
         s.glow_intensity = 0.36;
         s
@@ -626,16 +626,81 @@ impl Default for UiThemeState {
     }
 }
 
-/// Извлекает сочный доминантный цвет из обложки трека (для Hero-баннера SoundCloud и Dynamic Accent).
-pub fn extract_dominant_accent(rgba: &[u8]) -> Option<[u8; 4]> {
+/// Классификация цветовой палитры загруженной обложки трека.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverColorClass {
+    /// Выраженная цветная обложка с достаточной долей насыщенных пикселей.
+    Chromatic([u8; 3]),
+    /// Светлая / белая / серебристая ахроматическая обложка.
+    MonochromeLight,
+    /// Тёмная / чёрная / серая Ч/Б обложка.
+    MonochromeDark,
+}
+
+impl CoverColorClass {
+    #[inline]
+    pub fn is_monochrome(self) -> bool {
+        matches!(self, Self::MonochromeLight | Self::MonochromeDark)
+    }
+
+    #[inline]
+    pub fn chromatic_accent(self) -> Option<[u8; 4]> {
+        match self {
+            Self::Chromatic([r, g, b]) => Some([r, g, b, 255]),
+            Self::MonochromeLight | Self::MonochromeDark => None,
+        }
+    }
+
+    /// Акцент для основного фона окна: нейтральный серый (`R == G == B`) для Ч/Б и белых обложек.
+    #[inline]
+    pub fn backdrop_accent(self, is_light_theme: bool) -> [u8; 4] {
+        match self {
+            Self::Chromatic([r, g, b]) => [r, g, b, 255],
+            Self::MonochromeLight => {
+                if is_light_theme {
+                    [156, 156, 156, 255]
+                } else {
+                    [128, 128, 128, 255]
+                }
+            }
+            Self::MonochromeDark => {
+                if is_light_theme {
+                    [124, 124, 124, 255]
+                } else {
+                    [96, 96, 96, 255]
+                }
+            }
+        }
+    }
+}
+
+/// Классифицирует загруженную обложку трека по **доле насыщенных пикселей** (устойчиво к
+/// одному маленькому яркому пятну вроде красного каблука, логотипа или оттенка кожи).
+///
+/// Возвращает:
+/// - `None`, если изображение пустое / полностью прозрачное;
+/// - `Some(CoverColorClass::MonochromeLight)` для белых / светло-серых обложек;
+/// - `Some(CoverColorClass::MonochromeDark)` для тёмных Ч/Б / серых обложек;
+/// - `Some(CoverColorClass::Chromatic([r, g, b]))` для цветных обложек.
+pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
     if rgba.len() < 16 {
         return None;
     }
     let mut buckets = [(0u64, 0u64, 0u64, 0u64); 12];
+    let mut bucket_counts = [0usize; 12];
     let step = (rgba.len() / 4 / 1024).max(1) * 4;
+    let mut total_sampled: usize = 0;
+    let mut chromatic_count: usize = 0;
+    let mut vivid_count: usize = 0;
+    let mut lum_sum: f32 = 0.0;
 
     let mut i = 0;
     while i + 3 < rgba.len() {
+        if rgba[i + 3] < 16 {
+            i += step;
+            continue;
+        }
+        total_sampled += 1;
         let r = rgba[i] as f32 / 255.0;
         let g = rgba[i + 1] as f32 / 255.0;
         let b = rgba[i + 2] as f32 / 255.0;
@@ -643,8 +708,13 @@ pub fn extract_dominant_accent(rgba: &[u8]) -> Option<[u8; 4]> {
         let min_c = r.min(g).min(b);
         let delta = max_c - min_c;
         let sat = if max_c > 0.01 { delta / max_c } else { 0.0 };
+        lum_sum += 0.299 * r + 0.587 * g + 0.114 * b;
 
-        if sat > 0.18 && max_c > 0.16 && max_c < 0.96 {
+        if sat > 0.35 && max_c > 0.18 && max_c < 0.96 {
+            vivid_count += 1;
+        }
+        if sat > 0.22 && max_c > 0.15 && max_c < 0.97 {
+            chromatic_count += 1;
             let hue = if delta < 0.0001 {
                 0.0
             } else if (max_c - r).abs() < 0.001 {
@@ -660,17 +730,58 @@ pub fn extract_dominant_accent(rgba: &[u8]) -> Option<[u8; 4]> {
             buckets[idx].1 += (rgba[i] as u64) * w;
             buckets[idx].2 += (rgba[i + 1] as u64) * w;
             buckets[idx].3 += (rgba[i + 2] as u64) * w;
+            bucket_counts[idx] += 1;
         }
         i += step;
     }
 
-    let best = buckets.iter().max_by_key(|b| b.0)?;
-    if best.0 == 0 {
+    if total_sampled == 0 {
         return None;
+    }
+    let mean_lum = lum_sum / total_sampled as f32;
+    let mono = if mean_lum >= 0.56 {
+        CoverColorClass::MonochromeLight
+    } else {
+        CoverColorClass::MonochromeDark
+    };
+
+    let chromatic_ratio = chromatic_count as f32 / total_sampled as f32;
+    let vivid_ratio = vivid_count as f32 / total_sampled as f32;
+    // Reject mostly white/black/grey covers where only a small patch (heel, logo, skin/beige) has color.
+    if chromatic_ratio < 0.13 || (vivid_ratio < 0.04 && chromatic_ratio < 0.24) {
+        return Some(mono);
+    }
+
+    let Some((best_idx, best)) = buckets.iter().enumerate().max_by_key(|(_, b)| b.0) else {
+        return Some(mono);
+    };
+    if best.0 == 0 {
+        return Some(mono);
+    }
+    let best_ratio = bucket_counts[best_idx] as f32 / total_sampled as f32;
+    if best_ratio < 0.06 {
+        return Some(mono);
     }
     let mut r = (best.1 / best.0) as f32;
     let mut g = (best.2 / best.0) as f32;
     let mut b = (best.3 / best.0) as f32;
+
+    // Double-check resulting HSL saturation so dull brown/grey averages never masquerade as chromatic.
+    let (rn, gn, bn) = (r / 255.0, g / 255.0, b / 255.0);
+    let max_c = rn.max(gn).max(bn);
+    let min_c = rn.min(gn).min(bn);
+    let delta = max_c - min_c;
+    let l = 0.5 * (max_c + min_c);
+    let hsl_s = if delta <= 1e-5 {
+        0.0
+    } else if l > 0.5 {
+        delta / (2.0 - max_c - min_c).max(1e-5)
+    } else {
+        delta / (max_c + min_c).max(1e-5)
+    };
+    if hsl_s < 0.22 {
+        return Some(mono);
+    }
 
     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
     if lum < 110.0 {
@@ -680,12 +791,118 @@ pub fn extract_dominant_accent(rgba: &[u8]) -> Option<[u8; 4]> {
         b = (b * boost).min(255.0);
     }
 
-    Some([r as u8, g as u8, b as u8, 255])
+    Some(CoverColorClass::Chromatic([r as u8, g as u8, b as u8]))
+}
+
+/// Извлекает сочный доминантный цвет из обложки трека (для Hero-баннера SoundCloud и Dynamic Accent).
+/// Возвращает `None` для белых, чёрных, серых и преимущественно ахроматических обложек.
+pub fn extract_dominant_accent(rgba: &[u8]) -> Option<[u8; 4]> {
+    classify_cover_colors(rgba)?.chromatic_accent()
+}
+
+/// Подмешивает тон `accent` в чистый нейтральный графит/жемчуг (`R == G == B`).
+/// - Для `MonochromeLight` / `MonochromeDark` (когда `animated_accent` сошёлся к серому,
+///   `spread <= 2`) или строго серого `accent` (`spread == 0`) тинт равен строго `0%`.
+/// - Во время плавного перехода между цветной и Ч/Б обложкой сила тинта пропорционально
+///   затухает по `spread`, поэтому поверхности перекрашиваются без скачков вместе с `animated_accent`.
+#[inline]
+pub fn adaptive_tint_rgb(
+    base_gray: u8,
+    accent: [u8; 3],
+    strength: f32,
+    cover_class: Option<CoverColorClass>,
+) -> [u8; 3] {
+    let max_c = accent[0].max(accent[1]).max(accent[2]);
+    let min_c = accent[0].min(accent[1]).min(accent[2]);
+    let spread = max_c.saturating_sub(min_c);
+    if spread == 0 || (cover_class.is_some_and(CoverColorClass::is_monochrome) && spread <= 2) {
+        return [base_gray, base_gray, base_gray];
+    }
+    let chroma_weight = (spread as f32 / 24.0).clamp(0.0, 1.0);
+    let t = (strength * chroma_weight).clamp(0.0, 1.0);
+    let b = base_gray as f32;
+    [
+        (b + (accent[0] as f32 - b) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (b + (accent[1] as f32 - b) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (b + (accent[2] as f32 - b) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_solid_rgba(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for _ in 0..(w * h) {
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        out
+    }
+
+    #[test]
+    fn extract_dominant_accent_rejects_white_with_beige_spot_and_bw() {
+        // Pure white 48x48 cover with a ~4.5% beige/skin spot (like ihatelove / Abu Dhaby Ba6y).
+        let mut white_beige = make_solid_rgba(48, 48, [248, 248, 248]);
+        for y in 0..10 {
+            for x in 0..10 {
+                let off = (y * 48 + x) * 4;
+                white_beige[off..off + 4].copy_from_slice(&[202, 161, 139, 255]);
+            }
+        }
+        assert_eq!(extract_dominant_accent(&white_beige), None);
+
+        // Dark B&W cover with a ~6% muted warm/flesh spot (like OG Buda).
+        let mut bw_spot = make_solid_rgba(48, 48, [26, 26, 28]);
+        for y in 0..12 {
+            for x in 0..12 {
+                let off = (y * 48 + x) * 4;
+                bw_spot[off..off + 4].copy_from_slice(&[157, 106, 93, 255]);
+            }
+        }
+        assert_eq!(extract_dominant_accent(&bw_spot), None);
+
+        // Pure neutral grey cover.
+        let grey = make_solid_rgba(48, 48, [128, 128, 130]);
+        assert_eq!(extract_dominant_accent(&grey), None);
+
+        // Vivid blue cover must still return a strong blue accent.
+        let blue = make_solid_rgba(48, 48, [30, 104, 230]);
+        let acc = extract_dominant_accent(&blue).expect("vivid blue cover should extract accent");
+        assert!(acc[2] > acc[0] + 60, "expected blue-dominant accent, got {acc:?}");
+    }
+
+    #[test]
+    fn adaptive_tint_rgb_is_neutral_on_mono_and_smooth_during_transition() {
+        // Strictly neutral on settled monochrome covers.
+        assert_eq!(
+            adaptive_tint_rgb(26, [96, 96, 96], 0.12, Some(CoverColorClass::MonochromeDark)),
+            [26, 26, 26]
+        );
+        assert_eq!(
+            adaptive_tint_rgb(250, [128, 128, 128], 0.10, Some(CoverColorClass::MonochromeLight)),
+            [250, 250, 250]
+        );
+        assert_eq!(
+            adaptive_tint_rgb(26, [98, 97, 96], 0.12, Some(CoverColorClass::MonochromeDark)),
+            [26, 26, 26]
+        );
+
+        // Warm gold cover gives warm tint (R > B).
+        let warm = adaptive_tint_rgb(26, [214, 178, 128], 0.12, Some(CoverColorClass::Chromatic([214, 178, 128])));
+        assert!(warm[0] > warm[2], "expected warm tint (R > B), got {warm:?}");
+
+        // Smooth decay as animated_accent approaches monochrome (no snap).
+        let mid_transition = adaptive_tint_rgb(26, [110, 104, 96], 0.12, Some(CoverColorClass::MonochromeDark));
+        assert!(mid_transition[0] >= mid_transition[2]);
+        assert!(mid_transition[0].saturating_sub(mid_transition[2]) <= warm[0].saturating_sub(warm[2]));
+    }
 
     #[test]
     fn theme_share_code_roundtrip_preserves_settings() {

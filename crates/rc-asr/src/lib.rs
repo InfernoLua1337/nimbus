@@ -929,9 +929,10 @@ fn convert_json_segments(segs: Vec<WhisperJsonSegment>, time_offset_secs: f64) -
         if clean_text.chars().count() < 2 || is_hallucination(&clean_text) {
             continue;
         }
-        let line_start = time_offset_secs + (seg.offsets.from.max(0) as f64 / 1000.0);
-        let line_end =
-            time_offset_secs + (seg.offsets.to.max(seg.offsets.from + 200) as f64 / 1000.0);
+        let from_ms = seg.offsets.from.max(0);
+        let to_ms = seg.offsets.to.max(from_ms.saturating_add(200));
+        let line_start = time_offset_secs + (from_ms as f64 / 1000.0);
+        let line_end = time_offset_secs + (to_ms as f64 / 1000.0);
 
         if let Some(prev) = out.last()
             && prev.text.eq_ignore_ascii_case(&clean_text)
@@ -958,6 +959,13 @@ fn convert_json_segments(segs: Vec<WhisperJsonSegment>, time_offset_secs: f64) -
         });
     }
     out
+}
+
+fn clamp_ordered_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !v.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    v.clamp(lo, hi.max(lo))
 }
 
 fn build_word_timings(
@@ -1007,9 +1015,14 @@ fn build_word_timings(
     }
 
     // Enforce smooth monotonic non-overlapping word intervals
+    let safe_end = if line_end.is_finite() && line_start.is_finite() {
+        line_end.max(line_start)
+    } else {
+        line_start
+    };
     let mut out = Vec::with_capacity(raw_words.len());
     for i in 0..raw_words.len() {
-        let mut st = raw_words[i].1.clamp(line_start, line_end);
+        let mut st = clamp_ordered_f64(raw_words[i].1, line_start, safe_end);
         if let Some(prev) = out.last() {
             let prev_w: &LyricWord = prev;
             if st < prev_w.start_secs {
@@ -1018,8 +1031,8 @@ fn build_word_timings(
         }
         let next_st = raw_words
             .get(i + 1)
-            .map(|r| r.1.clamp(st + 0.08, line_end))
-            .unwrap_or(line_end);
+            .map(|r| clamp_ordered_f64(r.1, st + 0.08, safe_end))
+            .unwrap_or(safe_end);
         let en = raw_words[i].2.max(st + 0.10).min(next_st.max(st + 0.10));
         out.push(LyricWord {
             start_secs: st,
@@ -1431,7 +1444,7 @@ fn project_voice_words_onto_line(
                 st = pw.end_secs;
             }
         }
-        st = st.clamp(line_start, safe_end);
+        st = clamp_ordered_f64(st, line_start, safe_end);
         en = en.max(st + 0.06).min(safe_end.max(st + 0.06));
         out.push(LyricWord {
             start_secs: st,
@@ -1873,5 +1886,33 @@ mod tests {
         assert!(extract_zip_native(&evil_zip, &dir.join("out2")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_ordered_f64_handles_inverted_and_nan_bounds() {
+        assert_eq!(clamp_ordered_f64(5.0, 1.0, 10.0), 5.0);
+        assert_eq!(clamp_ordered_f64(0.5, 2.0, 1.0), 2.0);
+        assert_eq!(clamp_ordered_f64(f64::NAN, 3.0, 4.0), 3.0);
+        assert_eq!(clamp_ordered_f64(1.0, f64::NAN, 4.0), 0.0);
+    }
+
+    #[test]
+    fn build_word_timings_does_not_panic_when_words_crowd_line_end() {
+        let tokens = vec![
+            WhisperJsonToken {
+                text: " one".into(),
+                t_dtw: None,
+                offsets: Some(WhisperOffsets { from: 990, to: 1000 }),
+            },
+            WhisperJsonToken {
+                text: " two".into(),
+                t_dtw: None,
+                offsets: Some(WhisperOffsets { from: 995, to: 1005 }),
+            },
+        ];
+        let words = build_word_timings(&tokens, "one two", 0.0, 0.0, 1.0);
+        assert_eq!(words.len(), 2);
+        assert!(words[0].end_secs >= words[0].start_secs);
+        assert!(words[1].start_secs >= words[0].start_secs);
     }
 }

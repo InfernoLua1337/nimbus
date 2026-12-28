@@ -18,9 +18,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::{Url, form_urlencoded};
 
+pub(crate) const DEFAULT_APP_VERSION: &str = "1770000000";
+
 #[derive(Debug)]
 pub struct SecurityChallenge {
     pub operation: MutationOp,
+    pub challenge_url: Option<String>,
 }
 
 impl fmt::Display for SecurityChallenge {
@@ -30,6 +33,132 @@ impl fmt::Display for SecurityChallenge {
 }
 
 impl std::error::Error for SecurityChallenge {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationErrorKind {
+    Captcha,
+    Unauthorized,
+    Forbidden,
+    RateLimited,
+    Network,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct MutationError {
+    pub kind: MutationErrorKind,
+    pub status: Option<u16>,
+    pub challenge_url: Option<String>,
+    pub message: String,
+}
+
+impl MutationError {
+    pub fn display_ru(&self, action: &str) -> String {
+        match self.kind {
+            MutationErrorKind::Captcha => {
+                format!("SoundCloud запросил проверку безопасности (CAPTCHA) при: {action}")
+            }
+            MutationErrorKind::Unauthorized => {
+                format!("Сессия истекла (HTTP 401) при: {action}. Войди в аккаунт заново.")
+            }
+            MutationErrorKind::Forbidden => {
+                format!("SoundCloud отклонил запрос (HTTP 403 Forbidden, без CAPTCHA) при: {action}")
+            }
+            MutationErrorKind::RateLimited => {
+                format!("Слишком много запросов (HTTP 429) при: {action}. Подожди немного и повтори.")
+            }
+            MutationErrorKind::Network => {
+                format!("Сетевой сбой при: {action}. Проверь подключение к сети.")
+            }
+            MutationErrorKind::Other => match self.status {
+                Some(code) => format!("Ошибка SoundCloud API (HTTP {code}) при: {action}"),
+                None => format!("Не удалось выполнить ({action}): {}", self.message),
+            },
+        }
+    }
+}
+
+pub fn classify_mutation_error(err: &anyhow::Error) -> MutationError {
+    let message = err.to_string();
+    if let Some(challenge) = err.downcast_ref::<SecurityChallenge>() {
+        return MutationError {
+            kind: MutationErrorKind::Captcha,
+            status: Some(403),
+            challenge_url: challenge.challenge_url.clone(),
+            message,
+        };
+    }
+    if let Some(api_status) = err.downcast_ref::<ApiStatus>() {
+        let code = api_status.0.as_u16();
+        let kind = match code {
+            401 => MutationErrorKind::Unauthorized,
+            403 => MutationErrorKind::Forbidden,
+            429 => MutationErrorKind::RateLimited,
+            _ => MutationErrorKind::Other,
+        };
+        return MutationError {
+            kind,
+            status: Some(code),
+            challenge_url: None,
+            message,
+        };
+    }
+    let lower = message.to_lowercase();
+    if lower.contains("http 401") || lower.contains("сессия истекла") {
+        return MutationError {
+            kind: MutationErrorKind::Unauthorized,
+            status: Some(401),
+            challenge_url: None,
+            message,
+        };
+    }
+    if lower.contains("http 429") || lower.contains("слишком много запросов") {
+        return MutationError {
+            kind: MutationErrorKind::RateLimited,
+            status: Some(429),
+            challenge_url: None,
+            message,
+        };
+    }
+    if (lower.contains("captcha") || lower.contains("проверку безопасности"))
+        && !lower.contains("без подтверждённой captcha")
+        && !lower.contains("без captcha")
+    {
+        return MutationError {
+            kind: MutationErrorKind::Captcha,
+            status: Some(403),
+            challenge_url: None,
+            message,
+        };
+    }
+    if lower.contains("http 403") {
+        return MutationError {
+            kind: MutationErrorKind::Forbidden,
+            status: Some(403),
+            challenge_url: None,
+            message,
+        };
+    }
+    if lower.contains("сетевой сбой")
+        || lower.contains("обрыва сети")
+        || lower.contains("соединение прервалось")
+        || lower.contains("timeout")
+        || lower.contains("таймаут")
+    {
+        return MutationError {
+            kind: MutationErrorKind::Network,
+            status: None,
+            challenge_url: None,
+            message,
+        };
+    }
+    MutationError {
+        kind: MutationErrorKind::Other,
+        status: None,
+        challenge_url: None,
+        message,
+    }
+}
 
 #[derive(Debug)]
 struct ApiStatus(http::StatusCode);
@@ -89,16 +218,6 @@ impl MutationOp {
     }
 }
 
-fn is_confirmed_security_challenge(body_lower: &str) -> bool {
-    body_lower.contains("captcha-delivery")
-        || body_lower.contains("geo.captcha")
-        || body_lower.contains("datadome")
-        || body_lower.contains("challenge-platform")
-        || body_lower.contains("cf-chl")
-        || body_lower.contains("g-recaptcha")
-        || body_lower.contains("hcaptcha")
-}
-
 fn looks_like_html(content_type: &str, body: &[u8]) -> bool {
     let ct = content_type.to_ascii_lowercase();
     if ct.contains("text/html") || ct.contains("application/xhtml") {
@@ -121,10 +240,13 @@ fn parse_mutation_response(op: MutationOp, resp: &rc_net::HttpResponse) -> Resul
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if (!resp.status.is_success() || looks_like_html(content_type, &resp.body))
-        && is_confirmed_security_challenge(&String::from_utf8_lossy(&resp.body).to_ascii_lowercase())
-    {
-        return Err(SecurityChallenge { operation: op }.into());
+    if crate::captcha::is_datadome_challenge_response(resp.status, &resp.headers, &resp.body) {
+        let challenge_url = crate::captcha::extract_datadome_challenge_url(&resp.headers, &resp.body);
+        return Err(SecurityChallenge {
+            operation: op,
+            challenge_url,
+        }
+        .into());
     }
     if !resp.status.is_success() {
         match resp.status.as_u16() {
@@ -254,6 +376,15 @@ fn classify_oauth_error(error: anyhow::Error) -> SessionVerifyError {
     }
 }
 
+struct StreamCacheEntry {
+    fetched_at: Instant,
+    session_gen: u64,
+    candidates: Vec<(String, bool, String)>,
+}
+
+const STREAM_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const STREAM_CACHE_MAX_ENTRIES: usize = 256;
+
 /// Высокоуровневый клиент SoundCloud API v2 поверх анти-блок ядра `rc-net`
 /// со встроенной вырезкой рекламы, промо-постов и локальным дисковым кэшированием.
 pub struct SoundCloudApi {
@@ -261,12 +392,18 @@ pub struct SoundCloudApi {
     storage: Arc<Storage>,
     client_id: RwLock<String>,
     client_id_refresh: Mutex<Option<RecentClientIdRefresh>>,
+    app_version: RwLock<String>,
+    app_version_refresh: Mutex<Option<Instant>>,
+    session_cookies: RwLock<HashMap<String, String>>,
+    captcha_gate: Mutex<()>,
+    browser_session: Mutex<Option<crate::captcha::PersistentBrowserSession>>,
     playlist_edits: [Mutex<()>; 32],
     session_epoch: parking_lot::Mutex<u64>,
     oauth_token: RwLock<Option<String>>,
     profile: RwLock<Option<UserProfile>>,
     refresh_session: RwLock<Option<crate::oauth::RefreshSession>>,
     refresh_gate: Mutex<()>,
+    stream_url_cache: parking_lot::RwLock<HashMap<(u64, bool), StreamCacheEntry>>,
 }
 
 impl SoundCloudApi {
@@ -276,6 +413,10 @@ impl SoundCloudApi {
         let cached_profile = cached_token
             .as_ref()
             .and_then(|_| storage.get_json::<UserProfile>("cached_profile"));
+        let cached_app_version = storage
+            .load_app_version()
+            .unwrap_or_else(|| DEFAULT_APP_VERSION.to_string());
+        let cached_cookies = storage.load_session_cookies();
 
         let refresh_session = cached_token
             .as_ref()
@@ -285,13 +426,363 @@ impl SoundCloudApi {
             storage,
             client_id: RwLock::new(cached_cid),
             client_id_refresh: Mutex::new(None),
+            app_version: RwLock::new(cached_app_version),
+            app_version_refresh: Mutex::new(None),
+            session_cookies: RwLock::new(cached_cookies),
+            captcha_gate: Mutex::new(()),
+            browser_session: Mutex::new(None),
             playlist_edits: std::array::from_fn(|_| Mutex::new(())),
             session_epoch: parking_lot::Mutex::new(0),
             oauth_token: RwLock::new(cached_token),
             profile: RwLock::new(cached_profile),
             refresh_session: RwLock::new(refresh_session),
             refresh_gate: Mutex::new(()),
+            stream_url_cache: parking_lot::RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn session_cookies(&self) -> HashMap<String, String> {
+        self.session_cookies.read().clone()
+    }
+
+    pub fn app_version(&self) -> String {
+        self.app_version.read().clone()
+    }
+
+    fn capture_response_cookies(&self, headers: &http::HeaderMap) {
+        let incoming = crate::captcha::parse_set_cookies(headers);
+        if incoming.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self.session_cookies.write();
+            if crate::captcha::merge_cookies(&mut guard, &incoming) {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = snapshot
+            && let Err(err) = self.storage.save_session_cookies(&updated)
+        {
+            tracing::warn!("Failed to persist SoundCloud session cookies: {err:#}");
+        }
+    }
+
+    fn build_oauth_api_headers(&self, auth: Option<&str>, has_json_body: bool) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(4);
+        headers.push(("User-Agent".to_string(), auth::APP_USER_AGENT.to_string()));
+        headers.push(("Accept".to_string(), "application/json".to_string()));
+        if let Some(a) = auth {
+            headers.push(("Authorization".to_string(), a.to_string()));
+        }
+        if has_json_body {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        headers
+    }
+
+    fn build_api_headers(&self, auth: Option<&str>, has_json_body: bool) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(10);
+        headers.push(("User-Agent".to_string(), auth::BROWSER_USER_AGENT.to_string()));
+        headers.push((
+            "Accept".to_string(),
+            "application/json, text/javascript, */*; q=0.01".to_string(),
+        ));
+        headers.push(("Origin".to_string(), "https://soundcloud.com".to_string()));
+        headers.push(("Referer".to_string(), "https://soundcloud.com/".to_string()));
+        headers.push(("Sec-Fetch-Site".to_string(), "same-site".to_string()));
+        headers.push(("Sec-Fetch-Mode".to_string(), "cors".to_string()));
+        headers.push(("Sec-Fetch-Dest".to_string(), "empty".to_string()));
+        if let Some(a) = auth {
+            headers.push(("Authorization".to_string(), a.to_string()));
+        }
+        if let Some(cookie_hdr) = crate::captcha::build_cookie_header(&self.session_cookies.read()) {
+            headers.push(("Cookie".to_string(), cookie_hdr));
+        }
+        if has_json_body {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        headers
+    }
+
+    async fn ensure_app_version(&self) -> String {
+        let current = self.app_version.read().clone();
+        let needs_refresh = current == DEFAULT_APP_VERSION;
+        if !needs_refresh {
+            let last = self.app_version_refresh.lock().await;
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(12 * 3600)) {
+                return current;
+            }
+        }
+        let mut last = self.app_version_refresh.lock().await;
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(300)) {
+            return self.app_version.read().clone();
+        }
+        *last = Some(Instant::now());
+        drop(last);
+
+        if let Ok((ver_opt, cookies)) = auth::fetch_fresh_app_version(&self.net).await {
+            if !cookies.is_empty() {
+                let snapshot = {
+                    let mut guard = self.session_cookies.write();
+                    if crate::captcha::merge_cookies(&mut guard, &cookies) {
+                        Some(guard.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(updated) = snapshot {
+                    let _ = self.storage.save_session_cookies(&updated);
+                }
+            }
+            if let Some(ver) = ver_opt {
+                let _ = self.storage.save_app_version(&ver);
+                *self.app_version.write() = ver.clone();
+                return ver;
+            }
+        }
+        self.app_version.read().clone()
+    }
+
+    fn persist_captured_cookies(&self, new_cookies: &HashMap<String, String>) {
+        if new_cookies.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self.session_cookies.write();
+            if crate::captcha::merge_cookies(&mut guard, new_cookies) {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = snapshot
+            && let Err(err) = self.storage.save_session_cookies(&updated)
+        {
+            tracing::warn!("Failed to persist SoundCloud session cookies: {err:#}");
+        }
+    }
+
+    fn browser_profile_dir(&self) -> std::path::PathBuf {
+        self.storage.paths().root.join("browser_session")
+    }
+
+    /// Single-flight visible Edge/Chromium challenge window using the persistent browser profile.
+    /// Never closes prematurely on a timer or on the block-page `datadome` cookie — waits until
+    /// the user clears the challenge and a real probe succeeds (or closes the window).
+    pub async fn solve_security_challenge(&self, challenge_url: Option<&str>) -> Result<()> {
+        let _gate = self.captcha_gate.lock().await;
+        // Release the persistent profile dir lock if a headless session is currently holding it.
+        let had_headless = self.browser_session.lock().await.take().is_some();
+        if had_headless {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let current_dd = self.session_cookies.read().get("datadome").cloned();
+        let (new_cookies, _) = crate::captcha::open_challenge_window_persistent(
+            self.net.clone(),
+            self.browser_profile_dir(),
+            challenge_url,
+            current_dd.as_deref(),
+            None,
+        )
+        .await?;
+        self.persist_captured_cookies(&new_cookies);
+        Ok(())
+    }
+
+    /// Executes a `like` / `unlike` mutation inside a persistent Edge/Chromium session with real
+    /// Chromium TLS/JS fingerprint. Starts headless; opens a visible window on the SAME persistent
+    /// profile only if Chromium itself encounters an interactive DataDome captcha/challenge.
+    async fn execute_track_like_via_browser(
+        &self,
+        user_id: u64,
+        track_id: u64,
+        like: bool,
+        op: MutationOp,
+        initial_challenge_url: Option<&str>,
+    ) -> Result<()> {
+        let _gate = self.captcha_gate.lock().await;
+        self.require_account(user_id)?;
+        let oauth_token = self
+            .oauth_token
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow!("Требуется вход в аккаунт"))?;
+
+        let (method, url_str) = if self.has_refresh_session() {
+            let method = if like { "POST" } else { "DELETE" };
+            let url = official_api_url_with_base(
+                PUBLIC_OAUTH_API_BASE,
+                &format!("/likes/tracks/soundcloud:tracks:{track_id}"),
+            )?;
+            (method.to_string(), url.to_string())
+        } else {
+            let method = if like { "PUT" } else { "DELETE" };
+            let cid = self.ensure_client_id().await?;
+            let app_ver = self.ensure_app_version().await;
+            let full = official_api_url_with_base(
+                OFFICIAL_API_BASE,
+                &format!("/users/{user_id}/track_likes/{track_id}"),
+            )?;
+            let url = with_client_id_and_version(full, &cid, &app_ver);
+            (method.to_string(), url.to_string())
+        };
+
+        let req = crate::captcha::BrowserFetchRequest {
+            method,
+            url: url_str,
+            oauth_token: Some(oauth_token.clone()),
+        };
+
+        let profile_dir = self.browser_profile_dir();
+        let mut headless_challenge_url = initial_challenge_url.map(str::to_string);
+        let mut browser_outcome: Option<crate::captcha::BrowserFetchOutcome> = None;
+
+        // 1. Try persistent headless Chromium first (fast, silent, genuine Chromium fingerprint).
+        {
+            let mut session_guard = self.browser_session.lock().await;
+            if let Some(ref mut s) = *session_guard
+                && !s.is_alive()
+            {
+                *session_guard = None;
+            }
+            if session_guard.is_none() {
+                match crate::captcha::PersistentBrowserSession::launch_headless(
+                    self.net.clone(),
+                    profile_dir.clone(),
+                )
+                .await
+                {
+                    Ok(session) => *session_guard = Some(session),
+                    Err(err) => {
+                        tracing::debug!("Headless Chromium unavailable for like fallback: {err:#}");
+                    }
+                }
+            }
+            if let Some(ref mut session) = *session_guard {
+                match session.execute_fetch(&req).await {
+                    Ok((outcome, cookies)) => {
+                        self.persist_captured_cookies(&cookies);
+                        match outcome {
+                            crate::captcha::BrowserFetchOutcome::Challenge { challenge_url } => {
+                                if challenge_url.is_some() {
+                                    headless_challenge_url = challenge_url;
+                                }
+                                // Drop headless so the visible window can reuse the exact same profile dir.
+                                *session_guard = None;
+                            }
+                            other => {
+                                browser_outcome = Some(other);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("Headless Chromium like execution failed: {err:#}");
+                        *session_guard = None;
+                    }
+                }
+            }
+        }
+
+        // 2. If headless hit a real interactive challenge (or wasn't available), show the visible
+        //    window sharing the persistent profile and wait patiently until the actual fetch succeeds
+        //    or the user closes the window.
+        let outcome = match browser_outcome {
+            Some(o) => o,
+            None => {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let current_dd = self.session_cookies.read().get("datadome").cloned();
+                let (cookies, maybe_outcome) = crate::captcha::open_challenge_window_persistent(
+                    self.net.clone(),
+                    profile_dir,
+                    headless_challenge_url.as_deref(),
+                    current_dd.as_deref(),
+                    Some(&req),
+                )
+                .await?;
+                self.persist_captured_cookies(&cookies);
+                maybe_outcome.ok_or_else(|| {
+                    anyhow!(
+                        "Не удалось подтвердить операцию «{}» в окне проверки",
+                        op.label_ru()
+                    )
+                })?
+            }
+        };
+
+        self.require_account(user_id)?;
+        match outcome {
+            crate::captcha::BrowserFetchOutcome::Success { .. } => Ok(()),
+            crate::captcha::BrowserFetchOutcome::HttpError { status: 404 | 405, .. }
+                if !self.has_refresh_session() =>
+            {
+                // Retry `/me/track_likes/{track_id}` inside the browser session if `/users/{id}/...` returned 404/405.
+                let cid = self.ensure_client_id().await?;
+                let app_ver = self.ensure_app_version().await;
+                let fallback_url = with_client_id_and_version(
+                    official_api_url_with_base(
+                        OFFICIAL_API_BASE,
+                        &format!("/me/track_likes/{track_id}"),
+                    )?,
+                    &cid,
+                    &app_ver,
+                );
+                let fallback_req = crate::captcha::BrowserFetchRequest {
+                    method: req.method,
+                    url: fallback_url.to_string(),
+                    oauth_token: Some(oauth_token),
+                };
+                let mut session_guard = self.browser_session.lock().await;
+                if session_guard.is_none()
+                    && let Ok(s) = crate::captcha::PersistentBrowserSession::launch_headless(
+                        self.net.clone(),
+                        self.browser_profile_dir(),
+                    )
+                    .await
+                {
+                    *session_guard = Some(s);
+                }
+                if let Some(ref mut s) = *session_guard
+                    && let Ok((res, cookies)) = s.execute_fetch(&fallback_req).await
+                {
+                    self.persist_captured_cookies(&cookies);
+                    if matches!(res, crate::captcha::BrowserFetchOutcome::Success { .. }) {
+                        return Ok(());
+                    }
+                    if let crate::captcha::BrowserFetchOutcome::HttpError { status, .. } = res {
+                        let code = http::StatusCode::from_u16(status)
+                            .unwrap_or(http::StatusCode::BAD_GATEWAY);
+                        return Err(ApiStatus(code).into());
+                    }
+                }
+                Err(ApiStatus(http::StatusCode::NOT_FOUND).into())
+            }
+            crate::captcha::BrowserFetchOutcome::HttpError { status: 401, .. } => Err(anyhow!(
+                "Сессия истекла (HTTP 401) при операции «{}». Войди заново.",
+                op.label_ru()
+            )),
+            crate::captcha::BrowserFetchOutcome::HttpError { status: 429, .. } => Err(anyhow!(
+                "Слишком много запросов (HTTP 429) при операции «{}». Подожди немного и повтори.",
+                op.label_ru()
+            )),
+            crate::captcha::BrowserFetchOutcome::HttpError { status, .. } => {
+                let code =
+                    http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY);
+                Err(ApiStatus(code).into())
+            }
+            crate::captcha::BrowserFetchOutcome::Challenge { challenge_url } => {
+                Err(SecurityChallenge {
+                    operation: op,
+                    challenge_url,
+                }
+                .into())
+            }
+            crate::captcha::BrowserFetchOutcome::NetworkError(msg) => Err(anyhow!(
+                "Сетевой сбой в браузерной сессии при операции «{}»: {msg}",
+                op.label_ru()
+            )),
+        }
     }
 
     pub fn net(&self) -> Arc<NetClient> {
@@ -320,6 +811,10 @@ impl SoundCloudApi {
         *self.oauth_token.write() = None;
         *self.profile.write() = None;
         *self.refresh_session.write() = None;
+        self.stream_url_cache.write().clear();
+        if let Ok(mut browser) = self.browser_session.try_lock() {
+            *browser = None;
+        }
         self.storage.clear_oauth_token()
     }
 
@@ -544,9 +1039,13 @@ impl SoundCloudApi {
                 self.oauth_token.read().clone().context("Требуется вход в аккаунт")?
             };
             let authorization = format!("OAuth {token}");
-            let response = self.net.get_bytes(url.as_str(), &[
-                ("Authorization", &authorization), ("Accept", "application/json"),
-            ]).await?;
+            let header_pairs = self.build_oauth_api_headers(Some(authorization.as_str()), false);
+            let header_refs: Vec<(&str, &str)> = header_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let response = self.net.get_bytes(url.as_str(), &header_refs).await?;
+            self.capture_response_cookies(&response.headers);
             anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
             if attempt == 0 && response.status == http::StatusCode::UNAUTHORIZED {
                 self.refresh_if_needed(Some(&token)).await?;
@@ -623,25 +1122,30 @@ impl SoundCloudApi {
         generation: u64,
     ) -> Result<Value> {
         let cid = self.ensure_client_id().await?;
+        let app_ver = self.ensure_app_version().await;
         anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
-        let url = with_client_id(full.clone(), &cid);
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Accept", "application/json, text/javascript, */*; q=0.01"),
-            ("Origin", "https://soundcloud.com"),
-            ("Referer", "https://soundcloud.com/"),
-        ];
-        if let Some(ref a) = auth {
-            headers.push(("Authorization", a.as_str()));
-        }
+        let url = with_client_id_and_version(full.clone(), &cid, &app_ver);
+        let header_pairs = self.build_api_headers(auth.as_deref(), false);
+        let headers: Vec<(&str, &str)> = header_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
         let resp = self.net.get_bytes(url.as_str(), &headers).await?;
+        self.capture_response_cookies(&resp.headers);
         anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
         if resp.status.as_u16() == 401 || resp.status.as_u16() == 403 {
             // Пробуем обновить client_id 1 раз
             if let Ok(new_cid) = self.refresh_client_id(Some(&cid)).await {
                 anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
-                let retry_url = with_client_id(full, &new_cid);
-                let retry = self.net.get_bytes(retry_url.as_str(), &headers).await?;
+                let retry_url = with_client_id_and_version(full, &new_cid, &app_ver);
+                let retry_pairs = self.build_api_headers(auth.as_deref(), false);
+                let retry_headers: Vec<(&str, &str)> = retry_pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let retry = self.net.get_bytes(retry_url.as_str(), &retry_headers).await?;
+                self.capture_response_cookies(&retry.headers);
                 anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
                 if retry.status.is_success() {
                     return retry.json();
@@ -685,25 +1189,23 @@ impl SoundCloudApi {
             full
         } else {
             let cid = self.ensure_client_id().await?;
+            let app_ver = self.ensure_app_version().await;
             anyhow::ensure!(*self.session_epoch.lock() == epoch, "Аккаунт изменился");
-            with_client_id(full, &cid)
+            with_client_id_and_version(full, &cid, &app_ver)
         };
         let body_bytes = match json_body {
             Some(v) => Some(Bytes::from(serde_json::to_vec(&v)?)),
             None => None,
         };
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Authorization", auth.as_str()),
-            ("Accept", "application/json, text/javascript, */*; q=0.01"),
-            ("Origin", "https://soundcloud.com"),
-            ("Referer", "https://soundcloud.com/"),
-            ("Sec-Fetch-Site", "same-site"),
-            ("Sec-Fetch-Mode", "cors"),
-            ("Sec-Fetch-Dest", "empty"),
-        ];
-        if body_bytes.is_some() {
-            headers.push(("Content-Type", "application/json"));
-        }
+        let header_pairs = if use_official_oauth_host {
+            self.build_oauth_api_headers(Some(auth.as_str()), body_bytes.is_some())
+        } else {
+            self.build_api_headers(Some(auth.as_str()), body_bytes.is_some())
+        };
+        let headers: Vec<(&str, &str)> = header_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
         // Never blindly retry POST/PUT/DELETE on network disconnect (unknown server outcome).
         let resp = self
@@ -714,6 +1216,7 @@ impl SoundCloudApi {
                 let cat = rc_net::classify_network_error(&format!("{e:#}"));
                 anyhow!("Сетевой сбой ({cat}) при операции «{}»: {e:#}", op.label_ru())
             })?;
+        self.capture_response_cookies(&resp.headers);
         anyhow::ensure!(
             *self.session_epoch.lock() == epoch,
             "Аккаунт изменился во время операции «{}»",
@@ -742,29 +1245,31 @@ impl SoundCloudApi {
             .map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
         let full =
             official_api_url("/me").map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
-        let url = with_client_id(full.clone(), &cid);
-        let headers = [
-            ("Authorization", auth.as_str()),
-            ("Accept", "application/json, text/javascript, */*; q=0.01"),
-            ("Origin", "https://soundcloud.com"),
-            ("Referer", "https://soundcloud.com/"),
-        ];
+        let app_ver = self.ensure_app_version().await;
+        let url = with_client_id_and_version(full.clone(), &cid, &app_ver);
+        let header_pairs = self.build_api_headers(Some(auth.as_str()), false);
+        let headers: Vec<(&str, &str)> = header_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
         let resp = self
             .net
             .get_bytes(url.as_str(), &headers)
             .await
             .map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
+        self.capture_response_cookies(&resp.headers);
 
         let final_resp = if resp.status.as_u16() == 401 {
             match self.refresh_client_id(Some(&cid)).await {
                 Ok(new_cid) => {
-                    let retry_url = with_client_id(full, &new_cid);
+                    let retry_url = with_client_id_and_version(full, &new_cid, &app_ver);
                     let retry = self
                         .net
                         .get_bytes(retry_url.as_str(), &headers)
                         .await
                         .map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
+                    self.capture_response_cookies(&retry.headers);
                     if retry.status.as_u16() == 401 {
                         return Err(SessionVerifyError::Unauthorized("HTTP 401".to_string()));
                     }
@@ -824,67 +1329,6 @@ impl SoundCloudApi {
             self.login_with_token(&token).await
         })
         .await
-    }
-
-    /// Автоматически подхватывает активный аккаунт SoundCloud (`oauth_token`) из установленных
-    /// браузеров Windows (Firefox/Zen/LibreWolf/Waterfox/Floorp, Chrome/Edge/Yandex/Opera/Brave/Vivaldi).
-    pub async fn login_from_installed_browsers<S>(
-        &self,
-        mut on_stage: S,
-    ) -> Result<(UserProfile, String)>
-    where
-        S: FnMut(auth::BrowserLoginStage),
-    {
-        let generation = *self.session_epoch.lock();
-        on_stage(auth::BrowserLoginStage::ScanningBrowsers);
-        let scan = tokio::task::spawn_blocking(auth::scan_browser_soundcloud_cookies)
-            .await
-            .context("Не удалось просканировать профили браузеров")?;
-        anyhow::ensure!(*self.session_epoch.lock() == generation, "Вход отменён");
-
-        let mut last_err: Option<anyhow::Error> = None;
-        for cand in scan.candidates {
-            anyhow::ensure!(*self.session_epoch.lock() == generation, "Вход отменён");
-            on_stage(auth::BrowserLoginStage::ImportingFromBrowser(
-                cand.browser.clone(),
-            ));
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                self.login_with_token(&cand.token),
-            )
-            .await
-            {
-                Ok(Ok(profile)) => return Ok((profile, cand.browser)),
-                Ok(Err(err)) => {
-                    last_err = Some(err);
-                }
-                Err(_) => {
-                    last_err = Some(anyhow!(
-                        "Таймаут проверки сессии из {} (45 с). Проверь настройки обхода/прокси.",
-                        cand.browser
-                    ));
-                }
-            }
-        }
-
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        if !scan.app_bound_browsers.is_empty() {
-            let list = scan.app_bound_browsers.join(", ");
-            anyhow::bail!(
-                "В {list} найдена сессия SoundCloud, но защищена системным шифрованием браузера (v20). Войди через кнопки Continue выше (откроется окно с обходом) или вставь cookie вручную."
-            );
-        }
-        if !scan.locked_browsers.is_empty() {
-            let list = scan.locked_browsers.join(", ");
-            anyhow::bail!(
-                "База cookie {list} заблокирована открытым браузером. Закрой {list} на секунду и нажми «Автоподхват» ещё раз, либо войди через кнопки выше."
-            );
-        }
-        anyhow::bail!(
-            "Активная сессия SoundCloud в браузерах не найдена. Войди через кнопки Continue выше или по cookie."
-        )
     }
 
     /// Вход по введённому токену с локальной проверкой формата, проверкой на сервере и сохранением в Windows DPAPI.
@@ -1147,6 +1591,7 @@ impl SoundCloudApi {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let blocklist = self.storage.load_blocklist();
         let mut items = Vec::new();
         if let Some(coll) = val.get("collection").and_then(|c| c.as_array()) {
             for entry in coll {
@@ -1174,6 +1619,7 @@ impl SoundCloudApi {
                     if let Ok(track) = serde_json::from_value::<Track>(track_val.clone())
                         && track.id != 0
                         && !track.title.is_empty()
+                        && !blocklist.is_track_blocked(&track)
                     {
                         let actor = if actor_name.is_empty() {
                             track.user.display_name().to_string()
@@ -1246,6 +1692,60 @@ impl SoundCloudApi {
 
     pub async fn get_user_likes(&self, user_id: u64, limit: usize) -> Result<Vec<Track>> {
         Ok(self.get_user_likes_page(user_id, limit, None).await?.items)
+    }
+
+    /// История прослушиваний с реальным `played_at` и сохранением повторов (`/me/play-history/tracks`).
+    /// Проходит до 5 страниц `next_href` (максимум ~500 недавних прослушиваний) для мёржа в статистику.
+    pub async fn get_play_history_events(
+        &self,
+        max_items: usize,
+    ) -> Result<Vec<crate::stats::RemotePlayEvent>> {
+        let cap = max_items.clamp(1, 500);
+        let mut next: Option<String> =
+            Some("/me/play-history/tracks?limit=100&linked_partitioning=1".to_string());
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            if out.len() >= cap {
+                break;
+            }
+            let Some(ep) = next.take() else {
+                break;
+            };
+            let val = self.get_api_value(&ep).await?;
+            if let Some(coll) = val.get("collection").and_then(|c| c.as_array()) {
+                for entry in coll {
+                    let tr_val = entry.get("track").unwrap_or(entry);
+                    let Ok(track) = serde_json::from_value::<Track>(tr_val.clone()) else {
+                        continue;
+                    };
+                    if track.id == 0 || track.title.trim().is_empty() {
+                        continue;
+                    }
+                    let played_ms = entry
+                        .get("played_at")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if played_ms <= 0 {
+                        continue;
+                    }
+                    let played_at = if played_ms > 10_000_000_000 {
+                        played_ms / 1_000
+                    } else {
+                        played_ms
+                    };
+                    out.push(crate::stats::RemotePlayEvent { track, played_at });
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            next = val
+                .get("next_href")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+        }
+        Ok(out)
     }
 
     /// История прослушиваний (`/me/play-history/tracks`).
@@ -1554,39 +2054,27 @@ impl SoundCloudApi {
         } else {
             MutationOp::UnlikeTrack
         };
-        let mutation_result: Result<()> = if self.has_refresh_session() {
-            let method = if like { Method::POST } else { Method::DELETE };
-            self.mutate_api_json(op, method, &format!("/likes/tracks/soundcloud:tracks:{track_id}"), None, true)
-                .await
-                .map(|_| ())
-        } else {
-            let method = if like { Method::PUT } else { Method::DELETE };
-            let primary_ep = format!("/users/{user_id}/track_likes/{track_id}");
-            let response = self
-                .mutate_api_json(op, method.clone(), &primary_ep, None, false)
-                .await;
-            if response.as_ref().is_err_and(|e| {
-                e.downcast_ref::<ApiStatus>().is_some_and(|status| {
-                    matches!(
-                        status.0,
-                        http::StatusCode::NOT_FOUND | http::StatusCode::METHOD_NOT_ALLOWED
-                    )
-                })
-            }) {
-                self.require_account(user_id)?;
-                self.mutate_api_json(
+        let mut mutation_result = self.send_track_like_once(user_id, track_id, like, op).await;
+
+        // If DataDome / security CAPTCHA blocked the direct HTTP like/unlike, execute it
+        // directly inside our persistent Edge/Chromium session (real Chromium TLS/JS fingerprint).
+        // Headless runs first; a visible window opens only if Chromium itself hits an interactive
+        // captcha, waiting patiently until the API call succeeds or the user closes the window.
+        if let Err(ref err) = mutation_result
+            && let Some(challenge) = err.downcast_ref::<SecurityChallenge>()
+        {
+            let challenge_url = challenge.challenge_url.clone();
+            mutation_result = self
+                .execute_track_like_via_browser(
+                    user_id,
+                    track_id,
+                    like,
                     op,
-                    method,
-                    &format!("/me/track_likes/{track_id}"),
-                    None,
-                    false,
+                    challenge_url.as_deref(),
                 )
-                .await
-                .map(|_| ())
-            } else {
-                response.map(|_| ())
-            }
-        };
+                .await;
+        }
+
         if let Err(err) = mutation_result {
             let ambiguous_network = err.downcast_ref::<SecurityChallenge>().is_none()
                 && err.downcast_ref::<ApiStatus>().is_none();
@@ -1617,6 +2105,54 @@ impl SoundCloudApi {
         Ok(())
     }
 
+    async fn send_track_like_once(
+        &self,
+        user_id: u64,
+        track_id: u64,
+        like: bool,
+        op: MutationOp,
+    ) -> Result<()> {
+        if self.has_refresh_session() {
+            let method = if like { Method::POST } else { Method::DELETE };
+            self.mutate_api_json(
+                op,
+                method,
+                &format!("/likes/tracks/soundcloud:tracks:{track_id}"),
+                None,
+                true,
+            )
+            .await
+            .map(|_| ())
+        } else {
+            let method = if like { Method::PUT } else { Method::DELETE };
+            let primary_ep = format!("/users/{user_id}/track_likes/{track_id}");
+            let response = self
+                .mutate_api_json(op, method.clone(), &primary_ep, None, false)
+                .await;
+            if response.as_ref().is_err_and(|e| {
+                e.downcast_ref::<ApiStatus>().is_some_and(|status| {
+                    matches!(
+                        status.0,
+                        http::StatusCode::NOT_FOUND | http::StatusCode::METHOD_NOT_ALLOWED
+                    )
+                })
+            }) {
+                self.require_account(user_id)?;
+                self.mutate_api_json(
+                    op,
+                    method,
+                    &format!("/me/track_likes/{track_id}"),
+                    None,
+                    false,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                response.map(|_| ())
+            }
+        }
+    }
+
     /// Возвращает упорядоченный список доступных CDN-потоков `(url, is_hls, ext_hint)` для перебора при сбое старта.
     pub async fn resolve_stream_candidates(
         &self,
@@ -1641,7 +2177,53 @@ impl SoundCloudApi {
         track: &Track,
         use_data_saver: bool,
     ) -> Result<Vec<(String, bool, String)>> {
-        self.resolve_stream_candidates_inner(track, use_data_saver, true).await
+        if track.id != 0 {
+            self.stream_url_cache
+                .write()
+                .remove(&(track.id, use_data_saver));
+        }
+        self.resolve_stream_candidates_inner(track, use_data_saver, true)
+            .await
+    }
+
+    /// Quietly warms the in-memory stream URL cache for an upcoming queued track so switching
+    /// skips OAuth/API resolution latency.
+    pub async fn prefetch_stream_candidates(&self, track: &Track, use_data_saver: bool) {
+        if track.id == 0 || track.is_local() || track.is_geo_blocked() {
+            return;
+        }
+        let _ = self
+            .resolve_stream_candidates_inner(track, use_data_saver, false)
+            .await;
+    }
+
+    fn cache_stream_candidates(
+        &self,
+        track_id: u64,
+        use_data_saver: bool,
+        session_gen: u64,
+        candidates: &[(String, bool, String)],
+    ) {
+        if track_id == 0 || candidates.is_empty() {
+            return;
+        }
+        let mut cache = self.stream_url_cache.write();
+        if cache.len() >= STREAM_CACHE_MAX_ENTRIES {
+            cache.retain(|_, v| {
+                v.session_gen == session_gen && v.fetched_at.elapsed() < STREAM_CACHE_TTL
+            });
+            if cache.len() >= STREAM_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            (track_id, use_data_saver),
+            StreamCacheEntry {
+                fetched_at: Instant::now(),
+                session_gen,
+                candidates: candidates.to_vec(),
+            },
+        );
     }
 
     async fn resolve_stream_candidates_inner(
@@ -1650,6 +2232,22 @@ impl SoundCloudApi {
         use_data_saver: bool,
         force_refresh: bool,
     ) -> Result<Vec<(String, bool, String)>> {
+        let cur_epoch = *self.session_epoch.lock();
+        if !force_refresh && track.id != 0 {
+            let cached = self
+                .stream_url_cache
+                .read()
+                .get(&(track.id, use_data_saver))
+                .filter(|entry| {
+                    entry.session_gen == cur_epoch
+                        && entry.fetched_at.elapsed() < STREAM_CACHE_TTL
+                        && !entry.candidates.is_empty()
+                })
+                .map(|entry| entry.candidates.clone());
+            if let Some(hit) = cached {
+                return Ok(hit);
+            }
+        }
         self.refresh_if_needed(None).await?;
         let (generation, auth) = {
             let generation = self.session_epoch.lock();
@@ -1657,7 +2255,7 @@ impl SoundCloudApi {
         };
         if self.has_refresh_session() && track.id != 0 && !track.is_geo_blocked()
             && let Ok(streams_val) = tokio::time::timeout(
-                std::time::Duration::from_secs(12),
+                std::time::Duration::from_secs(5),
                 self.get_oauth_value(&format!("/tracks/soundcloud:tracks:{}/streams", track.id)),
             )
             .await
@@ -1692,6 +2290,12 @@ impl SoundCloudApi {
                 }
             }
             if !official_streams.is_empty() {
+                self.cache_stream_candidates(
+                    track.id,
+                    use_data_saver,
+                    generation,
+                    &official_streams,
+                );
                 return Ok(official_streams);
             }
         }
@@ -1820,6 +2424,7 @@ impl SoundCloudApi {
                 .unwrap_or_else(|| anyhow!("Не удалось получить ссылку на аудиопоток CDN"))
                 .context("Не удалось получить ссылку на аудиопоток CDN"));
         }
+        self.cache_stream_candidates(track.id, use_data_saver, generation, &resolved_list);
         Ok(resolved_list)
     }
 
@@ -1881,18 +2486,26 @@ impl SoundCloudApi {
         Ok(peaks)
     }
 
-    /// Загружает тайм-комментарии на звуковой волне трека (отсортированы по миллисекундам).
+    /// Загружает тайм-комментарии на звуковой волне трека (кэш 24ч, фильтр спама, дедуп, сортировка по мс).
     pub async fn fetch_track_comments(
         &self,
         track_id: u64,
         limit: usize,
     ) -> Result<Vec<TrackComment>> {
+        if let Some(cached_json) = self.storage.get_comments_cache(track_id, 86_400)
+            && let Ok(mut cached) = serde_json::from_str::<Vec<TrackComment>>(&cached_json)
+        {
+            cached.retain(|c| !is_spam_or_junk_comment(&c.body));
+            return Ok(cached);
+        }
+
         let val = self
             .get_api_value(&format!(
                 "/tracks/{track_id}/comments?threaded=0&filter_replies=1&limit={limit}"
             ))
             .await?;
         let mut comments = Vec::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
         if let Some(coll) = val.get("collection").and_then(|c| c.as_array()) {
             for item in coll {
                 let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1902,6 +2515,9 @@ impl SoundCloudApi {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                if is_spam_or_junk_comment(&body) {
+                    continue;
+                }
                 let timestamp_ms = item.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
                 let user_name = item
                     .get("user")
@@ -1919,19 +2535,24 @@ impl SoundCloudApi {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if !body.is_empty() {
-                    comments.push(TrackComment {
-                        id,
-                        body,
-                        timestamp_ms,
-                        user_name,
-                        user_avatar,
-                        created_at,
-                    });
+                let dedup_key = (user_name.to_lowercase(), body.to_lowercase());
+                if !seen_pairs.insert(dedup_key) {
+                    continue;
                 }
+                comments.push(TrackComment {
+                    id,
+                    body,
+                    timestamp_ms,
+                    user_name,
+                    user_avatar,
+                    created_at,
+                });
             }
         }
         comments.sort_by_key(|c| c.timestamp_ms);
+        if let Ok(json) = serde_json::to_string(&comments) {
+            let _ = self.storage.set_comments_cache(track_id, &json);
+        }
         Ok(comments)
     }
 
@@ -1975,27 +2596,129 @@ impl SoundCloudApi {
         Ok(resp.body)
     }
 
-    /// Fetches related tracks for endless Auto-Radio when queue finishes (ad/promo filtered).
+    /// Fetches related tracks for endless Auto-Radio and the "Similar" panel (ad/promo filtered).
+    /// Includes unauthenticated retry and artist/search fallbacks when `/tracks/{id}/related`
+    /// returns empty or fails (which happens for some popular or restricted tracks).
     pub async fn get_related_tracks(&self, track_id: u64, limit: usize) -> Result<Vec<Track>> {
-        let val = self
-            .get_api_value(&format!(
-                "/tracks/{track_id}/related?limit={}&linked_partitioning=1",
-                limit.clamp(5, 30)
-            ))
-            .await?;
+        if track_id == 0 {
+            return Ok(Vec::new());
+        }
+        let target_limit = limit.clamp(5, 30);
         let mut tracks = Vec::new();
-        if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
-            for item in arr {
-                if is_ad_or_promoted(item) {
-                    continue;
+        let mut seen = HashSet::new();
+        let mut first_err: Option<anyhow::Error> = None;
+
+        // 1. Primary endpoint (authenticated when logged in, with offset=0 & linked_partitioning=1).
+        let primary_ep = format!(
+            "/tracks/{track_id}/related?limit={target_limit}&offset=0&linked_partitioning=1"
+        );
+        match self.get_api_value(&primary_ep).await {
+            Ok(val) => {
+                for tr in parse_related_tracks_value(&val, track_id) {
+                    if seen.insert(tr.id) {
+                        tracks.push(tr);
+                    }
                 }
-                if let Ok(tr) = serde_json::from_value::<Track>(item.clone())
-                    && tr.id != track_id
-                {
-                    tracks.push(tr);
+            }
+            Err(err) => {
+                tracing::debug!("Primary /tracks/{track_id}/related failed: {err:#}");
+                first_err = Some(err);
+            }
+        }
+
+        // 2. Fallback retry without auth / without linked_partitioning (some tracks return empty
+        //    or 403/404 with user OAuth header or linked_partitioning=1).
+        if tracks.is_empty() {
+            let alt_ep = format!("/tracks/{track_id}/related?limit={target_limit}&offset=0");
+            let alt_res = if self.public_api_base().is_some() {
+                self.get_public_api_value(&alt_ep).await
+            } else if let Ok(url) = official_api_url(&alt_ep) {
+                let generation = self.session_generation();
+                self.fetch_api_value(url, None, generation).await
+            } else {
+                Err(anyhow!("Некорректный адрес SoundCloud API"))
+            };
+            match alt_res {
+                Ok(val) => {
+                    for tr in parse_related_tracks_value(&val, track_id) {
+                        if seen.insert(tr.id) {
+                            tracks.push(tr);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("Fallback /tracks/{track_id}/related failed: {err:#}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
+
+        // 3. Reliable fallback: fetch seed track metadata, then pull same-artist tracks
+        //    and/or search by cleaned artist/genre/tags.
+        if tracks.is_empty() {
+            let seed_track = match self.get_track_by_id(track_id).await {
+                Ok(Some(t)) => Some(t),
+                _ => self
+                    .get_api_value(&format!("/tracks/{track_id}"))
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Track>(v).ok()),
+            };
+
+            if let Some(seed) = seed_track {
+                if seed.user.id != 0 {
+                    for ep in [
+                        format!("/users/{}/toptracks?limit={target_limit}", seed.user.id),
+                        format!("/users/{}/tracks?limit={target_limit}", seed.user.id),
+                    ] {
+                        if tracks.len() >= target_limit {
+                            break;
+                        }
+                        if let Ok(val) = self.get_api_value(&ep).await {
+                            for tr in parse_related_tracks_value(&val, track_id) {
+                                if seen.insert(tr.id) {
+                                    tracks.push(tr);
+                                    if tracks.len() >= target_limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if tracks.len() < target_limit
+                    && let Some(query) = build_related_search_query(&seed)
+                    && let Ok(found) = self.search_tracks(&query, target_limit).await
+                {
+                    for tr in found {
+                        if tr.id != 0
+                            && tr.id != track_id
+                            && !tr.title.trim().is_empty()
+                            && seen.insert(tr.id)
+                        {
+                            tracks.push(tr);
+                            if tracks.len() >= target_limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if tracks.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        let blocklist = self.storage.load_blocklist();
+        if !blocklist.is_empty() {
+            tracks.retain(|t| !blocklist.is_track_blocked(t));
+        }
+        tracks.truncate(target_limit);
         Ok(tracks)
     }
 
@@ -2291,6 +3014,7 @@ impl SoundCloudApi {
                 official,
             )
             .await?;
+        let _ = self.storage.invalidate_comments_cache(track_id);
         let id = val.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let me = self.current_profile();
         Ok(TrackComment {
@@ -2345,31 +3069,86 @@ impl SoundCloudApi {
         })
     }
 
-    /// Загружает недавние лайки и треки друга (активность друзей).
-    pub async fn get_friend_activity(&self, friend_id: u64) -> Result<Vec<Track>> {
+    /// Загружает недавние лайки, репосты и треки друга (активность друзей из SoundCloud)
+    /// с типом события и датой `created_at`, отсортировано от новых к старым.
+    pub async fn get_friend_activity_feed(
+        &self,
+        friend_id: u64,
+    ) -> Result<Vec<crate::FriendActivityItem>> {
         let u_likes = format!("/users/{friend_id}/track_likes?limit=15");
+        let u_stream = format!("/stream/users/{friend_id}?limit=15");
         let u_tracks = format!("/users/{friend_id}/tracks?limit=10");
-        let (likes_v, tracks_v) =
-            tokio::join!(self.get_api_value(&u_likes), self.get_api_value(&u_tracks));
+        let (likes_v, stream_v, tracks_v) = tokio::join!(
+            self.get_api_value(&u_likes),
+            self.get_api_value(&u_stream),
+            self.get_api_value(&u_tracks)
+        );
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for res in [likes_v, tracks_v] {
-            if let Ok(v) = res
-                && let Some(arr) = v.get("collection").and_then(|c| c.as_array())
-            {
-                for entry in arr {
-                    let tr_val = entry.get("track").unwrap_or(entry);
-                    if let Ok(t) = serde_json::from_value::<Track>(tr_val.clone())
-                        && t.id != 0
-                        && !t.title.is_empty()
-                        && seen.insert(t.id)
-                    {
-                        out.push(t);
-                    }
+
+        let mut push_entries = |res: Result<serde_json::Value>, default_kind: crate::FriendActivityKind| {
+            let Ok(v) = res else { return };
+            let Some(arr) = v.get("collection").and_then(|c| c.as_array()) else {
+                return;
+            };
+            for entry in arr {
+                let entry_type = entry
+                    .get("type")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default();
+                let kind = if entry_type.contains("repost") {
+                    crate::FriendActivityKind::Repost
+                } else if entry_type == "track" {
+                    crate::FriendActivityKind::Upload
+                } else {
+                    default_kind
+                };
+                let tr_val = entry.get("track").unwrap_or(entry);
+                if let Ok(t) = serde_json::from_value::<Track>(tr_val.clone())
+                    && t.id != 0
+                    && !t.title.is_empty()
+                    && seen.insert(t.id)
+                {
+                    let created_at = entry
+                        .get("created_at")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                        .or_else(|| t.created_at.clone());
+                    out.push(crate::FriendActivityItem {
+                        kind,
+                        track: t,
+                        created_at,
+                    });
                 }
             }
-        }
+        };
+
+        push_entries(stream_v, crate::FriendActivityKind::Repost);
+        push_entries(likes_v, crate::FriendActivityKind::Like);
+        push_entries(tracks_v, crate::FriendActivityKind::Upload);
+
+        out.sort_by(|a, b| {
+            let ta = a
+                .created_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            let tb = b
+                .created_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            tb.cmp(&ta)
+        });
         Ok(out)
+    }
+
+    /// Загружает недавние лайки и треки друга (активность друзей).
+    pub async fn get_friend_activity(&self, friend_id: u64) -> Result<Vec<Track>> {
+        let items = self.get_friend_activity_feed(friend_id).await?;
+        Ok(items.into_iter().map(|it| it.track).collect())
     }
 
     /// Seed the station with liked tracks and recent listening, then keep the mix fresh.
@@ -2494,13 +3273,19 @@ impl SoundCloudApi {
         )
         .await;
 
+        let blocklist = self.storage.load_blocklist();
         let mut buckets: Vec<Vec<Track>> = seed_batches
             .into_iter()
             .filter_map(Result::ok)
             .map(|batch| {
                 batch
                     .into_iter()
-                    .filter(|t| !t.is_geo_blocked() && !t.is_snip() && t.id != 0)
+                    .filter(|t| {
+                        !t.is_geo_blocked()
+                            && !t.is_snip()
+                            && t.id != 0
+                            && !blocklist.is_track_blocked(t)
+                    })
                     .collect()
             })
             .filter(|b: &Vec<Track>| !b.is_empty())
@@ -2532,7 +3317,12 @@ impl SoundCloudApi {
                 for batch in hop2.into_iter().flatten() {
                     let clean: Vec<Track> = batch
                         .into_iter()
-                        .filter(|t| !t.is_geo_blocked() && !t.is_snip() && t.id != 0)
+                        .filter(|t| {
+                            !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && t.id != 0
+                                && !blocklist.is_track_blocked(t)
+                        })
                         .collect();
                     if !clean.is_empty() {
                         buckets.push(clean);
@@ -2550,13 +3340,18 @@ impl SoundCloudApi {
 
         // Keep explicit seed excluded so it doesn't repeat right back in the queue.
         excluded.extend(seeds.iter().copied());
-        let picked = rank_and_interleave_wave(
+        let picked = rank_and_interleave_wave_with_loudness(
             buckets,
             &excluded,
             &likes,
             filter,
             skip_penalties,
             TARGET_LEN,
+            |track_id| {
+                self.storage
+                    .get_track_loudness(track_id)
+                    .map(|l| l.integrated_lufs)
+            },
         );
         if picked.is_empty() {
             // If everything was filtered out by `seen` / mood, relax `seen` once while still respecting `hidden`.
@@ -2576,14 +3371,41 @@ impl SoundCloudApi {
     ) -> Result<Vec<Track>> {
         let mut out = Vec::new();
         let mut seen: HashSet<u64> = exclude_ids.clone();
+        let blocklist = self.storage.load_blocklist();
+        let mut rng_state: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            ^ (limit as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mut next_rand = || -> u64 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
 
-        for &sid in seed_track_ids.iter().take(6) {
-            if sid == 0 || (sid & 0x8000_0000_0000_0000) != 0 {
-                continue;
-            }
-            if let Ok(rel) = self.get_related_tracks(sid, 12).await {
+        let mut seeds: Vec<u64> = seed_track_ids
+            .iter()
+            .copied()
+            .filter(|&sid| sid != 0 && (sid & 0x8000_0000_0000_0000) == 0)
+            .collect();
+        for i in (1..seeds.len()).rev() {
+            let j = (next_rand() as usize) % (i + 1);
+            seeds.swap(i, j);
+        }
+
+        for sid in seeds.into_iter().take(6) {
+            if let Ok(mut rel) = self.get_related_tracks(sid, 18).await {
+                for i in (1..rel.len()).rev() {
+                    let j = (next_rand() as usize) % (i + 1);
+                    rel.swap(i, j);
+                }
                 for t in rel {
-                    if !t.is_geo_blocked() && !t.is_snip() && seen.insert(t.id) {
+                    if !t.is_geo_blocked()
+                        && !t.is_snip()
+                        && !blocklist.is_track_blocked(&t)
+                        && seen.insert(t.id)
+                    {
                         out.push(t);
                         if out.len() >= limit {
                             return Ok(out);
@@ -2593,7 +3415,7 @@ impl SoundCloudApi {
             }
         }
 
-        // Top up with trending tracks if needed
+        // Top up with shuffled trending tracks if needed
         if out.len() < limit
             && let Ok(charts) = self
                 .get_public_api_value(
@@ -2602,14 +3424,27 @@ impl SoundCloudApi {
                 .await
             && let Some(arr) = charts.get("collection").and_then(|c| c.as_array())
         {
-            for entry in arr {
-                let tr_val = entry.get("track").unwrap_or(entry);
-                if !is_ad_or_promoted(tr_val)
-                    && let Ok(t) = serde_json::from_value::<Track>(tr_val.clone())
-                    && t.id != 0
-                    && !t.is_geo_blocked()
-                    && seen.insert(t.id)
-                {
+            let mut chart_tracks: Vec<Track> = arr
+                .iter()
+                .filter_map(|entry| {
+                    let tr_val = entry.get("track").unwrap_or(entry);
+                    if is_ad_or_promoted(tr_val) {
+                        return None;
+                    }
+                    let t = serde_json::from_value::<Track>(tr_val.clone()).ok()?;
+                    if t.id != 0 && !t.is_geo_blocked() && !blocklist.is_track_blocked(&t) {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for i in (1..chart_tracks.len()).rev() {
+                let j = (next_rand() as usize) % (i + 1);
+                chart_tracks.swap(i, j);
+            }
+            for t in chart_tracks {
+                if seen.insert(t.id) {
                     out.push(t);
                     if out.len() >= limit {
                         break;
@@ -2621,7 +3456,11 @@ impl SoundCloudApi {
     }
 }
 
-fn with_client_id(mut url: Url, cid: &str) -> Url {
+fn with_client_id(url: Url, cid: &str) -> Url {
+    with_client_id_and_version(url, cid, DEFAULT_APP_VERSION)
+}
+
+fn with_client_id_and_version(mut url: Url, cid: &str, app_version: &str) -> Url {
     let mut has_version = false;
     let mut has_locale = false;
     let other: Vec<_> = url
@@ -2639,7 +3478,7 @@ fn with_client_id(mut url: Url, cid: &str) -> Url {
             .extend_pairs(other)
             .append_pair("client_id", cid);
         if !has_version {
-            query.append_pair("app_version", "1770000000");
+            query.append_pair("app_version", app_version);
         }
         if !has_locale {
             query.append_pair("app_locale", "en");
@@ -2738,6 +3577,294 @@ fn fnv1a_64(data: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+fn is_emoji_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2300}'..='\u{23FF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+fn contains_word_token(haystack_lower: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0
+            || !haystack_lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = end >= haystack_lower.len()
+            || !haystack_lower[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn parse_related_tracks_value(val: &Value, exclude_track_id: u64) -> Vec<Track> {
+    let arr_opt = val
+        .get("collection")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        if is_ad_or_promoted(item) {
+            continue;
+        }
+        let tr_val = item.get("track").unwrap_or(item);
+        if is_ad_or_promoted(tr_val) {
+            continue;
+        }
+        match serde_json::from_value::<Track>(tr_val.clone()) {
+            Ok(tr)
+                if tr.id != 0
+                    && tr.id != exclude_track_id
+                    && !tr.title.trim().is_empty()
+                    && seen.insert(tr.id) =>
+            {
+                tracks.push(tr);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!("Skipping malformed related track item: {err}");
+            }
+        }
+    }
+    tracks
+}
+
+fn build_related_search_query(track: &Track) -> Option<String> {
+    let clean_part = |raw: &str| -> String {
+        raw.split_whitespace()
+            .filter(|w| {
+                let l = w.to_lowercase();
+                !matches!(
+                    l.as_str(),
+                    "official" | "audio" | "leak" | "unreleased" | "slowed" | "reverb" | "sped" | "up"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let artist = track
+        .publisher_metadata
+        .as_ref()
+        .and_then(|pm| pm.artist.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| track.user.display_name());
+    let artist_clean = clean_part(artist);
+    let genre_clean = track
+        .genre
+        .as_deref()
+        .map(clean_part)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let tag_clean = track.tag_list.as_deref().and_then(|tags| {
+        tags.split('"')
+            .flat_map(|seg| seg.split_whitespace())
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+            .find(|t| t.chars().count() >= 3 && !t.eq_ignore_ascii_case("soundcloud"))
+            .map(str::to_string)
+    });
+
+    let mut parts = Vec::new();
+    if !artist_clean.is_empty() && !artist_clean.eq_ignore_ascii_case("SoundCloud User") {
+        parts.push(artist_clean);
+    } else if let Some(g) = genre_clean.clone() {
+        parts.push(g);
+    }
+    if parts.is_empty() {
+        if let Some(t) = tag_clean {
+            parts.push(t);
+        }
+    } else if let Some(g) = genre_clean
+        && !parts[0].to_lowercase().contains(&g.to_lowercase())
+    {
+        parts.push(g);
+    }
+
+    let q = parts.join(" ").trim().to_string();
+    (!q.is_empty()).then_some(q)
+}
+
+/// Pure filter rejecting empty/junk, obvious promo/URL spam, and excessive repeated-character spam
+/// from SoundCloud timed track comments.
+pub fn is_spam_or_junk_comment(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect();
+    let non_ws: Vec<char> = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        return true;
+    }
+    if non_ws.len() < 2 {
+        let c = non_ws[0];
+        if !c.is_alphanumeric() && !is_emoji_char(c) {
+            return true;
+        }
+    }
+
+    let lower = cleaned.to_lowercase();
+    const SPAM_SUBSTRINGS: &[&str] = &[
+        // URLs / shorteners / external platforms
+        "http://",
+        "https://",
+        "www.",
+        "soundcloud.com/",
+        "on.soundcloud.com",
+        "bit.ly",
+        "tinyurl.com",
+        "linktr.ee",
+        "band.link",
+        "bandlink",
+        "boosty.to",
+        "t.me/",
+        "t.me",
+        "tg.me/",
+        "vk.com/",
+        "vk.cc/",
+        "instagram.com",
+        "instagr.am",
+        "tiktok.com",
+        "youtube.com",
+        "youtu.be",
+        "spotify.com",
+        "music.yandex",
+        "yandex.ru/music",
+        "discord.gg/",
+        "discord.com/invite",
+        // Russian self-promotion / Telegram spam
+        "tgk:",
+        "tgk ",
+        "тгк:",
+        "тгк ",
+        "tg:",
+        "тг:",
+        "чек треки",
+        "чек трек",
+        "чек альбом",
+        "чекни трек",
+        "чекни мой",
+        "чекни альбом",
+        "чекните трек",
+        "чекните мой",
+        "чек профил",
+        "зацени",
+        "переходи в тг",
+        "переходите в тг",
+        "залетай в тг",
+        "залетайте в тг",
+        "переходи ко мне",
+        "переходите ко мне",
+        "мой тг",
+        "наш тг",
+        "в тгк",
+        "мой тгк",
+        "наш тгк",
+        "фулл в тг",
+        "слив в тг",
+        "сливы в тг",
+        "ссылка в тг",
+        "дроп в тг",
+        "тг канал",
+        "tg канал",
+        "тг-канал",
+        "ссылка в профиле",
+        "ссылка в био",
+        "подписывайся на",
+        "подпишись на",
+        "продаю биты",
+        "куплю биты",
+        "бесплатные биты",
+        "биты в тг",
+        "дешевые биты",
+        "промо в лс",
+        "пиши в лс",
+        // English self-promotion
+        "check out my",
+        "check my track",
+        "check my bio",
+        "check my profile",
+        "check my page",
+        "link in bio",
+        "repost for repost",
+        "follow for follow",
+        "like for like",
+        "sub for sub",
+        "buy beats",
+        "free beats",
+        "dm for promo",
+        "dm me for",
+        "promote your",
+        "stream my",
+        "my new track",
+        "my new single",
+    ];
+    if SPAM_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    const SPAM_WORD_TOKENS: &[&str] = &[
+        "f4f", "l4l", "r4r", "s4s", "sub4sub", "tgk", "тгк", "в тг", "тг", "tg",
+    ];
+    if SPAM_WORD_TOKENS
+        .iter()
+        .any(|tok| contains_word_token(&lower, tok))
+    {
+        return true;
+    }
+
+    // Reject excessive repeated-character spam (> 12 identical consecutive chars with nothing else meaningful).
+    let chars: Vec<char> = lower.chars().collect();
+    let mut has_long_run = false;
+    let mut outside_meaningful_distinct = HashSet::new();
+    let mut outside_meaningful_count = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == ch {
+            j += 1;
+        }
+        let run_len = j - i;
+        if run_len > 12 {
+            has_long_run = true;
+        } else {
+            for &rc in &chars[i..j] {
+                if rc.is_alphanumeric() || is_emoji_char(rc) {
+                    outside_meaningful_count += 1;
+                    outside_meaningful_distinct.insert(rc);
+                }
+            }
+        }
+        i = j;
+    }
+    if has_long_run && (outside_meaningful_count < 4 || outside_meaningful_distinct.len() < 3) {
+        return true;
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -2903,13 +4030,25 @@ mod tests {
         .to_string();
         assert!(e_401.contains("401") && e_401.contains("создание плейлиста"));
 
-        let e_429 = parse_mutation_response(
+        let e_429_err = parse_mutation_response(
             MutationOp::CreatePlaylist,
             &make_resp(http::StatusCode::TOO_MANY_REQUESTS, "application/json", b"{}"),
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        let e_429 = e_429_err.to_string();
         assert!(e_429.contains("429") && e_429.contains("создание плейлиста"));
+        assert_eq!(classify_mutation_error(&e_429_err).kind, MutationErrorKind::RateLimited);
+
+        let e_401_err = parse_mutation_response(
+            MutationOp::CreatePlaylist,
+            &make_resp(http::StatusCode::UNAUTHORIZED, "application/json", b"{}"),
+        )
+        .unwrap_err();
+        let e_403_plain_err = parse_mutation_response(MutationOp::LikeTrack, &r_403_plain).unwrap_err();
+        assert_eq!(classify_mutation_error(&e_401_err).kind, MutationErrorKind::Unauthorized);
+        assert_eq!(classify_mutation_error(&e_403_plain_err).kind, MutationErrorKind::Forbidden);
+        assert_eq!(classify_mutation_error(&challenge).kind, MutationErrorKind::Captcha);
+        assert_eq!(classify_mutation_error(&anyhow!("Сетевой сбой (timeout)")).kind, MutationErrorKind::Network);
 
         // 200 OK with HTML must fail (no silent Value::Null false success!)
         let r_html = make_resp(http::StatusCode::OK, "text/html", b"<!DOCTYPE html><html>blocked</html>");
@@ -3046,6 +4185,95 @@ mod tests {
     }
 
     #[test]
+    fn api_headers_include_browser_ua_origin_referer_auth_and_session_cookies() {
+        let tick = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-headers-test-{}-{tick}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let paths = crate::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = Storage::open_at(paths).unwrap();
+        let api = SoundCloudApi::new(NetClient::new(Default::default()), storage.clone());
+
+        let mut resp_headers = http::HeaderMap::new();
+        resp_headers.append(
+            http::header::SET_COOKIE,
+            "datadome=fresh_dd_999; Path=/; Secure".parse().unwrap(),
+        );
+        resp_headers.append(
+            http::header::SET_COOKIE,
+            "sc_anonymous_id=anon_42; Path=/".parse().unwrap(),
+        );
+        api.capture_response_cookies(&resp_headers);
+
+        // Must persist to storage immediately
+        assert_eq!(
+            storage.load_session_cookies().get("datadome").map(String::as_str),
+            Some("fresh_dd_999")
+        );
+
+        let headers = api.build_api_headers(Some("OAuth tok-123"), false);
+        let find = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("User-Agent"), Some(auth::BROWSER_USER_AGENT));
+        assert_eq!(find("Origin"), Some("https://soundcloud.com"));
+        assert_eq!(find("Referer"), Some("https://soundcloud.com/"));
+        assert_eq!(
+            find("Accept"),
+            Some("application/json, text/javascript, */*; q=0.01")
+        );
+        assert_eq!(find("Authorization"), Some("OAuth tok-123"));
+        assert_eq!(find("Cookie"), Some("datadome=fresh_dd_999; sc_anonymous_id=anon_42"));
+
+        let oauth_headers = api.build_oauth_api_headers(Some("OAuth tok-123"), true);
+        let find_oauth = |name: &str| {
+            oauth_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find_oauth("User-Agent"), Some(auth::APP_USER_AGENT));
+        assert_eq!(find_oauth("Accept"), Some("application/json"));
+        assert_eq!(find_oauth("Authorization"), Some("OAuth tok-123"));
+        assert_eq!(find_oauth("Content-Type"), Some("application/json"));
+        assert_eq!(find_oauth("Cookie"), None);
+        assert_eq!(find_oauth("Origin"), None);
+        assert_eq!(find_oauth("Referer"), None);
+        assert_eq!(find_oauth("Sec-Fetch-Site"), None);
+
+        let url = with_client_id_and_version(
+            official_api_url("/users/1/track_likes/2").unwrap(),
+            "cid123",
+            "1748000001",
+        );
+        let qs: Vec<_> = url.query_pairs().collect();
+        assert!(qs.contains(&("app_version".into(), "1748000001".into())));
+        assert!(qs.contains(&("app_locale".into(), "en".into())));
+        assert!(qs.contains(&("client_id".into(), "cid123".into())));
+
+        drop(api);
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn wave_interleave_enforces_diversity_and_round_robin() {
         let mk = |id: u64, artist: u64, genre: &str, title: &str| Track {
             id,
@@ -3166,6 +4394,160 @@ mod tests {
         assert!(out.iter().any(|t| t.title.contains("Fendiglock")));
         assert!(out.iter().any(|t| t.title.contains("Август")));
     }
+
+    #[test]
+    fn wave_aggressive_ranks_rage_phonk_drill_above_slowed_lofi_ambient() {
+        let mk = |id: u64, artist: u64, genre: &str, tags: &str, title: &str, dur_ms: u64| Track {
+            id,
+            title: title.into(),
+            genre: Some(genre.into()),
+            tag_list: Some(tags.into()),
+            duration: dur_ms,
+            user: crate::UserProfile {
+                id: artist,
+                username: format!("artist_{artist}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bucket = vec![
+            mk(1, 10, "ambient", "sleep calm", "Midnight Rain (slowed + reverb)", 600_000),
+            mk(2, 20, "lofi", "study chill piano", "Soft Coffee Beats", 210_000),
+            mk(3, 30, "rage", "opium heavy distorted", "DESTROY IT (BASS BOOSTED)", 145_000),
+            mk(4, 40, "phonk", "hard bass", "Дрилл мясо (sped up)", 130_000),
+            mk(5, 50, "acoustic", "ballad sad", "Спокойный медляк", 240_000),
+            mk(6, 60, "drill", "mosh banger", "RAGE MODE", 110_000),
+        ];
+        assert!(track_mood_score(&bucket[2], crate::WaveMood::Aggressive) > 0);
+        assert!(track_mood_score(&bucket[3], crate::WaveMood::Aggressive) > 0);
+        assert!(track_mood_score(&bucket[0], crate::WaveMood::Aggressive) < 0);
+        assert!(track_mood_score(&bucket[1], crate::WaveMood::Aggressive) < 0);
+        assert!(track_mood_score(&bucket[4], crate::WaveMood::Aggressive) < 0);
+
+        let filter = crate::WaveFilter {
+            character: crate::WaveCharacter::Balanced,
+            mood: crate::WaveMood::Aggressive,
+            language: crate::WaveLanguage::All,
+        };
+        let out = rank_and_interleave_wave(
+            vec![bucket],
+            &HashSet::new(),
+            &HashSet::new(),
+            filter,
+            &HashMap::new(),
+            6,
+        );
+        let top_ids: Vec<u64> = out.iter().take(3).map(|t| t.id).collect();
+        assert!(
+            top_ids.iter().all(|id| matches!(id, 3 | 4 | 6)),
+            "expected rage/phonk/drill in top 3, got {top_ids:?}"
+        );
+        let bottom_ids: Vec<u64> = out.iter().skip(3).map(|t| t.id).collect();
+        assert!(
+            bottom_ids.iter().all(|id| matches!(id, 1 | 2 | 5)),
+            "expected slowed/lofi/ambient in bottom 3, got {bottom_ids:?}"
+        );
+    }
+
+    #[test]
+    fn spam_or_junk_comment_filters_promo_urls_junk_and_repeats() {
+        assert!(is_spam_or_junk_comment(""));
+        assert!(is_spam_or_junk_comment("   \n\t  "));
+        assert!(is_spam_or_junk_comment("."));
+        assert!(is_spam_or_junk_comment("!"));
+
+        assert!(is_spam_or_junk_comment("check out my new track https://soundcloud.com/foo"));
+        assert!(is_spam_or_junk_comment("Listen at http://example.com"));
+        assert!(is_spam_or_junk_comment("follow me t.me/mychannel"));
+        assert!(is_spam_or_junk_comment("bit.ly/free-beats"));
+        assert!(is_spam_or_junk_comment("DM for promo / buy beats"));
+        assert!(is_spam_or_junk_comment("free beats on my page"));
+        assert!(is_spam_or_junk_comment("f4f anyone?"));
+        assert!(is_spam_or_junk_comment("Repost for repost!"));
+        assert!(is_spam_or_junk_comment("Follow for follow pls"));
+        assert!(is_spam_or_junk_comment("insta instagram.com/dj"));
+        assert!(is_spam_or_junk_comment("tiktok.com/@beatmaker"));
+        assert!(is_spam_or_junk_comment("youtube.com/watch?v=123"));
+        assert!(is_spam_or_junk_comment("youtu.be/abc"));
+        assert!(is_spam_or_junk_comment("open.spotify.com/track/xyz"));
+        assert!(is_spam_or_junk_comment("Зацените мой трек в профиле!"));
+        assert!(is_spam_or_junk_comment("Переходи ко мне на канал"));
+        assert!(is_spam_or_junk_comment("TGK: @mybeats"));
+        assert!(is_spam_or_junk_comment("tgk @soundleak"));
+        assert!(is_spam_or_junk_comment("ТГК в описании"));
+        assert!(is_spam_or_junk_comment("тгк: лучший звук"));
+        assert!(is_spam_or_junk_comment("Чек треки на странице"));
+        assert!(is_spam_or_junk_comment("чек альбом братик"));
+        assert!(is_spam_or_junk_comment("ЗАЦЕНИ новый бит"));
+        assert!(is_spam_or_junk_comment("переходи в тг за фуллом"));
+        assert!(is_spam_or_junk_comment("дроп уже в тг!"));
+        assert!(is_spam_or_junk_comment("linktr.ee/artist"));
+        assert!(is_spam_or_junk_comment("https://vk.com/public123"));
+        assert!(is_spam_or_junk_comment("vk.com/mygroup"));
+        assert!(is_spam_or_junk_comment("t\u{200B}.me/evasion"));
+        assert!(is_spam_or_junk_comment("check my bio for link in bio"));
+        assert!(is_spam_or_junk_comment("l4l bro"));
+
+        assert!(is_spam_or_junk_comment("aaaaaaaaaaaaaaaaa"));
+        assert!(is_spam_or_junk_comment("!!!!!!!!!!!!!!!!!"));
+        assert!(is_spam_or_junk_comment("🔥aaaaaaaaaaaaaaa"));
+
+        assert!(!is_spam_or_junk_comment("🔥"));
+        assert!(!is_spam_or_junk_comment("W"));
+        assert!(!is_spam_or_junk_comment("This drop goes crazy!"));
+        assert!(!is_spam_or_junk_comment("лучший парт в треке"));
+        assert!(!is_spam_or_junk_comment("Woooooooooooooow this drop is insane"));
+        assert!(!is_spam_or_junk_comment("хахахаха"));
+        assert!(!is_spam_or_junk_comment("очень сильный бит и сведение"));
+        assert!(!is_spam_or_junk_comment("OG Buda не подвёл"));
+    }
+
+    #[test]
+    fn parse_related_tracks_handles_collection_wrapped_array_dedup_and_ads() {
+        let val = serde_json::json!({
+            "collection": [
+                { "id": 100, "title": "Seed Track" },
+                { "id": 200, "title": "Valid Related 1", "kind": "track" },
+                { "id": 200, "title": "Duplicate Related 1", "kind": "track" },
+                { "id": 300, "title": "Promoted Ad", "is_promoted": true },
+                { "track": { "id": 400, "title": "Wrapped Track" } },
+                { "id": 0, "title": "Zero ID" },
+                { "id": 500, "title": "   " }
+            ]
+        });
+        let parsed = parse_related_tracks_value(&val, 100);
+        let ids: Vec<u64> = parsed.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![200, 400]);
+
+        let bare = serde_json::json!([
+            { "id": 100, "title": "Self" },
+            { "id": 600, "title": "Bare Track" }
+        ]);
+        let bare_ids: Vec<u64> = parse_related_tracks_value(&bare, 100)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(bare_ids, vec![600]);
+    }
+
+    #[test]
+    fn build_related_search_query_uses_artist_and_genre() {
+        let track = Track {
+            id: 42,
+            title: "Дончич + Йокич".into(),
+            genre: Some("Hip-hop & Rap".into()),
+            user: crate::UserProfile {
+                id: 7,
+                username: "OG Buda".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            build_related_search_query(&track).as_deref(),
+            Some("OG Buda Hip-hop & Rap")
+        );
+    }
 }
 
 /// Scores how well a SoundCloud track matches the requested "My Wave" mood using genre/tags/title.
@@ -3174,9 +4556,9 @@ fn track_mood_score(track: &Track, mood: crate::WaveMood) -> i32 {
     if kws.is_empty() {
         return 0;
     }
-    let genre = track.genre.as_deref().unwrap_or("").to_ascii_lowercase();
-    let tags = track.tag_list.as_deref().unwrap_or("").to_ascii_lowercase();
-    let title = track.title.to_ascii_lowercase();
+    let genre = track.genre.as_deref().unwrap_or("").to_lowercase();
+    let tags = track.tag_list.as_deref().unwrap_or("").to_lowercase();
+    let title = track.title.to_lowercase();
     let mut score = 0i32;
     for kw in kws {
         if genre.contains(kw) {
@@ -3187,6 +4569,43 @@ fn track_mood_score(track: &Track, mood: crate::WaveMood) -> i32 {
         }
         if title.contains(kw) {
             score += 2;
+        }
+    }
+    for anti in mood.anti_keywords() {
+        if genre.contains(anti) {
+            score -= 5;
+        }
+        if tags.contains(anti) {
+            score -= 3;
+        }
+        if title.contains(anti) {
+            score -= 4;
+        }
+    }
+    if mood == crate::WaveMood::Aggressive {
+        for cue in ["speed up", "sped up", "bass boosted", "remix", "hard", "rage"] {
+            if title.contains(cue) {
+                score += 2;
+            }
+        }
+        let mut alpha_count = 0usize;
+        let mut upper_count = 0usize;
+        for ch in track.title.chars() {
+            if ch.is_alphabetic() {
+                alpha_count += 1;
+                if ch.is_uppercase() {
+                    upper_count += 1;
+                }
+            }
+        }
+        if alpha_count >= 5 && upper_count * 100 >= alpha_count * 65 {
+            score += 2;
+        }
+        let dur_secs = track.duration / 1000;
+        if (50..240).contains(&dur_secs) {
+            score += 2;
+        } else if dur_secs > 420 {
+            score -= 3;
         }
     }
     score
@@ -3371,6 +4790,7 @@ fn track_matches_language(track: &Track, lang: crate::WaveLanguage) -> bool {
 
 /// Round-robin interleaves tracks across seed buckets using universal phonetic artist clustering,
 /// Jaccard title deduplication, mood ranking, character shaping, language filtering, and early-skip penalties.
+#[cfg(test)]
 fn rank_and_interleave_wave(
     buckets: Vec<Vec<Track>>,
     excluded: &HashSet<u64>,
@@ -3379,6 +4799,29 @@ fn rank_and_interleave_wave(
     skip_penalties: &HashMap<u64, u32>,
     target_len: usize,
 ) -> Vec<Track> {
+    rank_and_interleave_wave_with_loudness(
+        buckets,
+        excluded,
+        likes,
+        filter,
+        skip_penalties,
+        target_len,
+        |_| None,
+    )
+}
+
+fn rank_and_interleave_wave_with_loudness<F>(
+    buckets: Vec<Vec<Track>>,
+    excluded: &HashSet<u64>,
+    likes: &HashSet<u64>,
+    filter: crate::WaveFilter,
+    skip_penalties: &HashMap<u64, u32>,
+    target_len: usize,
+    loudness_lookup: F,
+) -> Vec<Track>
+where
+    F: Fn(u64) -> Option<f32>,
+{
     let mut seen = excluded.clone();
     let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
     let mut scored_buckets: Vec<Vec<(i32, Track)>> = Vec::with_capacity(buckets.len());
@@ -3402,6 +4845,15 @@ fn rank_and_interleave_wave(
             seen_token_sets.push(toks);
             let liked = likes.contains(&t.id);
             let mut score = track_mood_score(&t, filter.mood) * 5;
+            if filter.mood == crate::WaveMood::Aggressive
+                && let Some(lufs) = loudness_lookup(t.id)
+            {
+                if lufs > -9.5 {
+                    score += 3;
+                } else if lufs < -14.5 {
+                    score -= 3;
+                }
+            }
             match filter.character {
                 crate::WaveCharacter::Favorite => {
                     if liked {

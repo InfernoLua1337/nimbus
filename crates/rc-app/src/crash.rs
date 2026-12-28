@@ -18,7 +18,7 @@ pub fn install_crash_hook() {
         let msg = "Panic payload omitted for privacy";
         let bt = Backtrace::force_capture();
         let report = format!(
-            "Rustsound Crash Report\nVersion: {}\nOS: {}\nLocation: {}\nMessage: {}\n\nBacktrace:\n{}\n",
+            "Nimbus Crash Report\nVersion: {}\nOS: {}\nLocation: {}\nMessage: {}\n\nBacktrace:\n{}\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             loc,

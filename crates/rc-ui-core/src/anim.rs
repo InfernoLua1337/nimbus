@@ -22,8 +22,6 @@ pub enum AnimKind {
     ZenEnter,
     /// Exiting Zen / Karaoke fullscreen (240 ms).
     ZenExit,
-    /// Mini-player toggle transition (200 ms).
-    MiniPlayer,
 }
 
 impl AnimKind {
@@ -39,7 +37,6 @@ impl AnimKind {
             Self::CoverSwap => 280,
             Self::ZenEnter => 300,
             Self::ZenExit => 220,
-            Self::MiniPlayer => 220,
         }
     }
 
@@ -54,7 +51,7 @@ impl AnimKind {
             Self::AppReveal | Self::ZenEnter | Self::ZenExit | Self::SidePanel => {
                 EasingCurve::EaseOutQuint
             }
-            Self::PageSwitch | Self::SettingsOpen | Self::MiniPlayer | Self::CoverSwap => {
+            Self::PageSwitch | Self::SettingsOpen | Self::CoverSwap => {
                 EasingCurve::EaseOutCubic
             }
             Self::ContextMenu | Self::Hover => EasingCurve::EaseOutQuad,
@@ -222,7 +219,6 @@ pub enum AnimSlot {
     LyricsDrawer,
     StudioDrawer,
     ZenOverlay,
-    MiniPlayer,
     CoverCrossfade,
     ContextMenu(u64),
     Hover(u64),

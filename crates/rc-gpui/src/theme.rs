@@ -1,13 +1,125 @@
-use gpui::{Rgba, WindowBackgroundAppearance, rgba};
-use rc_ui_core::theme::{ClassicVariant, DwmBackdrop, UiMode, UiThemeState};
+use gpui::{Background, BoxShadow, Rgba, WindowBackgroundAppearance, linear_color_stop, linear_gradient, point, px, rgba};
+use rc_ui_core::theme::{
+    ClassicVariant, CoverColorClass, DwmBackdrop, UiMode, UiThemeState, adaptive_tint_rgb,
+};
+
+/// Shared cover-reactive glass chrome tokens so the bottom dock, Jam popover, context menu,
+/// and modals all breathe seamlessly with the current track's cover accent (strictly neutral on B&W).
+#[derive(Clone)]
+pub struct ChromeGlass {
+    pub bg: Background,
+    pub rim: Rgba,
+    pub subtle_fill: Rgba,
+    pub subtle_hover: Rgba,
+    pub divider: Rgba,
+    pub header_wash: Background,
+    pub shadows: Vec<BoxShadow>,
+}
+
+pub fn chrome_glass(pal: &GpuiPalette, alpha_scale: f32) -> ChromeGlass {
+    let a = alpha_scale.clamp(0.0, 1.0);
+    let acc = pal.accent_rgb;
+    if pal.is_light {
+        let top = adaptive_tint_rgb(253, acc, 0.08, None);
+        let bot = adaptive_tint_rgb(236, acc, 0.14, None);
+        let rim_rgb = adaptive_tint_rgb(20, acc, 0.16, None);
+        let fill_rgb = adaptive_tint_rgb(16, acc, 0.14, None);
+        let wash_l = adaptive_tint_rgb(acc[0].max(160), acc, 0.22, None);
+        let wash_r = adaptive_tint_rgb(252, acc, 0.04, None);
+        ChromeGlass {
+            bg: linear_gradient(
+                145.0,
+                linear_color_stop(rgba_u8(top[0], top[1], top[2], (244.0 * a).round() as u8), 0.0),
+                linear_color_stop(rgba_u8(bot[0], bot[1], bot[2], (248.0 * a).round() as u8), 1.0),
+            ),
+            rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 32),
+            subtle_fill: rgba_u8(fill_rgb[0], fill_rgb[1], fill_rgb[2], 14),
+            subtle_hover: rgba_u8(fill_rgb[0], fill_rgb[1], fill_rgb[2], 24),
+            divider: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 22),
+            header_wash: linear_gradient(
+                120.0,
+                linear_color_stop(rgba_u8(wash_l[0], wash_l[1], wash_l[2], 42), 0.0),
+                linear_color_stop(rgba_u8(wash_r[0], wash_r[1], wash_r[2], 0), 1.0),
+            ),
+            shadows: vec![
+                BoxShadow {
+                    color: rgba_u8(0, 0, 0, (34.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(46.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_u8(0, 0, 0, (14.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(12.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_u8(255, 255, 255, (210.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(0.5),
+                    spread_radius: px(0.0),
+                    inset: true,
+                },
+            ],
+        }
+    } else {
+        // Noticeable, refined cover-accent tinting matching the Nimbus dynamic background & "Top Result"
+        let top = adaptive_tint_rgb(36, acc, 0.16, None);
+        let bot = adaptive_tint_rgb(14, acc, 0.10, None);
+        let rim_rgb = adaptive_tint_rgb(245, acc, 0.18, None);
+        let fill_rgb = adaptive_tint_rgb(240, acc, 0.14, None);
+        ChromeGlass {
+            bg: linear_gradient(
+                145.0,
+                linear_color_stop(rgba_u8(top[0], top[1], top[2], (240.0 * a).round() as u8), 0.0),
+                linear_color_stop(rgba_u8(bot[0], bot[1], bot[2], (246.0 * a).round() as u8), 1.0),
+            ),
+            rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 36),
+            subtle_fill: rgba_u8(fill_rgb[0], fill_rgb[1], fill_rgb[2], 14),
+            subtle_hover: rgba_u8(fill_rgb[0], fill_rgb[1], fill_rgb[2], 26),
+            divider: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 20),
+            header_wash: linear_gradient(
+                120.0,
+                linear_color_stop(rgba_u8(acc[0], acc[1], acc[2], 44), 0.0),
+                linear_color_stop(rgba_u8(acc[0], acc[1], acc[2], 0), 1.0),
+            ),
+            shadows: vec![
+                BoxShadow {
+                    color: rgba_u8(0, 0, 0, (168.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(48.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_u8(0, 0, 0, (76.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(12.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], (34.0 * a).round() as u8).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(0.5),
+                    spread_radius: px(0.0),
+                    inset: true,
+                },
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct GpuiPalette {
     pub is_light: bool,
     pub is_legacy: bool,
     pub bg: Rgba,
-    pub sidebar_bg: Rgba,
     pub topbar_bg: Rgba,
+    #[allow(dead_code)]
     pub player_bg: Rgba,
     pub glass: Rgba,
     pub glass_elevated: Rgba,
@@ -26,7 +138,6 @@ pub struct GpuiPalette {
     pub accent_fg: Rgba,
     pub pill_active_bg: Rgba,
     pub pill_active_fg: Rgba,
-    pub sc_orange: Rgba,
     pub heart_red: Rgba,
     pub ok_green: Rgba,
     pub warn_amber: Rgba,
@@ -42,20 +153,10 @@ pub fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
 }
 
 #[inline]
-pub fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [
-        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
-        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
-        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
-    ]
-}
-
-#[inline]
 pub fn contrast_fg(c: [u8; 3]) -> Rgba {
     let lum = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
     if lum > 158.0 {
-        rgba_u8(12, 14, 20, 255)
+        rgba_u8(18, 18, 18, 255)
     } else {
         rgba_u8(255, 255, 255, 255)
     }
@@ -87,10 +188,13 @@ pub fn backdrop_appearance(
 }
 
 /// Strictly 2 themes: `Legacy` (SoundCloud Dark/Light) and `New` (`New Dark` graphite / `New Light` pearl).
-/// Playing-track cover accent blends into both New Dark and New Light surfaces.
+/// Computes the unified adaptive surface palette from pure neutral graphite/pearl (`R == G == B`)
+/// softly tinted by the current `animated_accent` (and strictly 0% chromatic tint when settled on
+/// `CoverColorClass::MonochromeLight` / `MonochromeDark`).
 pub fn palette_from_theme(
     theme: &UiThemeState,
     dynamic_accent: Option<[u8; 4]>,
+    cover_class: Option<CoverColorClass>,
     transparent_window: bool,
     safe_mode: bool,
 ) -> GpuiPalette {
@@ -108,7 +212,6 @@ pub fn palette_from_theme(
                 is_light: true,
                 is_legacy: true,
                 bg: rgba_u8(250, 250, 252, 255),
-                sidebar_bg: rgba_u8(243, 244, 247, 255),
                 topbar_bg: rgba_u8(255, 255, 255, 255),
                 player_bg: rgba_u8(248, 248, 251, 255),
                 glass: rgba_u8(255, 255, 255, 245),
@@ -128,7 +231,6 @@ pub fn palette_from_theme(
                 accent_fg: rgba_u8(255, 255, 255, 255),
                 pill_active_bg: rgba_u8(255, 85, 0, 255),
                 pill_active_fg: rgba_u8(255, 255, 255, 255),
-                sc_orange,
                 heart_red,
                 ok_green,
                 warn_amber,
@@ -142,7 +244,6 @@ pub fn palette_from_theme(
                 is_light: false,
                 is_legacy: true,
                 bg: rgba_u8(16, 16, 18, bg_a),
-                sidebar_bg: rgba_u8(13, 13, 15, bg_a),
                 topbar_bg: rgba_u8(18, 18, 21, bg_a),
                 player_bg: rgba_u8(20, 20, 23, 250),
                 glass: rgba_u8(24, 24, 28, 245),
@@ -162,7 +263,6 @@ pub fn palette_from_theme(
                 accent_fg: rgba_u8(255, 255, 255, 255),
                 pill_active_bg: rgba_u8(255, 85, 0, 255),
                 pill_active_fg: rgba_u8(255, 255, 255, 255),
-                sc_orange,
                 heart_red,
                 ok_green,
                 warn_amber,
@@ -173,88 +273,216 @@ pub fn palette_from_theme(
         };
     }
 
-    // Nimbus `New` theme: Graphite Obsidian Dark / Pearl Glass Light + cover accent blending
+    // Nimbus `New` theme: pure neutral graphite / pearl + unified adaptive tint from `animated_accent`
     let acc_rgb = dynamic_accent
         .map(|c| [c[0], c[1], c[2]])
         .unwrap_or_else(|| {
             if is_light {
-                [88, 118, 212]
+                [144, 144, 144]
             } else {
-                [142, 168, 240]
+                [112, 112, 112]
             }
         });
-    let allow_transp = transparent_window && !safe_mode && theme.studio.dwm_backdrop != DwmBackdrop::Solid;
+    let allow_transp =
+        transparent_window && !safe_mode && theme.studio.dwm_backdrop != DwmBackdrop::Solid;
+    let card_r = theme.studio.card_rounding.clamp(10.0, 28.0);
+    let btn_r = theme.studio.button_rounding.clamp(8.0, 20.0);
 
     if is_light {
-        let base_bg = mix_rgb([238, 242, 249], acc_rgb, 0.22);
-        let bg_a = if allow_transp { 226 } else { 255 };
+        let base_bg = adaptive_tint_rgb(238, acc_rgb, 0.22, cover_class);
+        let glass_rgb = adaptive_tint_rgb(250, acc_rgb, 0.08, cover_class);
+        let glass_elev_rgb = adaptive_tint_rgb(252, acc_rgb, 0.12, cover_class);
+        let card_rgb = adaptive_tint_rgb(252, acc_rgb, 0.07, cover_class);
+        let card_hov_rgb = adaptive_tint_rgb(255, acc_rgb, 0.10, cover_class);
+        let surface_rgb = adaptive_tint_rgb(26, acc_rgb, 0.10, cover_class);
+        let surface_hov_rgb = adaptive_tint_rgb(26, acc_rgb, 0.14, cover_class);
+        let border_rgb = adaptive_tint_rgb(24, acc_rgb, 0.12, cover_class);
+        let rim_rgb = adaptive_tint_rgb(24, acc_rgb, 0.10, cover_class);
+        let text_sec_rgb = adaptive_tint_rgb(82, acc_rgb, 0.06, cover_class);
+        let text_mut_rgb = adaptive_tint_rgb(122, acc_rgb, 0.05, cover_class);
+        let pill_act_rgb = adaptive_tint_rgb(22, acc_rgb, 0.10, cover_class);
+        let bg_a = if allow_transp { 216 } else { 255 };
         GpuiPalette {
             is_light: true,
             is_legacy: false,
             bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], bg_a),
-            sidebar_bg: rgba_u8(250, 252, 255, 198),
-            topbar_bg: rgba_u8(252, 253, 255, 0), // borderless hero bleed
-            player_bg: rgba_u8(252, 254, 255, 182),
-            glass: rgba_u8(255, 255, 255, 174),
-            glass_elevated: rgba_u8(255, 255, 255, 232),
-            glass_rim: rgba_u8(255, 255, 255, 215),
-            card: rgba_u8(255, 255, 255, 168),
-            card_hover: rgba_u8(255, 255, 255, 224),
-            surface: rgba_u8(15, 23, 42, 16),
-            surface_hover: rgba_u8(15, 23, 42, 28),
-            border: rgba_u8(15, 23, 42, 24),
-            text_primary: rgba_u8(16, 20, 30, 255),
-            text_secondary: rgba_u8(74, 84, 108, 255),
-            text_muted: rgba_u8(116, 126, 148, 255),
+            topbar_bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], 0),
+            player_bg: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 234),
+            glass: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 168),
+            glass_elevated: rgba_u8(glass_elev_rgb[0], glass_elev_rgb[1], glass_elev_rgb[2], 218),
+            glass_rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 54),
+            card: rgba_u8(card_rgb[0], card_rgb[1], card_rgb[2], 158),
+            card_hover: rgba_u8(card_hov_rgb[0], card_hov_rgb[1], card_hov_rgb[2], 208),
+            surface: rgba_u8(surface_rgb[0], surface_rgb[1], surface_rgb[2], 20),
+            surface_hover: rgba_u8(surface_hov_rgb[0], surface_hov_rgb[1], surface_hov_rgb[2], 36),
+            border: rgba_u8(border_rgb[0], border_rgb[1], border_rgb[2], 30),
+            text_primary: rgba_u8(20, 20, 20, 255),
+            text_secondary: rgba_u8(text_sec_rgb[0], text_sec_rgb[1], text_sec_rgb[2], 255),
+            text_muted: rgba_u8(text_mut_rgb[0], text_mut_rgb[1], text_mut_rgb[2], 255),
             accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
-            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 46),
+            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 62),
             accent_rgb: acc_rgb,
             accent_fg: contrast_fg(acc_rgb),
-            pill_active_bg: rgba_u8(16, 20, 30, 255),
+            pill_active_bg: rgba_u8(pill_act_rgb[0], pill_act_rgb[1], pill_act_rgb[2], 255),
             pill_active_fg: rgba_u8(255, 255, 255, 255),
-            sc_orange: rgba_u8(16, 20, 30, 255),
             heart_red,
             ok_green: rgba_u8(22, 163, 108, 255),
             warn_amber: rgba_u8(202, 138, 4, 255),
             err_red: rgba_u8(225, 29, 72, 255),
-            card_rounding: 18.0,
-            btn_rounding: 12.0,
+            card_rounding: card_r,
+            btn_rounding: btn_r,
         }
     } else {
-        // Sleek neutral charcoal-graphite dark with smooth cover-accent blending
-        let base_bg = mix_rgb([10, 11, 16], acc_rgb, 0.10);
-        let bg_a = if allow_transp { 226 } else { 255 };
+        // Pure neutral graphite (`R == G == B`) + smooth cover-accent tint (5–10% base, 10–16% active/hover, 8–14% borders)
+        let base_bg = adaptive_tint_rgb(14, acc_rgb, 0.10, cover_class);
+        let player_rgb = adaptive_tint_rgb(18, acc_rgb, 0.07, cover_class);
+        let glass_rgb = adaptive_tint_rgb(26, acc_rgb, 0.08, cover_class);
+        let glass_elev_rgb = adaptive_tint_rgb(50, acc_rgb, 0.14, cover_class);
+        let card_rgb = adaptive_tint_rgb(26, acc_rgb, 0.07, cover_class);
+        let card_hov_rgb = adaptive_tint_rgb(40, acc_rgb, 0.12, cover_class);
+        let surface_rgb = adaptive_tint_rgb(78, acc_rgb, 0.10, cover_class);
+        let surface_hov_rgb = adaptive_tint_rgb(104, acc_rgb, 0.14, cover_class);
+        let border_rgb = adaptive_tint_rgb(230, acc_rgb, 0.12, cover_class);
+        let rim_rgb = adaptive_tint_rgb(240, acc_rgb, 0.10, cover_class);
+        let text_sec_rgb = adaptive_tint_rgb(178, acc_rgb, 0.06, cover_class);
+        let text_mut_rgb = adaptive_tint_rgb(130, acc_rgb, 0.05, cover_class);
+        let pill_act_rgb = adaptive_tint_rgb(244, acc_rgb, 0.08, cover_class);
+        let bg_a = if allow_transp { 222 } else { 255 };
         GpuiPalette {
             is_light: false,
             is_legacy: false,
             bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], bg_a),
-            sidebar_bg: rgba_u8(18, 20, 28, 200),
-            topbar_bg: rgba_u8(14, 16, 22, 0),
-            player_bg: rgba_u8(22, 24, 34, 188),
-            glass: rgba_u8(28, 30, 42, 168),
-            glass_elevated: rgba_u8(48, 52, 70, 214),
-            glass_rim: rgba_u8(255, 255, 255, 38),
-            card: rgba_u8(255, 255, 255, 14),
-            card_hover: rgba_u8(255, 255, 255, 26),
-            surface: rgba_u8(255, 255, 255, 18),
-            surface_hover: rgba_u8(255, 255, 255, 32),
-            border: rgba_u8(255, 255, 255, 26),
-            text_primary: rgba_u8(245, 247, 252, 255),
-            text_secondary: rgba_u8(158, 168, 190, 255),
-            text_muted: rgba_u8(112, 122, 144, 255),
+            topbar_bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], 0),
+            player_bg: rgba_u8(player_rgb[0], player_rgb[1], player_rgb[2], 232),
+            glass: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 144),
+            glass_elevated: rgba_u8(glass_elev_rgb[0], glass_elev_rgb[1], glass_elev_rgb[2], 196),
+            glass_rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 62),
+            card: rgba_u8(card_rgb[0], card_rgb[1], card_rgb[2], 116),
+            card_hover: rgba_u8(card_hov_rgb[0], card_hov_rgb[1], card_hov_rgb[2], 164),
+            surface: rgba_u8(surface_rgb[0], surface_rgb[1], surface_rgb[2], 82),
+            surface_hover: rgba_u8(surface_hov_rgb[0], surface_hov_rgb[1], surface_hov_rgb[2], 112),
+            border: rgba_u8(border_rgb[0], border_rgb[1], border_rgb[2], 30),
+            text_primary: rgba_u8(245, 245, 245, 255),
+            text_secondary: rgba_u8(text_sec_rgb[0], text_sec_rgb[1], text_sec_rgb[2], 255),
+            text_muted: rgba_u8(text_mut_rgb[0], text_mut_rgb[1], text_mut_rgb[2], 255),
             accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
             accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 46),
             accent_rgb: acc_rgb,
             accent_fg: contrast_fg(acc_rgb),
-            pill_active_bg: rgba_u8(245, 247, 252, 255),
-            pill_active_fg: rgba_u8(14, 16, 24, 255),
-            sc_orange: rgba_u8(245, 247, 252, 255),
+            pill_active_bg: rgba_u8(pill_act_rgb[0], pill_act_rgb[1], pill_act_rgb[2], 255),
+            pill_active_fg: contrast_fg(pill_act_rgb),
             heart_red,
             ok_green,
             warn_amber,
             err_red,
-            card_rounding: 18.0,
-            btn_rounding: 12.0,
+            card_rounding: card_r,
+            btn_rounding: btn_r,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_rgb8(c: Rgba) -> [u8; 3] {
+        [
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        ]
+    }
+
+    fn assert_neutral_rgb(name: &str, c: Rgba) {
+        let rgb = to_rgb8(c);
+        let spread = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+        assert_eq!(spread, 0, "{name} must be strictly neutral (R==G==B), got {rgb:?}");
+    }
+
+    #[test]
+    fn adaptive_palette_is_warm_on_warm_cover_and_neutral_on_monochrome() {
+        let mut theme = UiThemeState::default();
+        theme.mode = UiMode::CustomGlassStudio;
+        theme.classic_variant = ClassicVariant::Dark;
+
+        // Warm beige-gold cover: surfaces MUST be warm (R > B), never cold-blue (B > R).
+        let warm = [214, 178, 128, 255];
+        let warm_pal = palette_from_theme(
+            &theme,
+            Some(warm),
+            Some(CoverColorClass::Chromatic([214, 178, 128])),
+            false,
+            false,
+        );
+        for (name, c) in [
+            ("player_bg", warm_pal.player_bg),
+            ("glass", warm_pal.glass),
+            ("glass_elevated", warm_pal.glass_elevated),
+            ("card", warm_pal.card),
+            ("card_hover", warm_pal.card_hover),
+            ("surface", warm_pal.surface),
+            ("surface_hover", warm_pal.surface_hover),
+            ("border", warm_pal.border),
+            ("glass_rim", warm_pal.glass_rim),
+            ("pill_active_bg", warm_pal.pill_active_bg),
+        ] {
+            let rgb = to_rgb8(c);
+            assert!(rgb[0] > rgb[2], "{name} should be warm-tinted (R > B), got {rgb:?}");
+        }
+
+        // Cool blue cover: surfaces follow cool hue (B > R).
+        let cool = [64, 128, 224, 255];
+        let cool_pal = palette_from_theme(
+            &theme,
+            Some(cool),
+            Some(CoverColorClass::Chromatic([64, 128, 224])),
+            false,
+            false,
+        );
+        assert!(to_rgb8(cool_pal.glass_elevated)[2] > to_rgb8(cool_pal.glass_elevated)[0]);
+        assert!(to_rgb8(cool_pal.surface)[2] > to_rgb8(cool_pal.surface)[0]);
+
+        // MonochromeDark & MonochromeLight: strictly neutral grey (R == G == B).
+        for cls in [CoverColorClass::MonochromeDark, CoverColorClass::MonochromeLight] {
+            let acc = cls.backdrop_accent(false);
+            let mono_pal = palette_from_theme(&theme, Some(acc), Some(cls), false, false);
+            assert_neutral_rgb("player_bg", mono_pal.player_bg);
+            assert_neutral_rgb("glass", mono_pal.glass);
+            assert_neutral_rgb("glass_elevated", mono_pal.glass_elevated);
+            assert_neutral_rgb("card", mono_pal.card);
+            assert_neutral_rgb("card_hover", mono_pal.card_hover);
+            assert_neutral_rgb("surface", mono_pal.surface);
+            assert_neutral_rgb("surface_hover", mono_pal.surface_hover);
+            assert_neutral_rgb("border", mono_pal.border);
+            assert_neutral_rgb("glass_rim", mono_pal.glass_rim);
+            assert_neutral_rgb("text_secondary", mono_pal.text_secondary);
+            assert_neutral_rgb("text_muted", mono_pal.text_muted);
+            assert_neutral_rgb("pill_active_bg", mono_pal.pill_active_bg);
+        }
+
+        // Light theme: warm cover warms surfaces, monochrome stays strictly neutral.
+        theme.classic_variant = ClassicVariant::Light;
+        let light_warm = palette_from_theme(
+            &theme,
+            Some(warm),
+            Some(CoverColorClass::Chromatic([214, 178, 128])),
+            false,
+            false,
+        );
+        assert!(to_rgb8(light_warm.surface)[0] > to_rgb8(light_warm.surface)[2]);
+        assert!(to_rgb8(light_warm.glass_elevated)[0] > to_rgb8(light_warm.glass_elevated)[2]);
+
+        let light_mono = palette_from_theme(
+            &theme,
+            Some(CoverColorClass::MonochromeLight.backdrop_accent(true)),
+            Some(CoverColorClass::MonochromeLight),
+            false,
+            false,
+        );
+        assert_neutral_rgb("light.glass", light_mono.glass);
+        assert_neutral_rgb("light.glass_elevated", light_mono.glass_elevated);
+        assert_neutral_rgb("light.surface", light_mono.surface);
+        assert_neutral_rgb("light.surface_hover", light_mono.surface_hover);
+        assert_neutral_rgb("light.border", light_mono.border);
     }
 }

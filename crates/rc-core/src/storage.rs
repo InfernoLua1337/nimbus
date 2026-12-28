@@ -12,6 +12,109 @@ use std::sync::Arc;
 const SECRET_JSON_PREFIX: &[u8] = b"Rustsound.DPAPI\0";
 const CURRENT_SCHEMA_VERSION: u32 = 2;
 
+/// Quick toggle presets for anti-garbage filtering (all off by default).
+pub const PRESET_BLOCK_TAGS: &[&str] = &[
+    "sped up",
+    "type beat",
+    "8d",
+    "remix",
+    "nightcore",
+    "bass boosted",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenChannel {
+    pub user_id: u64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentBlocklist {
+    pub hidden_channels: Vec<HiddenChannel>,
+    pub blocked_tags: Vec<String>,
+}
+
+pub fn normalize_block_tag(tag: &str) -> String {
+    tag.trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn contains_tag_token(haystack_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() || haystack_low.is_empty() {
+        return false;
+    }
+    if needle_low.chars().count() <= 3 && !needle_low.contains(' ') {
+        // Avoid false positives for short tags like "8d" inside unrelated words/IDs.
+        let mut start = 0usize;
+        while let Some(rel) = haystack_low[start..].find(needle_low) {
+            let pos = start + rel;
+            let end = pos + needle_low.len();
+            let before_ok = haystack_low[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after_ok = haystack_low[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
+            start = end;
+        }
+        return false;
+    }
+    haystack_low.contains(needle_low)
+}
+
+impl ContentBlocklist {
+    pub fn is_empty(&self) -> bool {
+        self.hidden_channels.is_empty() && self.blocked_tags.is_empty()
+    }
+
+    pub fn is_track_blocked(&self, track: &Track) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if track.user.id != 0
+            && self
+                .hidden_channels
+                .iter()
+                .any(|c| c.user_id == track.user.id)
+        {
+            return true;
+        }
+        if !self.blocked_tags.is_empty() {
+            let title_low = track.title.to_lowercase();
+            let tags_low = track
+                .tag_list
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let genre_low = track
+                .genre
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let user_low = track.user.username.to_lowercase();
+            for raw in &self.blocked_tags {
+                let needle = normalize_block_tag(raw);
+                if contains_tag_token(&title_low, &needle)
+                    || contains_tag_token(&tags_low, &needle)
+                    || contains_tag_token(&genre_low, &needle)
+                    || contains_tag_token(&user_low, &needle)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Structured SQLite/storage error distinguishing missing keys, corrupt data, and SQLite failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
@@ -254,6 +357,23 @@ impl Storage {
                 payload_json TEXT NOT NULL,
                 cached_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS track_comments_cache (
+                track_id INTEGER PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                cached_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hidden_channels (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blocked_tags (
+                tag TEXT PRIMARY KEY,
+                added_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -288,6 +408,16 @@ impl Storage {
                 params![ver_bytes],
             );
         }
+
+        // Idempotent migration: tag listening source ('nimbus' vs 'soundcloud') for future server sync.
+        let _ = conn.execute(
+            "ALTER TABLE play_history ADD COLUMN source TEXT NOT NULL DEFAULT 'nimbus'",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_play_history_track_time ON play_history(track_id, started_at)",
+            [],
+        );
 
         Ok(Arc::new(Self {
             paths,
@@ -507,6 +637,46 @@ impl Storage {
         String::from_utf8(b).ok().filter(|s| s.len() >= 16)
     }
 
+    pub fn save_app_version(&self, version: &str) -> Result<()> {
+        let trimmed = version.trim();
+        if trimmed.len() >= 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            self.set_kv_bytes("sc_app_version", trimmed.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn load_app_version(&self) -> Option<String> {
+        let b = self.get_kv_bytes("sc_app_version")?;
+        String::from_utf8(b)
+            .ok()
+            .filter(|s| s.len() >= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Loads persisted SoundCloud session cookies (e.g. `datadome`, `sc_anonymous_id`).
+    pub fn load_session_cookies(&self) -> std::collections::HashMap<String, String> {
+        self.get_protected_json::<std::collections::HashMap<String, String>>(
+            "sc_session_cookies_dpapi",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// Persists SoundCloud session cookies encrypted via Windows DPAPI.
+    pub fn save_session_cookies(
+        &self,
+        cookies: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        if cookies.is_empty() {
+            return self.delete_kv("sc_session_cookies_dpapi");
+        }
+        self.set_protected_json("sc_session_cookies_dpapi", cookies)
+    }
+
+    pub fn clear_session_cookies(&self) -> Result<()> {
+        self.delete_kv("sc_session_cookies_dpapi")
+    }
+
     pub fn push_search_history(&self, query: &str) -> Result<()> {
         let q = query.trim();
         if q.is_empty() {
@@ -658,6 +828,86 @@ impl Storage {
             .ok()
             .map(|rows| rows.filter_map(|r| r.ok().map(|v| v as u64)).collect())
             .unwrap_or_default()
+    }
+
+    pub fn hide_channel(&self, user_id: u64, username: &str) -> Result<()> {
+        if user_id == 0 {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO hidden_channels(user_id, username, added_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(user_id) DO UPDATE SET username = excluded.username, added_at = excluded.added_at",
+            params![user_id as i64, username.trim(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unhide_channel(&self, user_id: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM hidden_channels WHERE user_id = ?1",
+            params![user_id as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hidden_channels(&self) -> Vec<HiddenChannel> {
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT user_id, username FROM hidden_channels ORDER BY added_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| {
+            Ok(HiddenChannel {
+                user_id: r.get::<_, i64>(0)? as u64,
+                username: r.get::<_, String>(1)?,
+            })
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn set_blocked_tag(&self, tag: &str, blocked: bool) -> Result<()> {
+        let norm = normalize_block_tag(tag);
+        if norm.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        if blocked {
+            let now = chrono::Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO blocked_tags(tag, added_at) VALUES(?1, ?2)
+                 ON CONFLICT(tag) DO UPDATE SET added_at = excluded.added_at",
+                params![norm, now],
+            )?;
+        } else {
+            conn.execute("DELETE FROM blocked_tags WHERE tag = ?1", params![norm])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_blocked_tags(&self) -> Vec<String> {
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare("SELECT tag FROM blocked_tags ORDER BY added_at ASC") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn load_blocklist(&self) -> ContentBlocklist {
+        ContentBlocklist {
+            hidden_channels: self.list_hidden_channels(),
+            blocked_tags: self.list_blocked_tags(),
+        }
     }
 
     pub fn register_offline_track(&self, track: &Track, file_path: &Path, size: u64) -> Result<()> {
@@ -996,6 +1246,80 @@ impl Storage {
         Ok(())
     }
 
+    /// Merges remote SoundCloud `/me/play-history/tracks` events into local `play_history`.
+    /// Deduplicates by `(track_id, started_at ±90s)` so Nimbus-logged plays (with exact `listened_ms`)
+    /// are never doubled. Returns the number of newly persisted events.
+    pub fn merge_remote_plays(&self, events: &[crate::stats::RemotePlayEvent]) -> Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let mut inserted = 0usize;
+        let mut check_stmt = conn.prepare(
+            "SELECT 1 FROM play_history WHERE track_id = ?1 AND started_at BETWEEN ?2 AND ?3 LIMIT 1",
+        )?;
+        let mut insert_stmt = conn.prepare(
+            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for ev in events {
+            let tid = ev.track.id;
+            if tid == 0 || ev.played_at <= 0 || ev.track.title.trim().is_empty() {
+                continue;
+            }
+            let exists = check_stmt
+                .exists(params![tid as i64, ev.played_at - 90, ev.played_at + 90])
+                .unwrap_or(false);
+            if exists {
+                continue;
+            }
+            let est_ms = ev.track.duration_ms().clamp(15_000, 210_000);
+            insert_stmt.execute(params![
+                tid as i64,
+                ev.track.title,
+                ev.track.user.display_name(),
+                ev.track.best_artwork_url(),
+                ev.played_at,
+                est_ms as i64,
+                crate::stats::PlaySource::SoundCloud.as_str(),
+            ])?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
+    /// Exports all stored plays in canonical `SyncPlayRecord` format ready to upload to a Nimbus server DB.
+    pub fn list_sync_play_records(&self) -> Vec<crate::stats::SyncPlayRecord> {
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms, source
+             FROM play_history ORDER BY started_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| {
+            let src_s: String = r.get(6).unwrap_or_else(|_| "nimbus".to_string());
+            let source = if src_s == "soundcloud" {
+                crate::stats::PlaySource::SoundCloud
+            } else {
+                crate::stats::PlaySource::Nimbus
+            };
+            Ok(crate::stats::SyncPlayRecord {
+                track_id: r.get::<_, i64>(0)? as u64,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                artwork_url: r.get(3)?,
+                started_at: r.get(4)?,
+                listened_ms: r.get::<_, i64>(5)? as u64,
+                source,
+            })
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
     pub fn list_play_history(&self) -> Vec<crate::stats::PlayHistoryRow> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
@@ -1021,13 +1345,48 @@ impl Storage {
     }
 
     pub fn get_lyrics_cache(&self, track_id: u64) -> Option<String> {
+        self.get_lyrics_cache_entry(track_id).map(|(p, _)| p)
+    }
+
+    /// Loads and deserializes cached `TrackLyrics` for `track_id` with its persisted sync offset applied.
+    pub fn load_cached_lyrics(&self, track_id: u64) -> Option<crate::lyrics::TrackLyrics> {
+        let raw = self.get_lyrics_cache(track_id)?;
+        let mut parsed: crate::lyrics::TrackLyrics = serde_json::from_str(&raw).ok()?;
+        let off_ms = self.get_lyrics_offset_ms(track_id);
+        parsed.offset_secs = off_ms as f64 / 1000.0;
+        Some(parsed)
+    }
+
+    pub fn get_lyrics_cache_entry(&self, track_id: u64) -> Option<(String, i64)> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT payload_json FROM lyrics_cache WHERE track_id = ?1",
+            "SELECT payload_json, cached_at FROM lyrics_cache WHERE track_id = ?1",
             params![track_id as i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()
+    }
+
+    /// Returns the persisted per-track lyrics sync offset in milliseconds (`0` if unset).
+    pub fn get_lyrics_offset_ms(&self, track_id: u64) -> i64 {
+        if track_id == 0 {
+            return 0;
+        }
+        self.get_json::<i64>(&format!("lyrics_offset_ms:{track_id}"))
+            .unwrap_or(0)
+    }
+
+    /// Persists the per-track lyrics sync offset in milliseconds (removes the key when `offset_ms == 0`).
+    pub fn set_lyrics_offset_ms(&self, track_id: u64, offset_ms: i64) -> Result<()> {
+        if track_id == 0 {
+            return Ok(());
+        }
+        let key = format!("lyrics_offset_ms:{track_id}");
+        if offset_ms == 0 {
+            self.delete_kv(&key)
+        } else {
+            self.set_json(&key, &offset_ms)
+        }
     }
 
     pub fn set_lyrics_cache(&self, track_id: u64, payload_json: &str) -> Result<()> {
@@ -1048,6 +1407,53 @@ impl Storage {
             [],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_comments_cache(&self, track_id: u64, max_age_secs: i64) -> Option<String> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock();
+        let (payload, cached_at): (String, i64) = conn
+            .query_row(
+                "SELECT payload_json, cached_at FROM track_comments_cache WHERE track_id = ?1",
+                params![track_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        if now.saturating_sub(cached_at) <= max_age_secs {
+            Some(payload)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_comments_cache(&self, track_id: u64, payload_json: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO track_comments_cache (track_id, payload_json, cached_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(track_id) DO UPDATE SET payload_json = excluded.payload_json, cached_at = excluded.cached_at",
+            params![track_id as i64, payload_json, now],
+        )?;
+        // Cap cache at 500 most recent entries
+        tx.execute(
+            "DELETE FROM track_comments_cache WHERE track_id NOT IN (
+                 SELECT track_id FROM track_comments_cache ORDER BY cached_at DESC LIMIT 500
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn invalidate_comments_cache(&self, track_id: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM track_comments_cache WHERE track_id = ?1",
+            params![track_id as i64],
+        )?;
         Ok(())
     }
 
@@ -1410,5 +1816,148 @@ mod tests {
 
         drop(storage);
         std::fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn track_comments_cache_roundtrip_ttl_invalidation_and_cap() {
+        let paths = test_paths("comments-cache");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+
+        assert!(storage.get_comments_cache(10, 86_400).is_none());
+        storage.set_comments_cache(10, r#"[{"id":1}]"#).unwrap();
+        assert_eq!(
+            storage.get_comments_cache(10, 86_400).as_deref(),
+            Some(r#"[{"id":1}]"#)
+        );
+
+        // Upsert replaces payload
+        storage.set_comments_cache(10, r#"[{"id":2}]"#).unwrap();
+        assert_eq!(
+            storage.get_comments_cache(10, 86_400).as_deref(),
+            Some(r#"[{"id":2}]"#)
+        );
+
+        // Expired TTL returns None
+        {
+            let conn = storage.conn.lock();
+            conn.execute(
+                "UPDATE track_comments_cache SET cached_at = ?1 WHERE track_id = 10",
+                params![chrono::Utc::now().timestamp() - 90_000],
+            )
+            .unwrap();
+        }
+        assert!(storage.get_comments_cache(10, 86_400).is_none());
+
+        // Refresh & invalidate
+        storage.set_comments_cache(10, r#"[{"id":3}]"#).unwrap();
+        assert!(storage.get_comments_cache(10, 86_400).is_some());
+        storage.invalidate_comments_cache(10).unwrap();
+        assert!(storage.get_comments_cache(10, 86_400).is_none());
+
+        drop(storage);
+        std::fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn lyrics_offset_ms_get_set_and_reset() {
+        let paths = test_paths("lyrics-offset");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+
+        assert_eq!(storage.get_lyrics_offset_ms(12345), 0);
+        storage.set_lyrics_offset_ms(12345, -750).unwrap();
+        assert_eq!(storage.get_lyrics_offset_ms(12345), -750);
+        storage.set_lyrics_offset_ms(12345, 1200).unwrap();
+        assert_eq!(storage.get_lyrics_offset_ms(12345), 1200);
+        storage.set_lyrics_offset_ms(12345, 0).unwrap();
+        assert_eq!(storage.get_lyrics_offset_ms(12345), 0);
+        assert!(storage.get_kv_bytes("lyrics_offset_ms:12345").is_none());
+
+        drop(storage);
+        std::fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn session_cookies_and_app_version_persist_via_dpapi() {
+        let paths = test_paths("session-cookies");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+
+        assert!(storage.load_session_cookies().is_empty());
+        let mut cookies = std::collections::HashMap::new();
+        cookies.insert("datadome".to_string(), "dd_token_fixture_123".to_string());
+        cookies.insert("sc_anonymous_id".to_string(), "999-888-777".to_string());
+        storage.save_session_cookies(&cookies).unwrap();
+
+        let raw = storage.get_kv_bytes("sc_session_cookies_dpapi").unwrap();
+        assert!(raw.starts_with(SECRET_JSON_PREFIX));
+        assert!(!raw.windows(16).any(|w| w == b"dd_token_fixture"));
+
+        let loaded = storage.load_session_cookies();
+        assert_eq!(
+            loaded.get("datadome").map(String::as_str),
+            Some("dd_token_fixture_123")
+        );
+        assert_eq!(
+            loaded.get("sc_anonymous_id").map(String::as_str),
+            Some("999-888-777")
+        );
+
+        storage.save_app_version("1748952100").unwrap();
+        assert_eq!(storage.load_app_version().as_deref(), Some("1748952100"));
+        storage.save_app_version("invalid").unwrap();
+        assert_eq!(storage.load_app_version().as_deref(), Some("1748952100"));
+
+        drop(storage);
+        std::fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn blocklist_persists_hidden_channels_and_respects_short_tag_boundaries() {
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("nimbus-blocklist-test-{stamp}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths {
+            root: root.clone(),
+            is_portable: true,
+            db_path: root.join("db.sqlite"),
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            downloads_dir: root.join("dl"),
+            audio_cache: root.join("audio"),
+            themes_dir: root.join("themes"),
+        };
+        let storage = Storage::open_at(paths.clone()).unwrap();
+        storage.hide_channel(42, "Spam Channel").unwrap();
+        storage.set_blocked_tag("8D", true).unwrap();
+        storage.set_blocked_tag("sped up", true).unwrap();
+
+        let bl = storage.load_blocklist();
+        assert_eq!(bl.hidden_channels.len(), 1);
+        assert_eq!(bl.blocked_tags, vec!["8d".to_string(), "sped up".to_string()]);
+
+        let mut tr = Track::default();
+        tr.id = 1;
+        tr.title = "Track (18d edition)".into();
+        tr.user.id = 99;
+        assert!(!bl.is_track_blocked(&tr), "short tag '8d' must not match '18d'");
+
+        tr.title = "Track [8D Audio]".into();
+        assert!(bl.is_track_blocked(&tr));
+
+        tr.title = "Normal Song".into();
+        tr.tag_list = Some("trap sped up tiktok".into());
+        assert!(bl.is_track_blocked(&tr));
+
+        tr.tag_list = None;
+        tr.user.id = 42;
+        assert!(bl.is_track_blocked(&tr));
+
+        storage.unhide_channel(42).unwrap();
+        storage.set_blocked_tag("8d", false).unwrap();
+        let bl2 = storage.load_blocklist();
+        assert!(bl2.hidden_channels.is_empty());
+        assert_eq!(bl2.blocked_tags, vec!["sped up".to_string()]);
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(paths.root);
     }
 }

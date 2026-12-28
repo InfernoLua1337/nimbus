@@ -6,14 +6,14 @@ members = [
     "crates/rc-asr",
     "crates/rc-audio",
     "crates/rc-ui-core",
-    "crates/rc-ui",
     "crates/rc-gpui",
     "crates/rc-app",
     "crates/rc-installer",
+    "crates/rc-jam-server",
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Rustsound Contributors"]
@@ -21,15 +21,14 @@ authors = ["Rustsound Contributors"]
 [workspace.dependencies]
 rc-net = { path = "crates/rc-net" }
 rc-core = { path = "crates/rc-core" }
-rc-asr = { path = "crates/rc-asr" }
 rc-audio = { path = "crates/rc-audio" }
 rc-ui-core = { path = "crates/rc-ui-core" }
-rc-ui = { path = "crates/rc-ui" }
 rc-gpui = { path = "crates/rc-gpui" }
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
@@ -65,7 +64,6 @@ egui-wgpu = "0.38.0"
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 tray-icon = "0.28"
-muda = "0.22"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -92,15 +90,22 @@ windows = { version = "0.61", features = [
     "Media_Control",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Media",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_Storage_FileSystem",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Media_MediaFoundation",
     "Win32_System_Variant",
 ] }
+webview2-com = "0.38.2"
 
 # Fast dev builds: opt-level = 0, minimal line-table debug info (~4x faster linking, fast cold & incremental builds)
 [profile.dev]

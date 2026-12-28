@@ -27,7 +27,7 @@ try {
     Invoke-CargoChecked -CargoArgs @('test', '--workspace', '--locked', '--target-dir', $targetDir)
     Invoke-CargoChecked -CargoArgs @('clippy', '--workspace', '--all-targets', '--locked', '--target-dir', $targetDir, '--', '-D', 'warnings')
     Invoke-CargoChecked -CargoArgs (@('build', '-p', 'rc-app') + $profileArgs)
-    $exe = Join-Path $targetDir "$Profile\rustsound.exe"
+    $exe = Join-Path $targetDir "$Profile\nimbus.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing app EXE: $exe" }
     $env:RUSTSOUND_PAYLOAD_PATH = (Resolve-Path -LiteralPath $exe).Path
     Invoke-CargoChecked -CargoArgs (@('build', '-p', 'rc-installer') + $profileArgs)

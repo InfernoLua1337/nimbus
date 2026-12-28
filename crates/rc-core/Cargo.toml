@@ -9,6 +9,8 @@ description = "SoundCloud API v2 client, Ad/Promo filtering, mandatory DPAPI aut
 [dependencies]
 rc-net.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls.workspace = true
 symphonia.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -27,3 +29,7 @@ windows-sys.workspace = true
 
 ring = "0.17"
 semver = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com.workspace = true
+windows.workspace = true

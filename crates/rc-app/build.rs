@@ -33,12 +33,13 @@ const WINDOWS_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_tray_fonts)");
-    let fonts = std::path::Path::new("../rc-ui/assets/fonts");
-    println!("cargo:rerun-if-changed=../rc-ui/assets");
+    let fonts = std::path::Path::new("assets/fonts");
+    println!("cargo:rerun-if-changed=assets");
     if fonts.join("Onest-Regular.ttf").is_file() && fonts.join("Onest-SemiBold.ttf").is_file() {
         println!("cargo:rustc-cfg=has_tray_fonts");
     }
     println!("cargo:rerun-if-changed=assets/logo.ico");
+    println!("cargo:rerun-if-changed=assets/logo_hd.png");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/logo.ico");
@@ -46,8 +47,17 @@ fn main() {
         res.set("ProductName", "Nimbus");
         res.set(
             "FileDescription",
-            "Nimbus - Native SoundCloud Desktop Client",
+            "Nimbus — Native SoundCloud Desktop Client",
         );
-        let _ = res.compile();
+        res.set("CompanyName", "Nimbus");
+        res.set(
+            "LegalCopyright",
+            "Copyright (C) 2026 Nimbus Contributors (GPL-3.0-only)",
+        );
+        res.set("OriginalFilename", "nimbus.exe");
+        res.set("InternalName", "nimbus");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=winresource failed: {e}");
+        }
     }
 }

@@ -1,5 +1,7 @@
-use crate::discord::{DiscordRpc, DiscordStatus};
-use crate::dsp::{DspConfig, DspPreset, DspProcessor, SPECTRUM_BARS};
+use crate::discord::{
+    DiscordJamContext, DiscordRpc, DiscordRpcConfig, DiscordStatus,
+};
+use crate::dsp::{DspConfig, DspPreset, DspProcessor, SPECTRUM_BARS, WsolaStretcher};
 use crate::lastfm::{LastFmConfig, submit_lastfm_scrobble};
 use crate::obs_overlay::{
     ObsControlCommand, ObsNowPlaying, ObsOverlayServer, StreamerOverlayConfig,
@@ -43,13 +45,6 @@ impl PlayState {
             Self::Playing | Self::Buffering | Self::Seeking | Self::Loading
         )
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SleepTimerMode {
-    Off,
-    EndOfTrack,
-    Countdown,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,6 +154,8 @@ pub struct PlaybackSnapshot {
     pub state: PlayState,
     pub current_track: Option<Track>,
     pub position_secs: f64,
+    /// Estimated CPAL/WASAPI output buffer latency currently subtracted from the raw playhead (seconds).
+    pub output_latency_secs: f64,
     pub duration_secs: f64,
     pub buffered_fraction: f32,
     pub volume: f32,
@@ -168,13 +165,22 @@ pub struct PlaybackSnapshot {
     pub queue: Arc<Vec<Track>>,
     pub queue_index: usize,
     pub spectrum: [f32; SPECTRUM_BARS],
+    /// Smoothed sub-bass (25–72 Hz) energy in `0.0..=1.0` with independent auto-gain (pre-gain/pre-FX).
+    pub sub_bass_energy: f32,
+    /// Smoothed kick/punch (72–185 Hz) energy in `0.0..=1.0` with independent auto-gain + onset (pre-gain/pre-FX).
+    pub kick_energy: f32,
+    /// Smoothed mid/vocal (250–2000 Hz) energy in `0.0..=1.0` with independent auto-gain + onset (pre-gain/pre-FX).
+    pub mid_energy: f32,
+    /// Smoothed high/hat (2500–9000 Hz) energy in `0.0..=1.0` with independent auto-gain + onset (pre-gain/pre-FX).
+    pub high_energy: f32,
+    /// Smoothed broadband RMS energy in `0.0..=1.0` computed pre-gain/pre-FX.
+    pub rms_energy: f32,
     pub dsp: DspConfig,
     pub auto_radio: bool,
     pub personal_wave: bool,
     pub wave_loading: bool,
     pub wave_filter: rc_core::WaveFilter,
-    pub sleep_mode: SleepTimerMode,
-    pub sleep_remaining_secs: Option<u64>,
+    pub unavailable_track_ids: Arc<std::collections::HashSet<u64>>,
     pub output_device: Option<String>,
     pub actual_output_device: Option<String>,
     pub output_is_fallback: bool,
@@ -185,7 +191,20 @@ pub struct PlaybackSnapshot {
     pub pcm_missing_pages: u64,
     pub consecutive_errors: u32,
     pub download_progress: BatchDownloadProgress,
+    /// Real-time crossfade progress (`0.0` when idle, `> 0.0..=1.0` while fading out into the next track).
+    pub crossfade_progress: f32,
+    /// Track ID of the incoming crossfade target while audio overlap is active (`0` otherwise).
+    pub crossfade_target_track_id: u64,
+    /// Effective crossfade overlap seconds (`0.0` if smooth transition is disabled).
+    pub crossfade_secs: f32,
     pub error: Option<String>,
+}
+
+impl PlaybackSnapshot {
+    #[inline]
+    pub fn is_track_unavailable(&self, track_id: u64) -> bool {
+        self.unavailable_track_ids.contains(&track_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,23 +231,34 @@ struct AtomicAudioParams {
     is_playing: AtomicBool,
     volume_bits: AtomicU32,
     muted: AtomicBool,
-    sleep_fade_bits: AtomicU32,
-    sleep_end_of_track: AtomicBool,
     game_mode: AtomicBool,
     spectrum_active: AtomicBool,
     loop_a_bits: AtomicU64,
     loop_b_bits: AtomicU64,
     crossfade_bits: AtomicU32,
+    crossfade_live_progress_bits: AtomicU32,
+    crossfade_live_target_id: AtomicU64,
     skip_silence: AtomicBool,
+    smart_mix: AtomicBool,
+    active_load_gen: AtomicU64,
+    finished_load_gen: AtomicU64,
+    finished_track_id: AtomicU64,
     finished_playhead: AtomicU64,
     finished_mix_micros: AtomicU64,
     finished_mix_track: AtomicU64,
     rendered_micros: AtomicU64,
+    /// Smoothed CPAL/WASAPI output buffer latency in microseconds (hardware delay + half block).
+    output_latency_micros: AtomicU64,
     seeking: AtomicBool,
     buffering: AtomicBool,
     dsp_dirty: AtomicBool,
     device_dirty: AtomicBool,
     track_lufs_bits: AtomicU32,
+    sub_bass_bits: AtomicU32,
+    kick_energy_bits: AtomicU32,
+    mid_energy_bits: AtomicU32,
+    high_energy_bits: AtomicU32,
+    rms_energy_bits: AtomicU32,
     spectrum: [AtomicU32; SPECTRUM_BARS],
     event_thread: std::sync::OnceLock<std::thread::Thread>,
 }
@@ -240,23 +270,33 @@ impl AtomicAudioParams {
             is_playing: AtomicBool::new(false),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
-            sleep_fade_bits: AtomicU32::new(1.0f32.to_bits()),
-            sleep_end_of_track: AtomicBool::new(false),
             game_mode: AtomicBool::new(false),
             spectrum_active: AtomicBool::new(true),
             loop_a_bits: AtomicU64::new(f64::NAN.to_bits()),
             loop_b_bits: AtomicU64::new(f64::NAN.to_bits()),
             crossfade_bits: AtomicU32::new(0f32.to_bits()),
+            crossfade_live_progress_bits: AtomicU32::new(0f32.to_bits()),
+            crossfade_live_target_id: AtomicU64::new(0),
             skip_silence: AtomicBool::new(false),
+            smart_mix: AtomicBool::new(false),
+            active_load_gen: AtomicU64::new(0),
+            finished_load_gen: AtomicU64::new(0),
+            finished_track_id: AtomicU64::new(0),
             finished_playhead: AtomicU64::new(u64::MAX),
             finished_mix_micros: AtomicU64::new(0),
             finished_mix_track: AtomicU64::new(0),
             rendered_micros: AtomicU64::new(0),
+            output_latency_micros: AtomicU64::new(0),
             seeking: AtomicBool::new(false),
             buffering: AtomicBool::new(false),
             dsp_dirty: AtomicBool::new(true),
             device_dirty: AtomicBool::new(false),
             track_lufs_bits: AtomicU32::new(f32::NAN.to_bits()),
+            sub_bass_bits: AtomicU32::new(0f32.to_bits()),
+            kick_energy_bits: AtomicU32::new(0f32.to_bits()),
+            mid_energy_bits: AtomicU32::new(0f32.to_bits()),
+            high_energy_bits: AtomicU32::new(0f32.to_bits()),
+            rms_energy_bits: AtomicU32::new(0f32.to_bits()),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
             event_thread: std::sync::OnceLock::new(),
         }
@@ -320,17 +360,6 @@ impl AtomicAudioParams {
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    #[inline]
-    fn sleep_fade(&self) -> f32 {
-        f32::from_bits(self.sleep_fade_bits.load(Ordering::Relaxed))
-    }
-
-    #[inline]
-    fn set_sleep_fade(&self, v: f32) {
-        self.sleep_fade_bits
-            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-    }
-
     fn read_spectrum(&self) -> [f32; SPECTRUM_BARS] {
         std::array::from_fn(|i| f32::from_bits(self.spectrum[i].load(Ordering::Relaxed)))
     }
@@ -341,10 +370,65 @@ impl AtomicAudioParams {
         }
     }
 
+    fn read_sub_bass(&self) -> f32 {
+        let v = f32::from_bits(self.sub_bass_bits.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn write_sub_bass(&self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.sub_bass_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn read_kick_energy(&self) -> f32 {
+        let v = f32::from_bits(self.kick_energy_bits.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn write_kick_energy(&self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.kick_energy_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn read_mid_energy(&self) -> f32 {
+        let v = f32::from_bits(self.mid_energy_bits.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn write_mid_energy(&self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.mid_energy_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn read_high_energy(&self) -> f32 {
+        let v = f32::from_bits(self.high_energy_bits.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn write_high_energy(&self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.high_energy_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    fn read_rms_energy(&self) -> f32 {
+        let v = f32::from_bits(self.rms_energy_bits.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn write_rms_energy(&self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.rms_energy_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
     fn clear_spectrum(&self) {
         for slot in &self.spectrum {
             slot.store(0f32.to_bits(), Ordering::Relaxed);
         }
+        self.sub_bass_bits.store(0f32.to_bits(), Ordering::Relaxed);
+        self.kick_energy_bits.store(0f32.to_bits(), Ordering::Relaxed);
+        self.mid_energy_bits.store(0f32.to_bits(), Ordering::Relaxed);
+        self.high_energy_bits.store(0f32.to_bits(), Ordering::Relaxed);
+        self.rms_energy_bits.store(0f32.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -353,6 +437,7 @@ type Prebuffer = (u64, Arc<TrackAudioBuffer>, Arc<AtomicBool>);
 struct SharedBuffers {
     buffer: Option<Arc<TrackAudioBuffer>>,
     buffer_track_id: Option<u64>,
+    buffer_gen: Option<u64>,
     retired_buffer: Option<Arc<TrackAudioBuffer>>,
     retired_pages: [Option<crate::streamer::PcmPageSnapshot>; 4],
     mix_next: Option<(u64, Arc<TrackAudioBuffer>)>,
@@ -363,17 +448,22 @@ struct SharedBuffers {
 
 /// Переписанный потокобезопасный аудиодвижок Rustsound:
 /// lock-free real-time путь, кубический ресемплинг Catmull-Rom, чанковый буфер, предзагрузка (gapless),
-/// горячее переключение устройств вывода, таймер сна и сохранение сессии (без кроссфейда).
+/// горячее переключение устройств вывода и сохранение сессии (без кроссфейда).
 pub struct AudioEngine {
     rt: Handle,
     api: Arc<SoundCloudApi>,
     atomics: Arc<AtomicAudioParams>,
     shared: Arc<Mutex<SharedBuffers>>,
     meta: RwLock<EngineMeta>,
+    load_generation: AtomicU64,
     current_cancel: Mutex<Option<Arc<AtomicBool>>>,
     prebuffer: Mutex<Option<Prebuffer>>,
     prebuffer_in_flight: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     prebuffer_failed: Mutex<Option<u64>>,
+    recap_prebuffers: Mutex<std::collections::HashMap<u64, (Arc<TrackAudioBuffer>, Arc<AtomicBool>)>>,
+    recap_in_flight: Mutex<std::collections::HashSet<u64>>,
+    recap_failed: Mutex<std::collections::HashSet<u64>>,
+    prefetched_url_state: Mutex<(u64, u64)>,
     download_prog: Mutex<BatchDownloadProgress>,
     discord: DiscordRpc,
     obs_overlay: Mutex<ObsOverlayServer>,
@@ -385,6 +475,8 @@ pub struct AudioEngine {
     storage_writes: mpsc::Sender<PlaybackWrite>,
     loudness_cache: RwLock<std::collections::HashMap<u64, Option<f32>>>,
     device_watch_rx: tokio::sync::watch::Receiver<AudioDeviceStatus>,
+    jam_guest_locked: AtomicBool,
+    pending_jam_wave_sync: Mutex<Option<(Track, Vec<Track>)>>,
 }
 
 impl Drop for AudioEngine {
@@ -411,22 +503,38 @@ struct EngineMeta {
     pause_on_device_disconnect: bool,
     consecutive_failures: u32,
     failed_streak_entries: std::collections::HashSet<u64>,
+    unavailable_tracks: Arc<std::collections::HashSet<u64>>,
     last_device_disconnect_seq: u64,
     discord_enabled: bool,
     listenbrainz_token: Option<String>,
     lastfm_cfg: LastFmConfig,
     obs_cfg: StreamerOverlayConfig,
     last_saved_lufs_track_id: u64,
-    sleep_mode: SleepTimerMode,
-    sleep_deadline: Option<Instant>,
     pending_restore_pos_secs: Option<f64>,
-    tried_stream_recovery: bool,
+    stream_recovery_attempts: u8,
+    healthy_playback_ms: f64,
     last_session_save: Instant,
     tracked_track: Option<Track>,
     volume_changed_at: Option<Instant>,
     tracked_listened_ms: f64,
     tracked_recorded: bool,
     last_started_track_id: Option<u64>,
+}
+
+impl EngineMeta {
+    fn mark_track_unavailable(&mut self, track_id: u64) {
+        if track_id == 0 || self.unavailable_tracks.contains(&track_id) {
+            return;
+        }
+        Arc::make_mut(&mut self.unavailable_tracks).insert(track_id);
+    }
+
+    fn clear_track_unavailable(&mut self, track_id: u64) {
+        if track_id == 0 || !self.unavailable_tracks.contains(&track_id) {
+            return;
+        }
+        Arc::make_mut(&mut self.unavailable_tracks).remove(&track_id);
+    }
 }
 
 impl AudioEngine {
@@ -476,6 +584,21 @@ impl AudioEngine {
                 } else {
                     p.queue_index.min(p.queue.len() - 1)
                 };
+                let track_dur = p
+                    .queue
+                    .get(idx)
+                    .map(|t| t.duration_ms() as f64 / 1000.0)
+                    .unwrap_or(0.0);
+                let restored_pos = if p.position_secs.is_finite() && p.position_secs > 0.1 {
+                    let clamped = if track_dur > 0.1 {
+                        p.position_secs.clamp(0.0, (track_dur - 0.1).max(0.0))
+                    } else {
+                        p.position_secs.max(0.0)
+                    };
+                    Some(clamped)
+                } else {
+                    None
+                };
                 (
                     p.volume.clamp(0.0, 1.0),
                     p.muted,
@@ -483,11 +606,7 @@ impl AudioEngine {
                     p.repeat,
                     p.queue,
                     idx,
-                    if p.position_secs > 2.0 {
-                        Some(p.position_secs)
-                    } else {
-                        None
-                    },
+                    restored_pos,
                 )
             } else {
                 (0.80, false, false, RepeatMode::Off, Vec::new(), 0, None)
@@ -497,6 +616,7 @@ impl AudioEngine {
         let shared = Arc::new(Mutex::new(SharedBuffers {
             buffer: None,
             buffer_track_id: None,
+            buffer_gen: None,
             retired_buffer: None,
             retired_pages: [None, None, None, None],
             mix_next: None,
@@ -570,16 +690,16 @@ impl AudioEngine {
                 pause_on_device_disconnect: true,
                 consecutive_failures: 0,
                 failed_streak_entries: Default::default(),
+                unavailable_tracks: Arc::new(std::collections::HashSet::new()),
                 last_device_disconnect_seq: 0,
                 discord_enabled,
                 listenbrainz_token: lb_token,
                 lastfm_cfg,
                 obs_cfg,
                 last_saved_lufs_track_id: 0,
-                sleep_mode: SleepTimerMode::Off,
-                sleep_deadline: None,
                 pending_restore_pos_secs: init_pos,
-                tried_stream_recovery: false,
+                stream_recovery_attempts: 0,
+                healthy_playback_ms: 0.0,
                 last_session_save: Instant::now(),
                 tracked_track: None,
                 volume_changed_at: None,
@@ -587,10 +707,15 @@ impl AudioEngine {
                 tracked_recorded: false,
                 last_started_track_id: None,
             }),
+            load_generation: AtomicU64::new(1),
             current_cancel: Mutex::new(None),
             prebuffer: Mutex::new(None),
             prebuffer_in_flight: Mutex::new(None),
             prebuffer_failed: Mutex::new(None),
+            recap_prebuffers: Mutex::new(std::collections::HashMap::new()),
+            recap_in_flight: Mutex::new(std::collections::HashSet::new()),
+            recap_failed: Mutex::new(std::collections::HashSet::new()),
+            prefetched_url_state: Mutex::new((0, 0)),
             download_prog: Mutex::new(BatchDownloadProgress::default()),
             discord: DiscordRpc::new(discord_enabled),
             obs_overlay: Mutex::new(obs_server),
@@ -601,9 +726,11 @@ impl AudioEngine {
             _audio_thread_alive: alive.clone(),
             loudness_cache: RwLock::new(std::collections::HashMap::new()),
             device_watch_rx,
+            jam_guest_locked: AtomicBool::new(false),
+            pending_jam_wave_sync: Mutex::new(None),
         });
 
-        // Background event loop: ensures autoplay, repeat, sleep timer, SMTC and OBS
+        // Background event loop: ensures autoplay, repeat, SMTC and OBS
         // keep working smoothly even when the window is minimized or hidden to tray.
         let weak_eng = Arc::downgrade(&engine);
         let atomics_bg = atomics;
@@ -662,6 +789,46 @@ impl AudioEngine {
         self.atomics.game_mode.store(enabled, Ordering::Relaxed);
         if enabled {
             self.atomics.clear_spectrum();
+        }
+    }
+
+    pub fn set_smart_mix(&self, enabled: bool) {
+        self.atomics.smart_mix.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.schedule_smart_mix_analysis();
+        }
+    }
+
+    pub fn smart_mix_enabled(&self) -> bool {
+        self.atomics.smart_mix.load(Ordering::Relaxed)
+    }
+
+    fn schedule_smart_mix_analysis(&self) {
+        if !self.atomics.smart_mix.load(Ordering::Relaxed) {
+            return;
+        }
+        let (cur_buf, next_buf) = {
+            let st = self.shared.lock();
+            (
+                st.buffer.clone(),
+                st.mix_next.as_ref().map(|(_, b)| b.clone()),
+            )
+        };
+        if let Some(buf) = cur_buf
+            && buf.begin_smart_outro_analysis()
+        {
+            self.rt.spawn_blocking(move || {
+                let out_ms = buf.compute_smart_outro_ms();
+                buf.smart_mix_outro_ms.store(out_ms, Ordering::Release);
+            });
+        }
+        if let Some(nb) = next_buf
+            && nb.begin_smart_intro_analysis()
+        {
+            self.rt.spawn_blocking(move || {
+                let in_ms = nb.compute_smart_intro_ms();
+                nb.smart_mix_intro_ms.store(in_ms, Ordering::Release);
+            });
         }
     }
 
@@ -734,6 +901,116 @@ impl AudioEngine {
         Ok(dest)
     }
 
+    /// Reads interleaved stereo PCM covering `[start_ms..end_ms]` for `track` (prefers the live
+    /// decoded buffer when matching, otherwise falls back to offline file or streaming decode).
+    pub async fn fetch_track_pcm_range(
+        &self,
+        track: rc_core::Track,
+        start_ms: u64,
+        end_ms: u64,
+        cancel: Arc<AtomicBool>,
+    ) -> anyhow::Result<(u32, Vec<f32>)> {
+        let start_s = (start_ms as f64) / 1000.0;
+        let end_s = ((end_ms.max(start_ms + 500)) as f64) / 1000.0;
+
+        // 1. Live active buffer hit (instant, zero network I/O)
+        let live_buf = {
+            let cur_id = self.current_track().map(|t| t.id).unwrap_or(0);
+            if cur_id == track.id {
+                self.shared.lock().buffer.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(buf) = live_buf {
+            let sr = buf.sample_rate;
+            let s_frame = (start_s * sr as f64).round() as usize;
+            let e_frame = (end_s * sr as f64).round() as usize;
+            let avail = buf.highest_frame();
+            if avail > s_frame + sr as usize / 2 {
+                let target_end = e_frame.min(avail);
+                if target_end > s_frame
+                    && let Ok(pcm) = buf.read_stereo_range_readonly(s_frame, target_end)
+                    && pcm.len() >= (sr as usize)
+                {
+                    return Ok((sr, pcm));
+                }
+            }
+        }
+
+        // 2. Local or offline file
+        if let Some(local_p) = track
+            .local_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.api.storage().get_offline_track_path(track.id))
+            && local_p.is_file()
+        {
+            let ext = local_p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_string);
+            let bytes = tokio::fs::read(&local_p).await?;
+            let (sr, all_pcm) = tokio::task::spawn_blocking(move || {
+                crate::streamer::decode_audio_bytes(bytes, ext.as_deref())
+            })
+            .await??;
+            let total = all_pcm.len() / 2;
+            let s_frame = ((start_s * sr as f64).round() as usize).min(total);
+            let e_frame = ((end_s * sr as f64).round() as usize).min(total);
+            if e_frame > s_frame {
+                return Ok((sr, all_pcm[(s_frame * 2)..(e_frame * 2)].to_vec()));
+            }
+        }
+
+        // 3. Stream into temporary buffer and wait until `end_s` (or EOF) is decoded
+        let buf = start_streaming_track(self.api.clone(), track, cancel.clone()).await?;
+        let sr = buf.sample_rate;
+        let e_frame = (end_s * sr as f64).round() as usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                buf.cancelled.store(true, Ordering::Release);
+                anyhow::bail!("Экспорт отменён");
+            }
+            if let Some(err) = buf.failure() {
+                buf.cancelled.store(true, Ordering::Release);
+                anyhow::bail!("{err}");
+            }
+            let avail = buf.highest_frame();
+            let done = buf.fully_loaded.load(Ordering::Acquire);
+            if avail >= e_frame || done {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        let avail = buf.highest_frame();
+        let s_frame = ((start_s * sr as f64).round() as usize).min(avail);
+        let target_end = e_frame.min(avail);
+        let pcm = if target_end > s_frame {
+            buf.read_stereo_range_readonly(s_frame, target_end)?
+        } else {
+            Vec::new()
+        };
+        buf.cancelled.store(true, Ordering::Release);
+        if pcm.len() < sr as usize {
+            anyhow::bail!("Не удалось получить аудиофрагмент трека");
+        }
+        Ok((sr, pcm))
+    }
+
+    pub fn net_client(&self) -> Arc<rc_net::NetClient> {
+        self.api.net()
+    }
+
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        self.api.storage().paths().root.clone()
+    }
+
     pub fn set_listenbrainz_token(&self, token: Option<String>) -> anyhow::Result<()> {
         let clean = token
             .map(|t| t.trim().to_string())
@@ -783,6 +1060,8 @@ impl AudioEngine {
             DspPreset::VocalClarity,
             DspPreset::SlowedReverb,
             DspPreset::Nightcore,
+            DspPreset::Muffled,
+            DspPreset::Vinyl,
             DspPreset::LoFiWarm,
             DspPreset::ClubHall,
             DspPreset::NightDrive,
@@ -837,32 +1116,47 @@ impl AudioEngine {
         Ok((track_id, pcm, dur))
     }
 
-    pub fn set_sleep_timer_minutes(&self, minutes: Option<u32>) {
-        let mut m = self.meta.write();
-        self.atomics.sleep_end_of_track.store(false, Ordering::Release);
-        self.atomics.set_sleep_fade(1.0);
-        match minutes {
-            Some(mins) if mins > 0 => {
-                m.sleep_mode = SleepTimerMode::Countdown;
-                m.sleep_deadline = Some(Instant::now() + Duration::from_secs(mins as u64 * 60));
-            }
-            _ => {
-                m.sleep_mode = SleepTimerMode::Off;
-                m.sleep_deadline = None;
-            }
+    /// Monotonic generation token incremented on every track switch or new play request.
+    /// All async continuations verify `gen == self.load_generation()` before mutating state.
+    #[inline]
+    pub fn load_generation(&self) -> u64 {
+        self.load_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_load_generation(&self) -> u64 {
+        self.load_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_track_unavailable(&self, track_id: u64) -> bool {
+        self.meta.read().unavailable_tracks.contains(&track_id)
+    }
+
+    pub fn unavailable_track_ids(&self) -> Arc<std::collections::HashSet<u64>> {
+        Arc::clone(&self.meta.read().unavailable_tracks)
+    }
+
+    pub fn set_jam_guest_locked(&self, locked: bool) {
+        let was_locked = self.jam_guest_locked.swap(locked, Ordering::AcqRel);
+        if locked && !was_locked {
+            let mut m = self.meta.write();
+            m.personal_wave = false;
+            m.radio_loading = false;
+            m.wave_request = m.wave_request.wrapping_add(1);
+            m.radio_generation = m.radio_generation.wrapping_add(1);
+            drop(m);
+            *self.pending_jam_wave_sync.lock() = None;
         }
     }
 
-    pub fn set_sleep_timer_end_of_track(&self) {
-        let mut m = self.meta.write();
-        m.sleep_mode = SleepTimerMode::EndOfTrack;
-        m.sleep_deadline = None;
-        self.atomics.sleep_end_of_track.store(true, Ordering::Release);
-        self.atomics.set_sleep_fade(1.0);
+    pub fn is_jam_guest_locked(&self) -> bool {
+        self.jam_guest_locked.load(Ordering::Acquire)
     }
 
-    pub fn cancel_sleep_timer(&self) {
-        self.set_sleep_timer_minutes(None);
+    /// Consumes a freshly generated My Wave track + upcoming queue so a Jam host
+    /// broadcasts the entire wave batch to the room instead of only playing locally.
+    pub fn take_pending_jam_wave_sync(&self) -> Option<(Track, Vec<Track>)> {
+        self.pending_jam_wave_sync.lock().take()
     }
 
     pub fn set_auto_skip_errors(&self, enabled: bool) {
@@ -883,29 +1177,39 @@ impl AudioEngine {
 
     /// Retries loading the currently selected track from scratch (or current position).
     pub fn retry_current_track(self: &Arc<Self>) {
-        let tr = {
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        let load = {
             let mut m = self.meta.write();
             m.consecutive_failures = 0;
             m.failed_streak_entries.clear();
-            m.tried_stream_recovery = false;
+            m.stream_recovery_attempts = 0;
+            m.healthy_playback_ms = 0.0;
             m.error = None;
+            m.wave_request = m.wave_request.wrapping_add(1);
             let t = m.queue_state.current_track().cloned();
-            if t.is_some() {
+            t.map(|track| {
                 m.state = PlayState::Loading;
-            }
-            t
+                let load_gen = self.bump_load_generation();
+                (track, load_gen)
+            })
         };
-        if let Some(tr) = tr {
-            self.start_loading_track(tr, None);
+        if let Some((tr, load_gen)) = load {
+            self.start_loading_track_for_gen(tr, None, load_gen, None);
         }
     }
 
     pub fn persist_session_now(&self) {
         let m = self.meta.read();
         let cur_track_id = m.queue_state.current_track().map(|t| t.id);
+        let cur_gen = self.load_generation.load(Ordering::Acquire);
         let (buf, buf_matches_current) = {
             let s = self.shared.lock();
-            (s.buffer.clone(), s.buffer_track_id.is_some() && s.buffer_track_id == cur_track_id)
+            let matches = s.buffer_track_id.is_some()
+                && s.buffer_track_id == cur_track_id
+                && s.buffer_gen == Some(cur_gen);
+            (s.buffer.clone(), matches)
         };
         let pos_secs = if buf_matches_current {
             buf.as_ref()
@@ -960,36 +1264,97 @@ impl AudioEngine {
     }
 
     pub fn seek_seconds(&self, target_secs: f64) {
-        let shared = self.shared.lock();
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        self.seek_seconds_inner(target_secs);
+    }
+
+    /// Seeks playback strictly for authoritative Jam guest synchronization,
+    /// bypassing `jam_guest_locked`.
+    pub fn jam_remote_seek_seconds(&self, target_secs: f64) {
+        self.seek_seconds_inner(target_secs);
+    }
+
+    fn seek_seconds_inner(&self, target_secs: f64) {
+        if !target_secs.is_finite() {
+            return;
+        }
+        let mut shared = self.shared.lock();
         let buf_opt = shared.buffer.clone();
         if let Some(buf) = buf_opt {
             let sr = buf.sample_rate as f64;
             let dur = buf.duration_secs().max(1.0);
             let clamped_secs = target_secs.clamp(0.0, (dur - 0.1).max(0.0));
             let target_frame = (clamped_secs * sr).round() as usize;
+            // Clear any active crossfade target so stale tail buffers never bleed into the seek position.
+            shared.mix_next = None;
             // Instant random-access HLS seek: wake background downloader for this exact frame!
             buf.request_seek_frame(target_frame);
+            self.atomics.finished_mix_micros.store(0, Ordering::Release);
+            self.atomics.finished_mix_track.store(0, Ordering::Release);
+            self.atomics.crossfade_live_progress_bits.store(0f32.to_bits(), Ordering::Relaxed);
+            self.atomics.crossfade_live_target_id.store(0, Ordering::Relaxed);
+            self.atomics.finished_track_id.store(0, Ordering::Release);
+            self.atomics.finished_playhead.store(u64::MAX, Ordering::Release);
             self.atomics.seeking.store(true, Ordering::Release);
+            self.atomics.output_latency_micros.store(0, Ordering::Release);
             self.atomics.set_playhead(target_frame as f64);
             drop(shared);
             let playing = self.atomics.is_playing.load(Ordering::Relaxed);
             if let Some(tr) = self.current_track() {
-                self.discord.update_track(&tr, playing, clamped_secs);
+                self.update_discord_track(&tr, playing, clamped_secs);
+            }
+        } else {
+            // No audio buffer loaded yet (restored session before Play, or mid-load):
+            // update the pending restore position so UI, session storage, and upcoming Play honor it.
+            drop(shared);
+            let updated = {
+                let mut m = self.meta.write();
+                m.queue_state.current_track().cloned().map(|tr| {
+                    let dur = tr.duration_ms() as f64 / 1000.0;
+                    let clamped_secs = if dur > 0.1 {
+                        target_secs.clamp(0.0, (dur - 0.1).max(0.0))
+                    } else {
+                        target_secs.max(0.0)
+                    };
+                    m.pending_restore_pos_secs = Some(clamped_secs);
+                    (tr, clamped_secs)
+                })
+            };
+            if let Some((tr, clamped_secs)) = updated {
+                self.persist_session_now();
+                let playing = self.atomics.is_playing.load(Ordering::Relaxed);
+                self.update_discord_track(&tr, playing, clamped_secs);
+                self.wake_ui();
             }
         }
     }
 
     pub fn seek_fraction(&self, frac: f32) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let f = frac.clamp(0.0, 0.999) as f64;
-        let dur = self
+        let buf_dur = self
             .shared
             .lock()
             .buffer
             .as_ref()
             .map(|b| b.duration_secs())
             .unwrap_or(0.0);
+        let dur = if buf_dur > 0.1 {
+            buf_dur
+        } else {
+            self.meta
+                .read()
+                .queue_state
+                .current_track()
+                .map(|t| t.duration_ms() as f64 / 1000.0)
+                .unwrap_or(0.0)
+        };
         if dur > 0.1 {
-            self.seek_seconds(dur * f);
+            self.seek_seconds_inner(dur * f);
         }
     }
 
@@ -1007,19 +1372,42 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_discord_config(&self, config: DiscordRpcConfig) {
+        self.discord.set_config(config);
+        self.refresh_discord_activity();
+    }
+
+    pub fn set_discord_context_title(&self, title: Option<String>) {
+        self.discord.set_context_title(title);
+        self.refresh_discord_activity();
+    }
+
+    pub fn set_discord_jam(&self, jam: Option<DiscordJamContext>) {
+        self.discord.set_jam_context(jam);
+        self.refresh_discord_activity();
+    }
+
     pub fn discord_status(&self) -> DiscordStatus {
         self.discord.status()
+    }
+
+    fn update_discord_track(&self, track: &Track, is_playing: bool, position_secs: f64) {
+        let speed = clamp_speed(self.shared.lock().dsp_cfg.speed);
+        self.discord
+            .update_track(track, is_playing, position_secs, speed);
     }
 
     fn refresh_discord_activity(&self) {
         let snapshot = self.snapshot();
         if let Some(track) = snapshot.current_track {
-            self.discord.update_track(&track, snapshot.state.is_active(), snapshot.position_secs);
+            self.update_discord_track(&track, snapshot.state.is_active(), snapshot.position_secs);
+        } else {
+            self.discord.clear_activity();
         }
     }
 
     /// Обрабатывает события аудиодвижка (вызывается фоновым потоком даже при скрытом окне и безопасно из UI):
-    /// SMTC, таймер сна, предзагрузка следующего трека (gapless), автопереход + Auto-Radio, статистика и автосохранение.
+    /// SMTC, предзагрузка следующего трека (gapless), автопереход + Auto-Radio, статистика и автосохранение.
     pub fn poll_events(self: &Arc<Self>) {
         let Some(_poll_guard) = self.events_lock.try_lock() else {
             return;
@@ -1067,6 +1455,8 @@ impl AudioEngine {
                             "vocal" | "vocalclarity" => Some(DspPreset::VocalClarity),
                             "slowed" | "slowedreverb" => Some(DspPreset::SlowedReverb),
                             "nightcore" => Some(DspPreset::Nightcore),
+                            "muffled" | "wall" => Some(DspPreset::Muffled),
+                            "vinyl" => Some(DspPreset::Vinyl),
                             "lofi" | "lofiwarm" => Some(DspPreset::LoFiWarm),
                             "club" | "clubhall" => Some(DspPreset::ClubHall),
                             "nightdrive" => Some(DspPreset::NightDrive),
@@ -1085,39 +1475,7 @@ impl AudioEngine {
             }
         }
 
-        // 2. Sleep Timer countdown with smooth 20s cosine fade-out
-        let mut trigger_sleep_pause = false;
-        {
-            let mut m = self.meta.write();
-            if m.sleep_mode == SleepTimerMode::Countdown {
-                if let Some(dl) = m.sleep_deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        m.sleep_mode = SleepTimerMode::Off;
-                        m.sleep_deadline = None;
-                        trigger_sleep_pause = true;
-                    } else {
-                        let rem = dl.duration_since(now).as_secs_f32();
-                        let fade = if rem < 20.0 {
-                            let x = (rem / 20.0).clamp(0.0, 1.0);
-                            0.5 - 0.5 * (std::f32::consts::PI * x).cos()
-                        } else {
-                            1.0
-                        };
-                        self.atomics.set_sleep_fade(fade);
-                    }
-                }
-            } else {
-                self.atomics.set_sleep_fade(1.0);
-            }
-        }
-        if trigger_sleep_pause {
-            self.pause();
-            self.atomics.set_sleep_fade(1.0);
-            self.wake_ui();
-        }
-
-        // 2b. Check audio output device disconnect (e.g. unplugged headphones -> auto-pause if configured)
+        // 2. Check audio output device disconnect (e.g. unplugged headphones -> auto-pause if configured)
         let mut trigger_device_pause = false;
         {
             let dev_st = self.device_watch_rx.borrow().clone();
@@ -1138,18 +1496,30 @@ impl AudioEngine {
         }
 
         // 3. Play history (>= 30s) + periodic session persistence
+        self.schedule_smart_mix_analysis();
         let is_actively_playing = self.atomics.is_playing.load(Ordering::Relaxed);
         let mut need_persist = false;
         {
             let mut m = self.meta.write();
             let rendered_ms =
                 self.atomics.rendered_micros.swap(0, Ordering::AcqRel) as f64 / 1000.0;
-            if rendered_ms > 50.0 && m.consecutive_failures > 0 {
-                m.consecutive_failures = 0;
-                m.failed_streak_entries.clear();
+            if rendered_ms > 50.0 {
+                if m.consecutive_failures > 0 {
+                    m.consecutive_failures = 0;
+                    m.failed_streak_entries.clear();
+                }
+                if m.state == PlayState::Playing {
+                    m.healthy_playback_ms += rendered_ms;
+                    if m.healthy_playback_ms >= 5_000.0 {
+                        m.stream_recovery_attempts = 0;
+                    }
+                }
             }
             let cur_track = m.queue_state.current_track().cloned();
             if let Some(tr) = cur_track {
+                if rendered_ms > 50.0 {
+                    m.clear_track_unavailable(tr.id);
+                }
                 if m.tracked_track.is_none() && is_actively_playing && m.state == PlayState::Playing
                 {
                     m.tracked_track = Some(tr.clone());
@@ -1253,8 +1623,14 @@ impl AudioEngine {
         let Some(current_load) = self.current_cancel.try_lock() else {
             return;
         };
-        let active_buffer = self.shared.lock().buffer.clone();
-        if let Some(ref buffer) = active_buffer
+        let cur_gen = self.load_generation.load(Ordering::Acquire);
+        let (active_buffer, buf_track_id, buf_gen) = {
+            let s = self.shared.lock();
+            (s.buffer.clone(), s.buffer_track_id, s.buffer_gen)
+        };
+        let buffer_is_current = buf_gen == Some(cur_gen);
+        if buffer_is_current
+            && let Some(ref buffer) = active_buffer
             && let Some((lufs, peak)) = buffer.measured_lufs()
         {
             if self.atomics.track_lufs().is_none() || buffer.fully_loaded.load(Ordering::Acquire) {
@@ -1264,11 +1640,19 @@ impl AudioEngine {
                 let mut m = self.meta.write();
                 let cur_tid = m.queue_state.current_track().map_or(0, |t| t.id);
                 if m.state != PlayState::Loading
+                    && self.load_generation.load(Ordering::Acquire) == cur_gen
                     && cur_tid != 0
+                    && buf_track_id == Some(cur_tid)
                     && m.last_saved_lufs_track_id != cur_tid
                 {
                     m.last_saved_lufs_track_id = cur_tid;
-                    self.loudness_cache.write().insert(cur_tid, Some(lufs));
+                    {
+                        let mut cache = self.loudness_cache.write();
+                        if cache.len() >= 1024 && !cache.contains_key(&cur_tid) {
+                            cache.clear();
+                        }
+                        cache.insert(cur_tid, Some(lufs));
+                    }
                     let st = self.api.storage();
                     self.rt.spawn_blocking(move || {
                         let _ = st.set_track_loudness(
@@ -1283,34 +1667,75 @@ impl AudioEngine {
             }
         }
         let playhead = self.atomics.playhead();
-        if let Some(buffer) = active_buffer
+        if buffer_is_current
+            && let Some(buffer) = active_buffer
             && let Some(error) = buffer.failure()
             && (playhead + 2.0 >= buffer.total_frames() as f64
                 || !buffer.has_frame(playhead as usize))
         {
             let mut meta = self.meta.write();
-            if matches!(meta.state, PlayState::Playing | PlayState::Paused) {
+            if self.load_generation.load(Ordering::Acquire) == cur_gen
+                && meta.queue_state.current_track().map(|t| t.id) == buf_track_id
+                && matches!(meta.state, PlayState::Playing | PlayState::Paused)
+            {
                 let dev_health = self.device_watch_rx.borrow().health.clone();
+                let is_transient = is_transient_stream_error(&error);
+                let is_permanent = crate::queue::is_permanent_unavailable_error(&error);
                 let failure_kind = if matches!(
                     dev_health,
                     AudioDeviceHealth::NoOutputDevice | AudioDeviceHealth::StreamError(_)
                 ) {
                     crate::queue::RecoveryFailureKind::AudioDeviceUnavailable
+                } else if is_transient {
+                    crate::queue::RecoveryFailureKind::NetworkDown
                 } else {
                     crate::queue::classify_playback_error(&error)
                 };
                 if let Some(eid) = meta.queue_state.current_entry_id() {
                     meta.failed_streak_entries.insert(eid);
                 }
-                let has_next = meta.queue_state.can_advance(meta.personal_wave, meta.repeat == RepeatMode::All);
+                let failed_track_id = meta.queue_state.current_track().map(|t| t.id).unwrap_or(0);
+                let is_local = meta
+                    .queue_state
+                    .current_track()
+                    .is_none_or(|t| t.is_local());
+                let can_retry = current_load.is_some()
+                    && !is_local
+                    && !is_permanent
+                    && meta.stream_recovery_attempts < MAX_STREAM_RECOVERY_RETRIES
+                    && meta.state == PlayState::Playing
+                    && failure_kind != crate::queue::RecoveryFailureKind::AudioDeviceUnavailable;
+                if can_retry {
+                    let track = meta.queue_state.current_track().cloned().unwrap();
+                    let position = (playhead / buffer.sample_rate as f64).max(0.0);
+                    let attempt = meta.stream_recovery_attempts + 1;
+                    meta.stream_recovery_attempts = attempt;
+                    meta.healthy_playback_ms = 0.0;
+                    meta.state = PlayState::Loading;
+                    drop(meta);
+                    let generation = current_load.as_ref().cloned();
+                    drop(current_load);
+                    let delay = stream_recovery_backoff(attempt, is_transient);
+                    self.start_loading_track_for_gen_delayed(
+                        track,
+                        Some(position),
+                        cur_gen,
+                        generation,
+                        attempt,
+                        delay,
+                    );
+                    self.wake_ui();
+                    return;
+                }
+                let has_next = meta.queue_state.can_advance_available(
+                    meta.personal_wave,
+                    meta.repeat == RepeatMode::All,
+                    &meta.unavailable_tracks,
+                );
                 let action = crate::queue::decide_playback_recovery(
                     crate::queue::RecoveryPolicyInput {
                         failure_kind,
-                        already_retried_current: meta.tried_stream_recovery
-                            || meta
-                                .queue_state
-                                .current_track()
-                                .is_none_or(|t| t.is_local()),
+                        already_retried_current: true,
                         auto_skip_enabled: meta.auto_skip_errors && meta.state == PlayState::Playing,
                         consecutive_failures: meta.consecutive_failures,
                         queue_len: meta.queue_state.len(),
@@ -1319,36 +1744,36 @@ impl AudioEngine {
                     },
                 );
                 match action {
-                    crate::queue::RecoveryAction::RetryCurrent
-                        if current_load.is_some()
-                            && meta
-                                .queue_state
-                                .current_track()
-                                .is_some_and(|t| !t.is_local()) =>
-                    {
-                        let track = meta.queue_state.current_track().cloned().unwrap();
-                        let position = (playhead / buffer.sample_rate as f64).max(0.0);
-                        meta.tried_stream_recovery = true;
-                        meta.state = PlayState::Loading;
-                        drop(meta);
-                        let generation = current_load.as_ref().cloned();
-                        drop(current_load);
-                        self.start_loading_track_with_preference(track, Some(position), generation);
-                        self.wake_ui();
-                        return;
-                    }
                     crate::queue::RecoveryAction::SkipNext => {
+                        if failure_kind == crate::queue::RecoveryFailureKind::SingleTrack {
+                            meta.mark_track_unavailable(failed_track_id);
+                        }
                         meta.consecutive_failures = meta.consecutive_failures.saturating_add(1);
-                        meta.tried_stream_recovery = false;
+                        meta.stream_recovery_attempts = 0;
+                        meta.healthy_playback_ms = 0.0;
                         drop(meta);
                         drop(current_load);
-                        self.advance_next(None);
+                        self.advance_next_skipping_unavailable();
                         self.wake_ui();
                         return;
                     }
-                    crate::queue::RecoveryAction::PreservePositionAndStop { reason }
-                    | crate::queue::RecoveryAction::StopWithDiagnostics { reason } => {
+                    crate::queue::RecoveryAction::PreservePositionAndStop { reason } => {
                         self.atomics.is_playing.store(false, Ordering::Release);
+                        self.atomics.buffering.store(false, Ordering::Release);
+                        meta.state = PlayState::Error;
+                        meta.error = Some(format!("{reason} ({error})"));
+                        drop(meta);
+                        self.smtc.lock().set_status(false);
+                        self.discord.clear_activity();
+                        self.wake_ui();
+                        return;
+                    }
+                    crate::queue::RecoveryAction::StopWithDiagnostics { reason } => {
+                        if failure_kind == crate::queue::RecoveryFailureKind::SingleTrack {
+                            meta.mark_track_unavailable(failed_track_id);
+                        }
+                        self.atomics.is_playing.store(false, Ordering::Release);
+                        self.atomics.buffering.store(false, Ordering::Release);
                         meta.state = PlayState::Error;
                         meta.error = Some(format!("{reason} ({error})"));
                         drop(meta);
@@ -1358,7 +1783,11 @@ impl AudioEngine {
                         return;
                     }
                     crate::queue::RecoveryAction::RetryCurrent => {
+                        if failure_kind == crate::queue::RecoveryFailureKind::SingleTrack {
+                            meta.mark_track_unavailable(failed_track_id);
+                        }
                         self.atomics.is_playing.store(false, Ordering::Release);
+                        self.atomics.buffering.store(false, Ordering::Release);
                         meta.state = PlayState::Error;
                         meta.error = Some(error);
                         drop(meta);
@@ -1373,33 +1802,32 @@ impl AudioEngine {
         drop(current_load);
 
         // 4. Gapless pre-buffering of the next track ~12s before end
-        if is_actively_playing {
+        if is_actively_playing && !self.is_jam_guest_locked() {
             self.maybe_prebuffer_next();
         }
 
-        // 5. Auto-advance on track finish (+ SleepTimer::EndOfTrack + Auto-Radio)
+        // 5. Auto-advance on track finish (+ Auto-Radio)
         let finished = self
             .atomics
             .finished_playhead
             .swap(u64::MAX, Ordering::AcqRel);
+        let finished_gen = self.atomics.finished_load_gen.load(Ordering::Acquire);
+        let finished_tid = self.atomics.finished_track_id.swap(0, Ordering::AcqRel);
+        let active_gen = self.load_generation.load(Ordering::Acquire);
+        let active_tid = self.meta.read().queue_state.current_track().map(|t| t.id);
         if finished != u64::MAX
+            && finished_gen == active_gen
+            && (finished_tid == 0 || active_tid == Some(finished_tid))
             && finished == self.atomics.playhead_frames_bits.load(Ordering::Acquire)
         {
             self.atomics.is_playing.store(false, Ordering::Release);
             self.finish_listening();
-            let sleep_eot = {
-                let mut m = self.meta.write();
-                if m.sleep_mode == SleepTimerMode::EndOfTrack {
-                    m.sleep_mode = SleepTimerMode::Off;
-                    true
-                } else {
-                    false
-                }
-            };
-            if sleep_eot {
-                self.atomics.sleep_end_of_track.store(false, Ordering::Release);
-                self.pause();
+
+            // Guests in a Jam room never auto-advance, repeat, or trigger Auto-Radio on EOF;
+            // only the host initiates `advance_queue`.
+            if self.jam_guest_locked.load(Ordering::Acquire) {
                 self.meta.write().state = PlayState::Finished;
+                self.smtc.lock().set_status(false);
                 self.wake_ui();
                 return;
             }
@@ -1414,7 +1842,11 @@ impl AudioEngine {
                 RepeatMode::All | RepeatMode::Off => {
                     let (can_next, radio_seed) = {
                         let m = self.meta.read();
-                        let next_ok = m.queue_state.can_advance(m.personal_wave, repeat == RepeatMode::All);
+                        let next_ok = m.queue_state.can_advance_available(
+                            m.personal_wave,
+                            repeat == RepeatMode::All,
+                            &m.unavailable_tracks,
+                        );
                         let seed =
                             if !next_ok && (m.auto_radio || m.personal_wave) && !m.radio_loading {
                                 m.queue_state.current_track().cloned()
@@ -1441,10 +1873,10 @@ impl AudioEngine {
                             self.wake_ui();
                             return;
                         }
-                        let request = {
+                        let (request, expected_gen) = {
                             let mut m = self.meta.write();
                             m.radio_loading = true;
-                            m.wave_request
+                            (m.wave_request, self.load_generation.load(Ordering::Acquire))
                         };
                         let eng = self.clone();
                         let api = self.api.clone();
@@ -1453,10 +1885,14 @@ impl AudioEngine {
                             let res = api.get_related_tracks(seed_track.id, 15).await;
                             let next_to_play = {
                                 let mut m = eng.meta.write();
-                                if m.wave_request != request {
+                                if m.wave_request != request
+                                    || eng.load_generation.load(Ordering::Acquire) != expected_gen
+                                {
                                     return;
                                 }
-                                if api.session_generation() != session {
+                                if api.session_generation() != session
+                                    || eng.jam_guest_locked.load(Ordering::Acquire)
+                                {
                                     m.radio_loading = false;
                                     return;
                                 }
@@ -1481,7 +1917,9 @@ impl AudioEngine {
                                                 None
                                             } else {
                                                 m.state = PlayState::Loading;
-                                                m.queue_state.jump_to(next_idx)
+                                                m.queue_state
+                                                    .jump_to(next_idx)
+                                                    .map(|tr| (tr, eng.bump_load_generation()))
                                             }
                                         }
                                     }
@@ -1491,8 +1929,9 @@ impl AudioEngine {
                                     }
                                 }
                             };
-                            if let Some(tr) = next_to_play {
-                                eng.start_loading_track(tr, None);
+                            if let Some((tr, load_gen)) = next_to_play {
+                                eng.persist_session_now();
+                                eng.start_loading_track_for_gen(tr, None, load_gen, None);
                             } else {
                                 eng.smtc.lock().set_status(false);
                                 eng.refresh_discord_activity();
@@ -1515,7 +1954,7 @@ impl AudioEngine {
         };
         let pos = self.atomics.playhead() / buf.sample_rate as f64;
         let dur = buf.duration_secs();
-        if dur < 4.0 || (dur - pos) > (dur * 0.5).min(14.0) {
+        if dur < 4.0 {
             return;
         }
         let next_track = {
@@ -1524,7 +1963,11 @@ impl AudioEngine {
                 None
             } else {
                 m.queue_state
-                    .peek_next_index(m.personal_wave, m.repeat == RepeatMode::All)
+                    .peek_next_available_index(
+                        m.personal_wave,
+                        m.repeat == RepeatMode::All,
+                        &m.unavailable_tracks,
+                    )
                     .and_then(|idx| m.queue_state.get(idx).cloned())
             }
         };
@@ -1533,6 +1976,31 @@ impl AudioEngine {
             self.shared.lock().mix_next = None;
             return;
         };
+        let expected_gen = self.load_generation.load(Ordering::Acquire);
+        // Lightweight stream URL prefetch runs early as soon as the current track plays, so
+        // manual Next/skip feels instant even before the last-14s full PCM prebuffer window.
+        if !next.is_local() && !next.is_geo_blocked() {
+            let should_prefetch_url = {
+                let mut st = self.prefetched_url_state.lock();
+                if *st != (expected_gen, next.id) {
+                    *st = (expected_gen, next.id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_prefetch_url {
+                let api_pf = self.api.clone();
+                let next_pf = next.clone();
+                let data_saver = api_pf.net().config().data_saver_mode;
+                self.rt.spawn(async move {
+                    api_pf.prefetch_stream_candidates(&next_pf, data_saver).await;
+                });
+            }
+        }
+        if (dur - pos) > (dur * 0.5).min(14.0) {
+            return;
+        }
         if self
             .prebuffer
             .lock()
@@ -1563,16 +2031,28 @@ impl AudioEngine {
         self.rt.spawn(async move {
             let result = start_streaming_track(api, next, cancel_c.clone()).await;
             let mut in_flight = eng.prebuffer_in_flight.lock();
-            if !in_flight
+            let stale = !in_flight
                 .as_ref()
                 .is_some_and(|(_, active)| Arc::ptr_eq(active, &cancel_c))
-            {
+                || eng.load_generation.load(Ordering::Acquire) != expected_gen
+                || cancel_c.load(Ordering::Acquire);
+            if stale {
+                if let Ok(pb) = result {
+                    pb.cancelled.store(true, Ordering::Release);
+                }
                 return;
             }
             *in_flight = None;
             if let Ok(pb) = result {
                 let mut slot = eng.prebuffer.lock();
                 eng.shared.lock().mix_next = Some((track_id, pb.clone()));
+                if eng.atomics.smart_mix.load(Ordering::Relaxed) && pb.begin_smart_intro_analysis() {
+                    let pb_c = pb.clone();
+                    eng.rt.spawn_blocking(move || {
+                        let in_ms = pb_c.compute_smart_intro_ms();
+                        pb_c.smart_mix_intro_ms.store(in_ms, Ordering::Release);
+                    });
+                }
                 if let Some((_, old_b, old_c)) = slot.replace((track_id, pb, cancel)) {
                     old_c.store(true, Ordering::Release);
                     old_b.cancelled.store(true, Ordering::Release);
@@ -1590,12 +2070,12 @@ impl AudioEngine {
     }
 
     pub fn play_queue(self: &Arc<Self>, queue: Vec<Track>, start_index: usize) {
-        if queue.is_empty() {
+        if self.is_jam_guest_locked() || queue.is_empty() {
             return;
         }
         let idx = start_index.min(queue.len() - 1);
         let track = queue[idx].clone();
-        {
+        let load_gen = {
             let mut m = self.meta.write();
             m.personal_wave = false;
             m.radio_loading = false;
@@ -1607,12 +2087,16 @@ impl AudioEngine {
             m.consecutive_failures = 0;
             m.failed_streak_entries.clear();
             m.pending_restore_pos_secs = None;
-        }
+            self.bump_load_generation()
+        };
         self.persist_session_now();
-        self.start_loading_track(track, None);
+        self.start_loading_track_for_gen(track, None, load_gen, None);
     }
 
     pub fn start_personal_wave(self: &Arc<Self>, seed: Option<u64>) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         self.refill_wave(seed, true);
     }
 
@@ -1627,7 +2111,7 @@ impl AudioEngine {
                 return;
             }
             m.wave_filter = filter;
-            m.personal_wave
+            m.personal_wave && !self.is_jam_guest_locked()
         };
         let _ = self.api.storage().set_json("wave_filter_v1", &filter);
         if should_refresh {
@@ -1663,6 +2147,9 @@ impl AudioEngine {
     }
 
     pub fn hide_wave_track(self: &Arc<Self>, track_id: u64) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let artist_id = self
             .meta
             .read()
@@ -1683,6 +2170,9 @@ impl AudioEngine {
     }
 
     fn refill_wave(self: &Arc<Self>, seed: Option<u64>, initial: bool) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let (request, mut seen, filter) = {
             let mut m = self.meta.write();
             if m.radio_loading {
@@ -1716,7 +2206,7 @@ impl AudioEngine {
                 .api
                 .get_personal_wave_with_filter(seed, &seen, filter, &skip_penalties)
                 .await;
-            let track = {
+            let (track, load_gen) = {
                 let mut m = engine.meta.write();
                 if m.wave_request != request || !m.personal_wave {
                     return;
@@ -1725,6 +2215,11 @@ impl AudioEngine {
                     m.radio_loading = false;
                     m.personal_wave = false;
                     m.state = PlayState::Paused;
+                    return;
+                }
+                if engine.jam_guest_locked.load(Ordering::Acquire) {
+                    m.radio_loading = false;
+                    m.personal_wave = false;
                     return;
                 }
                 m.radio_loading = false;
@@ -1781,14 +2276,26 @@ impl AudioEngine {
                 let Some(t) = m.queue_state.current_track().cloned() else {
                     return;
                 };
-                t
+                let upcoming: Vec<Track> = m
+                    .queue_state
+                    .tracks_slice()
+                    .iter()
+                    .skip(m.queue_state.current_index() + 1)
+                    .take(80)
+                    .cloned()
+                    .collect();
+                *engine.pending_jam_wave_sync.lock() = Some((t.clone(), upcoming));
+                (t, engine.bump_load_generation())
             };
             engine.persist_session_now();
-            engine.start_loading_track(track, None);
+            engine.start_loading_track_for_gen(track, None, load_gen, None);
         });
     }
 
     pub fn play_single(self: &Arc<Self>, track: Track) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         self.play_queue(vec![track], 0);
     }
 
@@ -1798,12 +2305,12 @@ impl AudioEngine {
         start_index: usize,
         offset_secs: f64,
     ) {
-        if queue.is_empty() {
+        if self.is_jam_guest_locked() || queue.is_empty() {
             return;
         }
         let idx = start_index.min(queue.len() - 1);
         let track = queue[idx].clone();
-        {
+        let load_gen = {
             let mut m = self.meta.write();
             m.personal_wave = false;
             m.radio_loading = false;
@@ -1815,11 +2322,175 @@ impl AudioEngine {
             m.consecutive_failures = 0;
             m.failed_streak_entries.clear();
             m.pending_restore_pos_secs = None;
+            self.bump_load_generation()
+        };
+        self.persist_session_now();
+        self.start_loading_track_for_gen(track, Some(offset_secs), load_gen, None);
+    }
+
+    /// Loads a single track for Jam guest synchronization at `offset_secs`, honoring `should_play`
+    /// so paused rooms never briefly blast audio on load completion.
+    pub fn load_track_for_jam(
+        self: &Arc<Self>,
+        track: Track,
+        offset_secs: f64,
+        should_play: bool,
+    ) {
+        let clamped_off = offset_secs.max(0.0);
+        let load_gen = {
+            let mut m = self.meta.write();
+            m.personal_wave = false;
+            m.radio_loading = false;
+            m.wave_request = m.wave_request.wrapping_add(1);
+            m.radio_generation = m.radio_generation.wrapping_add(1);
+            m.queue_state.replace_all(vec![track.clone()], 0);
+            m.state = if should_play {
+                PlayState::Loading
+            } else {
+                PlayState::Paused
+            };
+            m.error = None;
+            m.consecutive_failures = 0;
+            m.failed_streak_entries.clear();
+            m.pending_restore_pos_secs = Some(clamped_off);
+            self.bump_load_generation()
+        };
+        self.atomics.is_playing.store(false, Ordering::Release);
+        self.start_loading_track_for_gen(track, Some(clamped_off), load_gen, None);
+    }
+
+    /// Restores a previously saved queue at `offset_secs` strictly in `PlayState::Paused`
+    /// without flashing audio or resetting the displayed position to `0:00`.
+    pub fn restore_paused_queue(
+        self: &Arc<Self>,
+        queue: Vec<Track>,
+        start_index: usize,
+        offset_secs: f64,
+    ) {
+        if self.is_jam_guest_locked() || queue.is_empty() {
+            return;
         }
-        self.start_loading_track(track, Some(offset_secs));
+        let idx = start_index.min(queue.len() - 1);
+        let track = queue[idx].clone();
+        let clamped_off = offset_secs.max(0.0);
+        let load_gen = {
+            let mut m = self.meta.write();
+            m.personal_wave = false;
+            m.radio_loading = false;
+            m.wave_request = m.wave_request.wrapping_add(1);
+            m.radio_generation = m.radio_generation.wrapping_add(1);
+            m.queue_state.replace_all(queue, idx);
+            m.state = PlayState::Paused;
+            m.error = None;
+            m.consecutive_failures = 0;
+            m.failed_streak_entries.clear();
+            m.pending_restore_pos_secs = Some(clamped_off);
+            self.bump_load_generation()
+        };
+        self.atomics.is_playing.store(false, Ordering::Release);
+        self.persist_session_now();
+        self.start_loading_track_for_gen(track, Some(clamped_off), load_gen, None);
+    }
+
+    /// Pre-warms a bounded set of tracks (e.g. Year Recap slides) in the background so
+    /// switching into Recap or stepping between slides starts playing with zero delay.
+    /// URLs are prefetched in parallel; decoded disk-spooled buffers warm sequentially so
+    /// slide 0 is always ready first without saturating bandwidth.
+    pub fn prewarm_tracks_at_offsets(self: &Arc<Self>, items: Vec<(Track, f64)>) {
+        if items.is_empty() || self.is_jam_guest_locked() {
+            return;
+        }
+        let mut to_warm: Vec<(Track, f64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let ready = self.recap_prebuffers.lock();
+            let in_flight = self.recap_in_flight.lock();
+            let failed = self.recap_failed.lock();
+            for (tr, off) in items {
+                if tr.id == 0
+                    || tr.is_geo_blocked()
+                    || !seen.insert(tr.id)
+                    || ready.contains_key(&tr.id)
+                    || in_flight.contains(&tr.id)
+                    || failed.contains(&tr.id)
+                {
+                    continue;
+                }
+                to_warm.push((tr, off.max(0.0)));
+                if ready.len() + in_flight.len() + to_warm.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if to_warm.is_empty() {
+            return;
+        }
+        {
+            let mut in_flight = self.recap_in_flight.lock();
+            for (tr, _) in &to_warm {
+                in_flight.insert(tr.id);
+            }
+        }
+        // Kick off lightweight URL prefetches in parallel first.
+        let data_saver = self.api.net().config().data_saver_mode;
+        for (tr, _) in &to_warm {
+            if !tr.is_local() {
+                let api_pf = self.api.clone();
+                let tr_pf = tr.clone();
+                self.rt.spawn(async move {
+                    api_pf.prefetch_stream_candidates(&tr_pf, data_saver).await;
+                });
+            }
+        }
+        // Warm decoded buffers sequentially so the first track becomes instant ASAP.
+        let eng = self.clone();
+        self.rt.spawn(async move {
+            for (tr, off_secs) in to_warm {
+                let tid = tr.id;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let res = start_streaming_track(eng.api.clone(), tr, cancel.clone()).await;
+                eng.recap_in_flight.lock().remove(&tid);
+                match res {
+                    Ok(buf) => {
+                        if off_secs > 0.05 {
+                            let f = (off_secs * buf.sample_rate as f64).round() as usize;
+                            buf.request_seek_frame(f);
+                        }
+                        let mut map = eng.recap_prebuffers.lock();
+                        if map.len() < 8 && !map.contains_key(&tid) {
+                            map.insert(tid, (buf, cancel));
+                        } else {
+                            cancel.store(true, Ordering::Release);
+                            buf.cancelled.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => {
+                        eng.recap_failed.lock().insert(tid);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn clear_recap_prebuffers(&self) {
+        let mut map = self.recap_prebuffers.lock();
+        for (_, (buf, cancel)) in map.drain() {
+            cancel.store(true, Ordering::Release);
+            buf.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Mirrors the server's authoritative Jam queue into the host's upcoming local queue
+    /// without interrupting the currently playing track.
+    pub fn replace_upcoming_queue(&self, upcoming: Vec<Track>) {
+        let mut m = self.meta.write();
+        m.queue_state.replace_upcoming(upcoming);
     }
 
     pub fn enqueue_next(&self, track: Track) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let mut m = self.meta.write();
         m.queue_state.enqueue_next(track);
         drop(m);
@@ -1829,7 +2500,7 @@ impl AudioEngine {
     /// Inserts a radio recommendation batch right after the currently playing track
     /// in exact API order (never reversed), ignoring stale responses after queue replacement.
     pub fn enqueue_radio_batch(&self, expected_generation: u64, tracks: Vec<Track>) -> bool {
-        if tracks.is_empty() {
+        if self.is_jam_guest_locked() || tracks.is_empty() {
             return false;
         }
         let mut m = self.meta.write();
@@ -1852,6 +2523,9 @@ impl AudioEngine {
     }
 
     pub fn enqueue_end(&self, track: Track) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let mut m = self.meta.write();
         m.queue_state.enqueue_end(track);
         drop(m);
@@ -1859,6 +2533,9 @@ impl AudioEngine {
     }
 
     pub fn remove_from_queue(&self, idx: usize) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let changed = self.meta.write().queue_state.remove_at(idx);
         if changed {
             self.persist_session_now();
@@ -1866,6 +2543,9 @@ impl AudioEngine {
     }
 
     pub fn move_queue_item(&self, from: usize, to: usize) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let changed = self.meta.write().queue_state.move_item(from, to);
         if changed {
             self.persist_session_now();
@@ -1873,7 +2553,10 @@ impl AudioEngine {
     }
 
     pub fn jump_to_queue_index(self: &Arc<Self>, idx: usize) {
-        let tr = {
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        let (tr, load_gen) = {
             let mut m = self.meta.write();
             let Some(track) = m.queue_state.jump_to(idx) else {
                 return;
@@ -1884,13 +2567,16 @@ impl AudioEngine {
             m.consecutive_failures = 0;
             m.failed_streak_entries.clear();
             m.pending_restore_pos_secs = None;
-            track
+            (track, self.bump_load_generation())
         };
         self.persist_session_now();
-        self.start_loading_track(tr, None);
+        self.start_loading_track_for_gen(tr, None, load_gen, None);
     }
 
     pub fn clear_upcoming_queue(&self) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let mut m = self.meta.write();
         if m.queue_state.len() <= 1 {
             return;
@@ -1901,15 +2587,36 @@ impl AudioEngine {
         self.persist_session_now();
     }
 
-    fn start_loading_track(self: &Arc<Self>, track: Track, initial_seek_secs: Option<f64>) {
-        self.start_loading_track_with_preference(track, initial_seek_secs, None);
-    }
-
-    fn start_loading_track_with_preference(
-        self: &Arc<Self>, track: Track, initial_seek_secs: Option<f64>,
+    fn start_loading_track_for_gen(
+        self: &Arc<Self>,
+        track: Track,
+        initial_seek_secs: Option<f64>,
+        expected_gen: u64,
         recover_generation: Option<Arc<AtomicBool>>,
     ) {
+        self.start_loading_track_for_gen_delayed(
+            track,
+            initial_seek_secs,
+            expected_gen,
+            recover_generation,
+            0,
+            Duration::ZERO,
+        );
+    }
+
+    fn start_loading_track_for_gen_delayed(
+        self: &Arc<Self>,
+        track: Track,
+        initial_seek_secs: Option<f64>,
+        expected_gen: u64,
+        recover_generation: Option<Arc<AtomicBool>>,
+        recover_attempt: u8,
+        retry_delay: Duration,
+    ) {
         let mut current = self.current_cancel.lock();
+        if self.load_generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         if let Some(generation) = &recover_generation
             && (!current.as_ref().is_some_and(|active| Arc::ptr_eq(active, generation))
                 || self.current_track().is_none_or(|active| active.id != track.id))
@@ -1922,7 +2629,10 @@ impl AudioEngine {
         let prev_started = {
             let mut m = self.meta.write();
             let prev = m.last_started_track_id.replace(track.id);
-            m.tried_stream_recovery = recovering;
+            m.stream_recovery_attempts = recover_attempt;
+            if !recovering {
+                m.healthy_playback_ms = 0.0;
+            }
             prev
         };
         let prev_buf_track = self.shared.lock().buffer_track_id;
@@ -1934,10 +2644,25 @@ impl AudioEngine {
         self.cancel_pending_prebuffer();
         *self.prebuffer_failed.lock() = None;
         self.shared.lock().mix_next = None;
+        self.atomics.finished_mix_micros.store(0, Ordering::Release);
+        self.atomics.finished_mix_track.store(0, Ordering::Release);
+        self.atomics.finished_track_id.store(0, Ordering::Release);
+        self.atomics.finished_playhead.store(u64::MAX, Ordering::Release);
+        self.atomics.active_load_gen.store(expected_gen, Ordering::Release);
         self.atomics.is_playing.store(false, Ordering::Release);
         self.atomics.seeking.store(false, Ordering::Release);
         self.atomics.buffering.store(true, Ordering::Release);
-        self.atomics.set_playhead(self.atomics.playhead());
+        self.atomics.output_latency_micros.store(0, Ordering::Release);
+        // Immediately reset timeline playhead to 0:00 on fresh track switch so stale previous
+        // position never flashes or jumps while the new stream loads.
+        if !recovering && initial_seek_secs.is_none() {
+            let mut s = self.shared.lock();
+            s.buffer_track_id = None;
+            s.buffer_gen = None;
+            self.atomics.set_playhead(0.0);
+        } else {
+            self.atomics.set_playhead(self.atomics.playhead());
+        }
         self.finish_listening();
         self.atomics.rendered_micros.store(0, Ordering::Release);
         // Never block the caller/UI thread reading SQLite loudness on track switch:
@@ -1962,7 +2687,9 @@ impl AudioEngine {
                         }
                         cache.insert(tid_lufs, lufs);
                     }
-                    if eng.current_track().is_some_and(|t| t.id == tid_lufs) {
+                    if eng.load_generation.load(Ordering::Acquire) == expected_gen
+                        && eng.current_track().is_some_and(|t| t.id == tid_lufs)
+                    {
                         eng.atomics.set_track_lufs(lufs);
                     }
                 }
@@ -1972,7 +2699,7 @@ impl AudioEngine {
             prev.store(true, Ordering::Relaxed);
         }
 
-        // Fast gapless path: check if this track was already pre-buffered!
+        // Fast gapless path: check queue prebuffer, then Recap pre-warm cache!
         let prebuf_hit = {
             let mut slot = self.prebuffer.lock();
             if slot
@@ -1987,21 +2714,47 @@ impl AudioEngine {
                 }
                 None
             }
-        };
+        }
+        .or_else(|| {
+            let mut recap = self.recap_prebuffers.lock();
+            if let Some((buf, cancel)) = recap.remove(&track.id) {
+                if buf.failure().is_none() {
+                    Some((track.id, buf, cancel))
+                } else {
+                    cancel.store(true, Ordering::Release);
+                    buf.cancelled.store(true, Ordering::Release);
+                    None
+                }
+            } else {
+                None
+            }
+        });
 
         if let Some((_, buf, cancel)) = prebuf_hit {
             *current = Some(cancel);
+            let buf_sr = buf.sample_rate as f64;
             let start_frame = initial_seek_secs
                 .map(|sec| {
-                    let f = (sec.max(0.0) * buf.sample_rate as f64).round() as usize;
+                    let desired = (sec.max(0.0) * buf_sr).round() as usize;
+                    let f = if desired == 0 || buf.has_frame(desired) {
+                        desired
+                    } else if buf.has_frame(0) {
+                        // Start immediately from 0:00 if target offset isn't decoded yet
+                        0
+                    } else {
+                        desired
+                    };
                     buf.request_seek_frame(f);
                     f as f64
                 })
                 .unwrap_or(0.0);
+            let start_playing = self.meta.read().state != PlayState::Paused;
             let old_buf = {
                 let mut s = self.shared.lock();
                 s.buffer_track_id = Some(track.id);
+                s.buffer_gen = Some(expected_gen);
                 let old = s.buffer.replace(buf);
+                self.atomics.active_load_gen.store(expected_gen, Ordering::Release);
                 self.atomics.set_playhead(start_frame);
                 old
             };
@@ -2009,15 +2762,21 @@ impl AudioEngine {
                 old.cancelled.store(true, Ordering::Relaxed);
                 self.rt.spawn_blocking(move || drop(old));
             }
-            self.atomics.is_playing.store(true, Ordering::Release);
-            {
-                let mut m = self.meta.write();
-                m.state = PlayState::Playing;
-                m.error = None;
+            if start_playing {
+                self.meta.write().pending_restore_pos_secs = None;
+                self.atomics.is_playing.store(true, Ordering::Release);
+                {
+                    let mut m = self.meta.write();
+                    m.state = PlayState::Playing;
+                    m.error = None;
+                    m.clear_track_unavailable(track.id);
+                }
+                self.smtc.lock().update_metadata(&track, true);
+                self.update_discord_track(&track, true, start_frame / buf_sr.max(1.0));
+            } else {
+                self.atomics.is_playing.store(false, Ordering::Release);
+                self.smtc.lock().update_metadata(&track, false);
             }
-            self.smtc.lock().update_metadata(&track, true);
-            self.discord
-                .update_track(&track, true, initial_seek_secs.unwrap_or(0.0));
             return;
         }
 
@@ -2027,6 +2786,7 @@ impl AudioEngine {
         let old_buf = {
             let mut s = self.shared.lock();
             s.buffer_track_id = None;
+            s.buffer_gen = None;
             let old = s.buffer.take();
             self.atomics.is_playing.store(false, Ordering::Release);
             self.atomics.set_playhead(0.0);
@@ -2043,9 +2803,31 @@ impl AudioEngine {
         let track_for_meta = track.clone();
 
         self.rt.spawn(async move {
+            if !retry_delay.is_zero() {
+                let end = tokio::time::Instant::now() + retry_delay;
+                while tokio::time::Instant::now() < end {
+                    if cancel.load(Ordering::Acquire)
+                        || engine.load_generation.load(Ordering::Acquire) != expected_gen
+                    {
+                        return;
+                    }
+                    let step = end
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(50));
+                    tokio::time::sleep(step).await;
+                }
+            }
+            if cancel.load(Ordering::Acquire)
+                || engine.load_generation.load(Ordering::Acquire) != expected_gen
+            {
+                return;
+            }
             let local = track.is_local();
+            // Alternate transport preference on retries: attempt 1 prefers progressive MP3,
+            // attempt 2 tries fresh HLS so both CDNs/protocols get a clean shot.
+            let prefer_progressive = recover_attempt == 1;
             let start = crate::streamer::start_streaming_track_with_preference(
-                api, track, cancel.clone(), recovering,
+                api, track, cancel.clone(), prefer_progressive,
             );
             let result = if local {
                 start.await
@@ -2056,15 +2838,22 @@ impl AudioEngine {
             match result {
                 Ok(buf) => {
                     let current = engine.current_cancel.lock();
-                    if !current
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &cancel))
+                    if engine.load_generation.load(Ordering::Acquire) != expected_gen
+                        || !current
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &cancel))
                     {
                         buf.cancelled.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let start_secs = initial_seek_secs.unwrap_or(0.0);
-                    let start_frame = if start_secs > 0.5 {
+                    let start_secs = {
+                        let m = engine.meta.read();
+                        m.pending_restore_pos_secs
+                            .or(initial_seek_secs)
+                            .unwrap_or(0.0)
+                    }
+                    .max(0.0);
+                    let start_frame = if start_secs > 0.05 {
                         let f = (start_secs * buf.sample_rate as f64).round() as usize;
                         buf.request_seek_frame(f);
                         f as f64
@@ -2074,7 +2863,9 @@ impl AudioEngine {
                     let old_buf = {
                         let mut s = engine.shared.lock();
                         s.buffer_track_id = Some(track_for_meta.id);
+                        s.buffer_gen = Some(expected_gen);
                         let old = s.buffer.replace(buf);
+                        engine.atomics.active_load_gen.store(expected_gen, Ordering::Release);
                         engine.atomics.set_playhead(start_frame);
                         old
                     };
@@ -2084,92 +2875,155 @@ impl AudioEngine {
                     }
                     let playing = {
                         let mut m = engine.meta.write();
+                        m.pending_restore_pos_secs = None;
                         let playing = m.state != PlayState::Paused;
                         if playing {
                             m.state = PlayState::Playing;
                         }
                         m.error = None;
+                        m.clear_track_unavailable(track_for_meta.id);
                         playing
                     };
                     engine.atomics.is_playing.store(playing, Ordering::Release);
                     engine.smtc.lock().update_metadata(&track_for_meta, playing);
-                    engine
-                        .discord
-                        .update_track(&track_for_meta, playing, start_secs);
+                    engine.update_discord_track(&track_for_meta, playing, start_secs);
                 }
                 Err(e) => {
                     let err_str = e.to_string();
                     let diagnostic = format!("{e:#}");
                     let decision = {
                         let mut current = engine.current_cancel.lock();
-                        if !current
-                            .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, &cancel))
+                        if engine.load_generation.load(Ordering::Acquire) != expected_gen
+                            || !current
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &cancel))
                         {
                             return;
                         }
                         let mut m = engine.meta.write();
                         let dev_health = engine.device_watch_rx.borrow().health.clone();
+                        let is_transient = is_transient_stream_error(&diagnostic);
+                        let is_permanent =
+                            crate::queue::is_permanent_unavailable_error(&diagnostic);
                         let failure_kind = if matches!(
                             dev_health,
                             AudioDeviceHealth::NoOutputDevice | AudioDeviceHealth::StreamError(_)
                         ) {
                             crate::queue::RecoveryFailureKind::AudioDeviceUnavailable
+                        } else if is_transient {
+                            crate::queue::RecoveryFailureKind::NetworkDown
                         } else {
                             crate::queue::classify_playback_error(&diagnostic)
                         };
                         if let Some(eid) = m.queue_state.current_entry_id() {
                             m.failed_streak_entries.insert(eid);
                         }
-                        let has_next = m.queue_state.can_advance(m.personal_wave, m.repeat == RepeatMode::All);
                         let user_paused = m.state == PlayState::Paused;
-                        let action = crate::queue::decide_playback_recovery(
-                            crate::queue::RecoveryPolicyInput {
-                                failure_kind,
-                                already_retried_current: recovering
-                                    || m.tried_stream_recovery
-                                    || track_for_meta.is_local(),
-                                auto_skip_enabled: m.auto_skip_errors && !user_paused,
-                                consecutive_failures: m.consecutive_failures,
-                                queue_len: m.queue_state.len(),
-                                failed_unique_in_streak: m.failed_streak_entries.len(),
-                                has_next_track: has_next,
-                            },
-                        );
-                        match action {
-                            crate::queue::RecoveryAction::RetryCurrent if !user_paused => {
-                                m.tried_stream_recovery = true;
-                                m.state = PlayState::Loading;
-                                let retry_gen = current.clone();
-                                (Some((track_for_meta.clone(), initial_seek_secs, retry_gen)), false)
-                            }
-                            crate::queue::RecoveryAction::SkipNext => {
-                                current.take();
-                                m.consecutive_failures = m.consecutive_failures.saturating_add(1);
-                                m.tried_stream_recovery = false;
-                                (None, true)
-                            }
-                            crate::queue::RecoveryAction::PreservePositionAndStop { reason }
-                            | crate::queue::RecoveryAction::StopWithDiagnostics { reason } => {
-                                current.take();
-                                m.state = PlayState::Error;
-                                m.error = Some(format!("{reason} ({err_str})"));
-                                engine.atomics.buffering.store(false, Ordering::Release);
-                                (None, false)
-                            }
-                            crate::queue::RecoveryAction::RetryCurrent => {
-                                current.take();
-                                m.state = PlayState::Error;
-                                m.error = Some(err_str);
-                                engine.atomics.buffering.store(false, Ordering::Release);
-                                (None, false)
+                        let can_retry = !user_paused
+                            && !is_permanent
+                            && !track_for_meta.is_local()
+                            && m.stream_recovery_attempts < MAX_STREAM_RECOVERY_RETRIES
+                            && failure_kind
+                                != crate::queue::RecoveryFailureKind::AudioDeviceUnavailable;
+                        if can_retry {
+                            let next_attempt = m.stream_recovery_attempts + 1;
+                            m.stream_recovery_attempts = next_attempt;
+                            m.healthy_playback_ms = 0.0;
+                            m.state = PlayState::Loading;
+                            let retry_gen = current.clone();
+                            let delay = stream_recovery_backoff(next_attempt, is_transient);
+                            (
+                                Some((
+                                    track_for_meta.clone(),
+                                    initial_seek_secs,
+                                    retry_gen,
+                                    next_attempt,
+                                    delay,
+                                )),
+                                false,
+                            )
+                        } else {
+                            let has_next = m.queue_state.can_advance_available(
+                                m.personal_wave,
+                                m.repeat == RepeatMode::All,
+                                &m.unavailable_tracks,
+                            );
+                            let action = crate::queue::decide_playback_recovery(
+                                crate::queue::RecoveryPolicyInput {
+                                    failure_kind,
+                                    already_retried_current: true,
+                                    auto_skip_enabled: m.auto_skip_errors
+                                        && !user_paused
+                                        && !engine.jam_guest_locked.load(Ordering::Acquire),
+                                    consecutive_failures: m.consecutive_failures,
+                                    queue_len: m.queue_state.len(),
+                                    failed_unique_in_streak: m.failed_streak_entries.len(),
+                                    has_next_track: has_next,
+                                },
+                            );
+                            match action {
+                                crate::queue::RecoveryAction::SkipNext => {
+                                    current.take();
+                                    if failure_kind
+                                        == crate::queue::RecoveryFailureKind::SingleTrack
+                                    {
+                                        m.mark_track_unavailable(track_for_meta.id);
+                                    }
+                                    m.consecutive_failures =
+                                        m.consecutive_failures.saturating_add(1);
+                                    m.stream_recovery_attempts = 0;
+                                    m.healthy_playback_ms = 0.0;
+                                    (None, true)
+                                }
+                                crate::queue::RecoveryAction::PreservePositionAndStop {
+                                    reason,
+                                } => {
+                                    current.take();
+                                    m.state = PlayState::Error;
+                                    m.error = Some(format!("{reason} ({err_str})"));
+                                    engine.atomics.buffering.store(false, Ordering::Release);
+                                    (None, false)
+                                }
+                                crate::queue::RecoveryAction::StopWithDiagnostics { reason } => {
+                                    current.take();
+                                    if failure_kind
+                                        == crate::queue::RecoveryFailureKind::SingleTrack
+                                    {
+                                        m.mark_track_unavailable(track_for_meta.id);
+                                    }
+                                    m.state = PlayState::Error;
+                                    m.error = Some(format!("{reason} ({err_str})"));
+                                    engine.atomics.buffering.store(false, Ordering::Release);
+                                    (None, false)
+                                }
+                                crate::queue::RecoveryAction::RetryCurrent => {
+                                    current.take();
+                                    if failure_kind
+                                        == crate::queue::RecoveryFailureKind::SingleTrack
+                                    {
+                                        m.mark_track_unavailable(track_for_meta.id);
+                                    }
+                                    m.state = PlayState::Error;
+                                    m.error = Some(err_str);
+                                    engine.atomics.buffering.store(false, Ordering::Release);
+                                    (None, false)
+                                }
                             }
                         }
                     };
-                    if let Some((retry_track, seek_pos, retry_gen)) = decision.0 {
-                        engine.start_loading_track_with_preference(retry_track, seek_pos, retry_gen);
+                    if let Some((retry_track, seek_pos, retry_gen, next_attempt, delay)) =
+                        decision.0
+                    {
+                        engine.start_loading_track_for_gen_delayed(
+                            retry_track,
+                            seek_pos,
+                            expected_gen,
+                            retry_gen,
+                            next_attempt,
+                            delay,
+                        );
                     } else if decision.1 {
-                        engine.advance_next(None);
+                        engine.advance_next_skipping_unavailable();
                     }
                 }
             }
@@ -2178,26 +3032,40 @@ impl AudioEngine {
     }
 
     pub fn play(self: &Arc<Self>) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        self.play_inner();
+    }
+
+    /// Resumes playback strictly for authoritative Jam guest synchronization,
+    /// bypassing `jam_guest_locked`.
+    pub fn jam_remote_play(self: &Arc<Self>) {
+        self.play_inner();
+    }
+
+    fn play_inner(self: &Arc<Self>) {
         let current = self.current_cancel.lock();
         let buffer = self.shared.lock().buffer.clone();
         let has_buf = buffer.is_some();
         if let Some(buffer) = buffer.filter(|buf| buf.failure().is_some()) {
             let pos = self.atomics.playhead() / buffer.sample_rate as f64;
-            let Some(track) = self.current_track() else {
-                return;
-            };
-            {
+            let resume = {
                 let mut meta = self.meta.write();
+                let Some(track) = meta.queue_state.current_track().cloned() else {
+                    return;
+                };
                 meta.state = PlayState::Loading;
                 meta.error = None;
-            }
+                (track, self.bump_load_generation())
+            };
             drop(current);
-            self.start_loading_track(track, Some(pos));
+            self.start_loading_track_for_gen(resume.0, Some(pos), resume.1, None);
             return;
         }
         if has_buf {
             if self.meta.read().state == PlayState::Finished {
-                self.seek_seconds(0.0);
+                self.seek_seconds_inner(0.0);
             }
             self.atomics.is_playing.store(true, Ordering::Release);
             let pos = self
@@ -2210,32 +3078,46 @@ impl AudioEngine {
             self.meta.write().state = PlayState::Playing;
             self.smtc.lock().set_status(true);
             if let Some(tr) = self.current_track() {
-                self.discord.update_track(&tr, true, pos);
+                self.update_discord_track(&tr, true, pos);
             }
         } else {
             if current.is_some() {
                 self.meta.write().state = PlayState::Loading;
                 return;
             }
-            // Restored session after restart: load the saved track at the saved timestamp!
+            // Restored session after restart: load the saved track at the saved (or pre-play scrubbed) timestamp!
+            // Keep `pending_restore_pos_secs` set until the buffer is installed so snapshot() never flashes 0:00.
             let resume = {
                 let mut m = self.meta.write();
                 let tr = m.queue_state.current_track().cloned();
-                let pos = m.pending_restore_pos_secs.take();
-                if tr.is_some() {
+                let pos = m.pending_restore_pos_secs;
+                tr.map(|t| {
                     m.state = PlayState::Loading;
                     m.error = None;
-                }
-                tr.map(|t| (t, pos))
+                    (t, pos, self.bump_load_generation())
+                })
             };
-            if let Some((tr, pos)) = resume {
+            if let Some((tr, pos, load_gen)) = resume {
                 drop(current);
-                self.start_loading_track(tr, pos);
+                self.start_loading_track_for_gen(tr, pos, load_gen, None);
             }
         }
     }
 
     pub fn pause(&self) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        self.pause_inner();
+    }
+
+    /// Pauses playback strictly for authoritative Jam guest synchronization,
+    /// bypassing `jam_guest_locked`.
+    pub fn jam_remote_pause(&self) {
+        self.pause_inner();
+    }
+
+    fn pause_inner(&self) {
         let _current = self.current_cancel.lock();
         self.atomics.is_playing.store(false, Ordering::Release);
         {
@@ -2250,22 +3132,36 @@ impl AudioEngine {
     }
 
     pub fn toggle_play_pause(self: &Arc<Self>) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         if self.atomics.is_playing.load(Ordering::Relaxed)
             || self.meta.read().state == PlayState::Loading
         {
-            self.pause();
+            self.pause_inner();
         } else {
-            self.play();
+            self.play_inner();
         }
     }
 
     pub fn next_track(self: &Arc<Self>) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         self.advance_next(None);
     }
 
     fn advance_next(self: &Arc<Self>, mixed: Option<(u64, f64)>) {
+        self.advance_next_inner(mixed, false);
+    }
+
+    fn advance_next_skipping_unavailable(self: &Arc<Self>) {
+        self.advance_next_inner(None, true);
+    }
+
+    fn advance_next_inner(self: &Arc<Self>, mixed: Option<(u64, f64)>, skip_unavailable: bool) {
         // Gently downrank artists skipped early (< 15s) during manual skips inside My Wave.
-        if mixed.is_none() {
+        if mixed.is_none() && !skip_unavailable {
             let skipped_artist = {
                 let m = self.meta.read();
                 let pos = self
@@ -2297,38 +3193,53 @@ impl AudioEngine {
             self.refill_wave(Some(seed), false);
             return;
         }
-        let next_t = {
+        let next = {
             let mut m = self.meta.write();
             if m.queue_state.is_empty() {
                 return;
             }
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
             let personal_wave = m.personal_wave;
-            let Some(track) = m.queue_state.advance_next(personal_wave, seed) else {
+            let repeat_all = m.repeat == RepeatMode::All;
+            let picked = if skip_unavailable {
+                let unavail = Arc::clone(&m.unavailable_tracks);
+                m.queue_state
+                    .advance_next_skipping_unavailable(personal_wave, repeat_all, &unavail)
+            } else {
+                m.queue_state.advance_next(personal_wave, 0)
+            };
+            let Some(track) = picked else {
+                if skip_unavailable {
+                    self.atomics.is_playing.store(false, Ordering::Release);
+                    self.atomics.buffering.store(false, Ordering::Release);
+                    m.state = PlayState::Error;
+                    m.error = Some("Все доступные треки в очереди недоступны.".to_string());
+                } else {
+                    m.state = PlayState::Finished;
+                }
                 return;
             };
             m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
             m.pending_restore_pos_secs = None;
-            track
+            (track, self.bump_load_generation())
         };
         self.persist_session_now();
         let resume = mixed
-            .filter(|(id, _)| *id == next_t.id)
+            .filter(|(id, _)| *id == next.0.id)
             .map(|(_, seconds)| seconds);
-        self.start_loading_track(next_t, resume);
+        self.start_loading_track_for_gen(next.0, resume, next.1, None);
     }
 
     pub fn prev_track(self: &Arc<Self>) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let elapsed = self.snapshot().position_secs;
         if elapsed > 3.5 {
             self.seek_seconds(0.0);
             return;
         }
-        let prev_t = {
+        let (prev_t, load_gen) = {
             let mut m = self.meta.write();
             let Some(track) = m.queue_state.step_prev() else {
                 return;
@@ -2336,10 +3247,10 @@ impl AudioEngine {
             m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
             m.pending_restore_pos_secs = None;
-            track
+            (track, self.bump_load_generation())
         };
         self.persist_session_now();
-        self.start_loading_track(prev_t, None);
+        self.start_loading_track_for_gen(prev_t, None, load_gen, None);
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -2372,14 +3283,28 @@ impl AudioEngine {
     }
 
     pub fn toggle_shuffle(&self) {
-        let mut m = self.meta.write();
-        let next = !m.queue_state.shuffle;
-        m.queue_state.set_shuffle(next);
-        drop(m);
+        if self.is_jam_guest_locked() {
+            return;
+        }
+        {
+            let mut m = self.meta.write();
+            let next = !m.queue_state.shuffle;
+            m.queue_state.set_shuffle(next);
+        }
+        self.cancel_pending_prebuffer();
+        if let Some((_, old_b, old_c)) = self.prebuffer.lock().take() {
+            old_c.store(true, Ordering::Release);
+            old_b.cancelled.store(true, Ordering::Release);
+        }
+        self.shared.lock().mix_next = None;
         self.persist_session_now();
+        self.wake_ui();
     }
 
     pub fn cycle_repeat(&self) {
+        if self.is_jam_guest_locked() {
+            return;
+        }
         let mut m = self.meta.write();
         m.repeat = match m.repeat {
             RepeatMode::Off => RepeatMode::All,
@@ -2391,8 +3316,17 @@ impl AudioEngine {
     }
 
     pub fn update_dsp(&self, cfg: DspConfig) {
-        self.shared.lock().dsp_cfg = cfg;
+        let speed_changed = {
+            let mut shared = self.shared.lock();
+            let prev = clamp_speed(shared.dsp_cfg.speed);
+            let next = clamp_speed(cfg.speed);
+            shared.dsp_cfg = cfg;
+            (prev - next).abs() > 0.001
+        };
         self.atomics.dsp_dirty.store(true, Ordering::Release);
+        if speed_changed {
+            self.refresh_discord_activity();
+        }
     }
 
     pub fn dsp_config(&self) -> DspConfig {
@@ -2493,9 +3427,14 @@ impl AudioEngine {
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let m = self.meta.read();
+        let cur_track_id = m.queue_state.current_track().map(|t| t.id);
+        let cur_gen = self.load_generation.load(Ordering::Acquire);
         let s = self.shared.lock();
-        let (pos, dur, buf_frac, pcm_underruns, pcm_lock_misses, pcm_missing_pages, has_buf) =
-            if let Some(ref b) = s.buffer {
+        let buf_matches_current = s.buffer_track_id == cur_track_id && s.buffer_gen == Some(cur_gen);
+        let (raw_pos, dur, buf_frac, pcm_underruns, pcm_lock_misses, pcm_missing_pages, has_buf, cur_speed) =
+            if let Some(ref b) = s.buffer
+                && (buf_matches_current || m.state != PlayState::Loading)
+            {
                 (
                     self.atomics.playhead() / b.sample_rate as f64,
                     b.duration_secs(),
@@ -2504,6 +3443,7 @@ impl AudioEngine {
                     b.lock_misses.load(Ordering::Relaxed),
                     b.missing_pages.load(Ordering::Relaxed),
                     true,
+                    clamp_speed(s.dsp_cfg.speed),
                 )
             } else {
                 let expected = m
@@ -2519,26 +3459,33 @@ impl AudioEngine {
                     0,
                     0,
                     false,
+                    1.0,
                 )
             };
-        let sleep_rem = match m.sleep_mode {
-            SleepTimerMode::Countdown => m
-                .sleep_deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs()),
-            _ => None,
-        };
         let dsp = s.dsp_cfg.clone();
         let output_device = s.desired_device.clone();
         drop(s);
 
+        let is_seeking = self.atomics.seeking.load(Ordering::Acquire);
+        let is_buffering = self.atomics.buffering.load(Ordering::Acquire);
+        let output_latency_secs = if has_buf
+            && m.state == PlayState::Playing
+            && self.atomics.is_playing.load(Ordering::Relaxed)
+            && !is_seeking
+            && !is_buffering
+        {
+            (self.atomics.output_latency_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0)
+                .clamp(0.0, 0.35)
+                * cur_speed
+        } else {
+            0.0
+        };
+        let pos = (raw_pos - output_latency_secs).max(0.0);
+
         let dev_st = self.device_watch_rx.borrow().clone();
         let state = match m.state {
-            PlayState::Playing if self.atomics.seeking.load(Ordering::Acquire) => {
-                PlayState::Seeking
-            }
-            PlayState::Playing if self.atomics.buffering.load(Ordering::Acquire) => {
-                PlayState::Buffering
-            }
+            PlayState::Playing if is_seeking => PlayState::Seeking,
+            PlayState::Playing if is_buffering => PlayState::Buffering,
             state => state,
         };
         let playback_stage = match state {
@@ -2572,6 +3519,7 @@ impl AudioEngine {
             state,
             current_track: m.queue_state.current_track().cloned(),
             position_secs: pos,
+            output_latency_secs,
             duration_secs: dur,
             buffered_fraction: buf_frac,
             volume: self.atomics.volume(),
@@ -2581,13 +3529,17 @@ impl AudioEngine {
             queue: m.queue_state.tracks_arc(),
             queue_index: m.queue_state.current_index(),
             spectrum: self.atomics.read_spectrum(),
+            sub_bass_energy: self.atomics.read_sub_bass(),
+            kick_energy: self.atomics.read_kick_energy(),
+            mid_energy: self.atomics.read_mid_energy(),
+            high_energy: self.atomics.read_high_energy(),
+            rms_energy: self.atomics.read_rms_energy(),
             dsp,
             auto_radio: m.auto_radio,
             personal_wave: m.personal_wave,
             wave_loading: m.radio_loading && m.personal_wave,
             wave_filter: m.wave_filter,
-            sleep_mode: m.sleep_mode,
-            sleep_remaining_secs: sleep_rem,
+            unavailable_track_ids: Arc::clone(&m.unavailable_tracks),
             output_device,
             actual_output_device: dev_st.actual_device,
             output_is_fallback: dev_st.is_fallback,
@@ -2598,6 +3550,18 @@ impl AudioEngine {
             pcm_missing_pages,
             consecutive_errors: m.consecutive_failures,
             download_progress: self.download_prog.lock().clone(),
+            crossfade_progress: f32::from_bits(
+                self.atomics.crossfade_live_progress_bits.load(Ordering::Relaxed),
+            )
+            .clamp(0.0, 1.0),
+            crossfade_target_track_id: self
+                .atomics
+                .crossfade_live_target_id
+                .load(Ordering::Relaxed),
+            crossfade_secs: f32::from_bits(
+                self.atomics.crossfade_bits.load(Ordering::Relaxed),
+            )
+            .max(0.0),
             error: m.error.clone(),
         }
     }
@@ -2612,6 +3576,109 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
         + (-y0 + y2) * t
         + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
         + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+#[inline(always)]
+fn sample_mono_from_snap(snap: &crate::streamer::PcmPageSnapshot, idx: usize) -> Option<f32> {
+    let off = (idx % crate::streamer::CHUNK_FRAMES) * 2;
+    let c = snap.get(&(idx / crate::streamer::CHUNK_FRAMES))?;
+    (off + 1 < c.len()).then(|| 0.5 * (c[off] + c[off + 1]))
+}
+
+#[inline(always)]
+fn sample_cubic_from_snap(
+    snap: &crate::streamer::PcmPageSnapshot,
+    pos: f64,
+) -> Option<(f32, f32)> {
+    if pos < 0.0 || !pos.is_finite() {
+        return None;
+    }
+    let idx = pos.floor() as usize;
+    let frac = (pos - idx as f64) as f32;
+    let fetch = |f_idx: usize| -> Option<(f32, f32)> {
+        let off = (f_idx % crate::streamer::CHUNK_FRAMES) * 2;
+        let c = snap.get(&(f_idx / crate::streamer::CHUNK_FRAMES))?;
+        (off + 1 < c.len()).then(|| (c[off], c[off + 1]))
+    };
+    let p1 = fetch(idx)?;
+    let p2 = fetch(idx + 1).unwrap_or(p1);
+    let p0 = if idx > 0 {
+        fetch(idx - 1).unwrap_or(p1)
+    } else {
+        p1
+    };
+    let p3 = fetch(idx + 2).unwrap_or(p2);
+    Some((
+        catmull_rom(p0.0, p1.0, p2.0, p3.0, frac),
+        catmull_rom(p0.1, p1.1, p2.1, p3.1, frac),
+    ))
+}
+
+const MAX_STREAM_RECOVERY_RETRIES: u8 = 2;
+
+fn stream_recovery_backoff(attempt: u8, is_transient: bool) -> Duration {
+    if is_transient {
+        match attempt {
+            1 => Duration::from_millis(600),
+            _ => Duration::from_millis(1_500),
+        }
+    } else {
+        match attempt {
+            1 => Duration::from_millis(400),
+            _ => Duration::from_millis(1_000),
+        }
+    }
+}
+
+/// Detects transient network, CDN, rate-limit, and chunk-stall errors that should trigger
+/// short-backoff retries (preserving position) rather than skipping or blacklisting a track.
+fn is_transient_stream_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    if crate::queue::is_permanent_unavailable_error(&low) {
+        return false;
+    }
+    low.contains("transient")
+        || low.contains("таймаут")
+        || low.contains("превышено время")
+        || low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("dns")
+        || low.contains("прокси")
+        || low.contains("proxy")
+        || low.contains("connection reset")
+        || low.contains("connection refused")
+        || low.contains("connection aborted")
+        || low.contains("network is unreachable")
+        || low.contains("network (")
+        || low.contains("нет соединения")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
+        || low.contains("early eof")
+        || low.contains("rebuffer")
+        || low.contains("rate limit")
+        || low.contains("http 429")
+        || low.contains("429")
+        || low.contains("http 500")
+        || low.contains("http 502")
+        || low.contains("http 503")
+        || low.contains("http 504")
+        || low.contains("http 520")
+        || low.contains("http 521")
+        || low.contains("http 522")
+        || low.contains("http 523")
+        || low.contains("http 524")
+        || low.contains("empty segment body")
+        || low.contains("incomplete hls pcm")
+        || low.contains("decode_task")
+}
+
+#[inline]
+fn clamp_speed(speed: f32) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(0.50, 1.50) as f64
+    } else {
+        1.0
+    }
 }
 
 fn pick_output_device(desired_name: Option<&str>) -> Option<(cpal::Device, bool)> {
@@ -2694,9 +3761,15 @@ fn spawn_cpal_output_thread(
                 let fixed_buffer = default_buffer_device.as_deref() != Some(device_key.as_str());
                 let initial_cfg = shared.lock().dsp_cfg.clone();
                 let mut dsp = DspProcessor::new(out_sr, initial_cfg);
-                let mut cached_buf: Option<Arc<TrackAudioBuffer>> = shared.lock().buffer.clone();
+                let mut wsola = WsolaStretcher::new(out_sr);
+                let (mut cached_buf, mut cached_buf_gen, mut cached_buf_track_id) = {
+                    let s = shared.lock();
+                    (s.buffer.clone(), s.buffer_gen, s.buffer_track_id)
+                };
                 let mut mix_next: Option<(u64, Arc<TrackAudioBuffer>)> = None;
-                let mut current_speed: f64 = dsp.config.speed.clamp(0.55, 1.55) as f64;
+                let mut current_speed: f64 = clamp_speed(dsp.config.speed);
+                let mut preserve_pitch: bool = dsp.config.preserve_pitch;
+                let mut prev_use_wsola = preserve_pitch && (current_speed - 1.0).abs() > 0.01;
 
                 let stream_broken = Arc::new(AtomicBool::new(false));
                 let broken_cb = stream_broken.clone();
@@ -2710,20 +3783,31 @@ fn spawn_cpal_output_thread(
                 let callback_heartbeat = heartbeat.clone();
                 let mut silent_frames = 0usize;
                 let mut playback_generation = u64::MAX;
-                let mut output_gain = 0.0f32;
-                let gain_step = 1.0 / (out_sr as f32 * 0.012).max(1.0);
+                let mut micro_fade = 0.0f32;
+                let mut pause_fade = 0.0f32;
+                let mut smoothed_gain = 0.0f32;
+                let mut last_out_l = 0.0f32;
+                let mut last_out_r = 0.0f32;
+                let mut was_playing = false;
+                let micro_fade_step = 1.0 / (out_sr as f32 * 0.008).max(1.0);
                 let mut mixed_micros = 0u64;
-                let render = move |data: &mut [f32]| {
+                let mut smoothed_latency_us = 0.0_f64;
+                let render = move |data: &mut [f32], hw_latency_us: u64| {
                     callback_heartbeat.fetch_add(1, Ordering::Relaxed);
                     // Lock-free hot path: try_lock only when updating buffer pointer or DSP config!
                     let stamped = atomics_cb.playhead_frames_bits.load(Ordering::Acquire);
                     let generation = stamped >> 44;
                     if playback_generation != generation {
                         playback_generation = generation;
-                        output_gain = 0.0;
+                        micro_fade = 0.0;
+                        pause_fade = 0.0;
+                        last_out_l = 0.0;
+                        last_out_r = 0.0;
                         dsp.reset_state();
+                        wsola.reset();
                         silent_frames = 0;
                         mixed_micros = 0;
+                        smoothed_latency_us = 0.0;
                     }
                     if let Some(mut st) = shared_cb.try_lock() {
                         let need_swap = match (&cached_buf, &st.buffer) {
@@ -2733,8 +3817,15 @@ fn spawn_cpal_output_thread(
                         };
                         if need_swap && st.retired_buffer.is_none() {
                             let next = st.buffer.clone();
+                            cached_buf_gen = st.buffer_gen;
+                            cached_buf_track_id = st.buffer_track_id;
                             st.retired_buffer = std::mem::replace(&mut cached_buf, next);
                             dsp.reset_state();
+                            wsola.reset();
+                            micro_fade = 0.0;
+                            pause_fade = 0.0;
+                            last_out_l = 0.0;
+                            last_out_r = 0.0;
                         }
                         let next_changed = match (&mix_next, &st.mix_next) {
                             (Some((_, a)), Some((_, b))) => !Arc::ptr_eq(a, b),
@@ -2748,7 +3839,15 @@ fn spawn_cpal_output_thread(
                         }
                         if atomics_cb.dsp_dirty.swap(false, Ordering::AcqRel) {
                             let cfg = st.dsp_cfg.clone();
-                            current_speed = cfg.speed.clamp(0.55, 1.55) as f64;
+                            let next_speed = clamp_speed(cfg.speed);
+                            let next_preserve = cfg.preserve_pitch;
+                            let next_use_wsola = next_preserve && (next_speed - 1.0).abs() > 0.01;
+                            if next_preserve != preserve_pitch || next_use_wsola != prev_use_wsola {
+                                wsola.reset();
+                            }
+                            current_speed = next_speed;
+                            preserve_pitch = next_preserve;
+                            prev_use_wsola = next_use_wsola;
                             let eff_xfade = if cfg.sweet_fades {
                                 cfg.crossfade_secs.max(4.5)
                             } else {
@@ -2772,21 +3871,70 @@ fn spawn_cpal_output_thread(
 
                     let vol = atomics_cb.volume();
                     let muted = atomics_cb.muted.load(Ordering::Relaxed);
-                    let fade = atomics_cb.sleep_fade();
-                    let gain = if muted { 0.0 } else { vol * vol * fade };
+                    let gain = if muted { 0.0 } else { vol * vol };
 
                     let is_playing = atomics_cb.is_playing.load(Ordering::Relaxed);
                     if !is_playing || cached_buf.is_none() {
-                        data.fill(0.0);
+                        if was_playing {
+                            was_playing = false;
+                            micro_fade = 0.0;
+                        }
+                        if pause_fade > 1e-5 {
+                            for frame in data.chunks_mut(out_channels) {
+                                pause_fade = (pause_fade - micro_fade_step).max(0.0);
+                                let fl = last_out_l * pause_fade;
+                                let fr = last_out_r * pause_fade;
+                                if out_channels == 1 {
+                                    frame[0] = 0.5 * (fl + fr);
+                                } else {
+                                    frame[0] = fl;
+                                    frame[1] = fr;
+                                    for extra in &mut frame[2..] {
+                                        *extra = 0.0;
+                                    }
+                                }
+                            }
+                            if pause_fade <= 1e-5 {
+                                pause_fade = 0.0;
+                                last_out_l = 0.0;
+                                last_out_r = 0.0;
+                            }
+                        } else {
+                            data.fill(0.0);
+                        }
                         if spec_on {
                             for v in &mut dsp.spectrum {
                                 *v *= 0.86;
                             }
+                            dsp.sub_bass_energy *= 0.86;
+                            dsp.kick_energy *= 0.86;
+                            dsp.mid_energy *= 0.86;
+                            dsp.high_energy *= 0.86;
+                            dsp.rms_energy *= 0.86;
                             atomics_cb.write_spectrum(&dsp.spectrum);
+                            atomics_cb.write_sub_bass(dsp.sub_bass_energy);
+                            atomics_cb.write_kick_energy(dsp.kick_energy);
+                            atomics_cb.write_mid_energy(dsp.mid_energy);
+                            atomics_cb.write_high_energy(dsp.high_energy);
+                            atomics_cb.write_rms_energy(dsp.rms_energy);
                         }
+                        atomics_cb.output_latency_micros.store(0, Ordering::Relaxed);
                         return;
                     }
 
+                    if !was_playing {
+                        was_playing = true;
+                        micro_fade = 0.0;
+                        pause_fade = 1.0;
+                        smoothed_gain = gain;
+                    }
+
+                    let active_gen = atomics_cb.active_load_gen.load(Ordering::Acquire);
+                    // Stale deck guard: never render audio or emit EOF/TrackEnded for a previous track's buffer.
+                    if cached_buf_gen != Some(active_gen) {
+                        data.fill(0.0);
+                        return;
+                    }
                     let Some(ref buf_arc) = cached_buf else {
                         data.fill(0.0);
                         return;
@@ -2803,29 +3951,73 @@ fn spawn_cpal_output_thread(
                         .and_then(|(_, next)| next.try_snapshot_pages());
 
                     let in_sr = buf_arc.sample_rate as f64;
-                    let step = (in_sr / out_sr as f64) * current_speed;
+                    let pitch_step = in_sr / out_sr as f64;
+                    let step = pitch_step * current_speed;
+                    let use_wsola = preserve_pitch && (current_speed - 1.0).abs() > 0.01;
                     let fully_loaded = buf_arc.fully_loaded.load(Ordering::Acquire);
                     let known_total = buf_arc.total_frames();
                     let mut pos = AtomicAudioParams::position(stamped);
                     let mut finished_now = false;
+                    let mut live_xfade_prog = 0.0_f32;
+                    let mut live_xfade_target = 0u64;
 
                     let loop_a = f64::from_bits(atomics_cb.loop_a_bits.load(Ordering::Relaxed));
                     let loop_b = f64::from_bits(atomics_cb.loop_b_bits.load(Ordering::Relaxed));
                     let has_ab = loop_a.is_finite() && loop_b.is_finite() && loop_b > loop_a + 0.2;
-                    let xfade = if atomics_cb.sleep_end_of_track.load(Ordering::Acquire) {
-                        0.0
-                    } else {
-                        f32::from_bits(atomics_cb.crossfade_bits.load(Ordering::Relaxed)) as f64
-                    };
+                    let cb_load_gen = cached_buf_gen.unwrap_or(0);
+                    let cb_track_id = cached_buf_track_id.unwrap_or(0);
+                    let xfade = f32::from_bits(atomics_cb.crossfade_bits.load(Ordering::Relaxed)) as f64;
                     let skip_sil = atomics_cb.skip_silence.load(Ordering::Relaxed);
                     let mut rendered_frames = 0u64;
 
                     for frame in data.chunks_mut(out_channels) {
                         if has_ab && (pos / in_sr) >= loop_b {
                             pos = loop_a * in_sr;
+                            wsola.reset();
                         }
                         let idx = pos.floor() as usize;
-                        let (mut raw_l, mut raw_r) = if let Some(ref snap) = page_snap
+                        let (mut raw_l, mut raw_r) = if use_wsola {
+                            if let Some(ref snap) = page_snap
+                                && sample_mono_from_snap(snap, idx).is_some()
+                                && let Some((l, r)) = wsola.process_frame(
+                                    pos,
+                                    pitch_step,
+                                    known_total,
+                                    |p| sample_cubic_from_snap(snap, p),
+                                    |i| sample_mono_from_snap(snap, i),
+                                )
+                            {
+                                rendered_frames += 1;
+                                if skip_sil && l.abs() < 0.004 && r.abs() < 0.004 {
+                                    silent_frames += 1;
+                                    let pos_s = pos / in_sr;
+                                    if pos_s < 12.0 {
+                                        pos += step * 4.0;
+                                        wsola.reset();
+                                        (0.0, 0.0)
+                                    } else if fully_loaded
+                                        && known_total > 0
+                                        && ((known_total as f64 - pos) / in_sr) < 10.0
+                                        && silent_frames > (out_sr as usize / 2)
+                                    {
+                                        finished_now = true;
+                                        (0.0, 0.0)
+                                    } else {
+                                        pos += step;
+                                        (l, r)
+                                    }
+                                } else {
+                                    silent_frames = 0;
+                                    pos += step;
+                                    (l, r)
+                                }
+                            } else if fully_loaded && known_total > 0 && idx + 1 >= known_total {
+                                finished_now = true;
+                                (0.0, 0.0)
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        } else if let Some(ref snap) = page_snap
                             && let Some(win) = buf_arc.read_cubic_window_from(snap, idx)
                         {
                             rendered_frames += 1;
@@ -2867,17 +4059,43 @@ fn spawn_cpal_output_thread(
                             && xfade > 0.25
                             && !has_ab
                             && idx < known_total
-                            && let Some((_, next)) = mix_next.as_ref()
+                            && let Some((next_tid, next)) = mix_next.as_ref()
                             && !next.cancelled.load(Ordering::Acquire)
                             && let Some(ref n_snap) = next_page_snap
                         {
-                            let remaining = (known_total - idx) as f64 / in_sr;
+                            let smart_mix = atomics_cb.smart_mix.load(Ordering::Relaxed);
+                            let eff_end = if smart_mix {
+                                let out_ms = buf_arc.smart_mix_outro_ms.load(Ordering::Relaxed);
+                                if out_ms != u32::MAX && out_ms > 0 {
+                                    ((out_ms as f64 / 1000.0) * in_sr)
+                                        .round()
+                                        .min(known_total as f64) as usize
+                                } else {
+                                    known_total
+                                }
+                            } else {
+                                known_total
+                            };
+                            let next_intro_s = if smart_mix {
+                                let in_ms = next.smart_mix_intro_ms.load(Ordering::Relaxed);
+                                if in_ms != u32::MAX && in_ms > 0 {
+                                    (in_ms as f64) / 1000.0
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            };
+                            let end_secs = eff_end as f64 / in_sr;
+                            let next_avail_secs = (next.duration_secs() - next_intro_s).max(1.0);
                             let overlap = xfade
-                                .min(known_total as f64 / in_sr / 2.0)
-                                .min(next.duration_secs() / 2.0);
+                                .min(end_secs / 2.0)
+                                .min(next_avail_secs / 2.0);
+                            let remaining = (eff_end as f64 - idx as f64) / in_sr;
                             let begun = overlap - remaining;
                             if begun > 0.0 && (mixed_micros > 0 || begun < 0.1) {
-                                let next_pos = begun * f64::from(next.sample_rate);
+                                let next_secs = next_intro_s + begun;
+                                let next_pos = next_secs * f64::from(next.sample_rate);
                                 if let Some(window) =
                                     next.read_cubic_window_from(n_snap, next_pos as usize)
                                 {
@@ -2896,18 +4114,30 @@ fn spawn_cpal_output_thread(
                                         window[3].1,
                                         frac,
                                     );
-                                    let mix = crossfade_gains((begun / overlap) as f32);
+                                    let mix_p = (begun / overlap).clamp(0.0, 1.0) as f32;
+                                    let mix = crossfade_gains(mix_p);
+                                    live_xfade_prog = mix_p;
+                                    live_xfade_target = *next_tid;
                                     raw_l = raw_l * mix.0 + l * mix.1;
                                     raw_r = raw_r * mix.0 + r * mix.1;
-                                    mixed_micros = ((begun + current_speed / f64::from(out_sr))
+                                    mixed_micros = ((next_secs + current_speed / f64::from(out_sr))
                                         * 1_000_000.0)
                                         as u64;
+                                }
+                                if smart_mix && eff_end < known_total && begun >= overlap {
+                                    finished_now = true;
                                 }
                             }
                         }
 
-                        output_gain += (gain - output_gain).clamp(-gain_step, gain_step);
-                        let (fl, fr) = dsp.process_with_gain(raw_l, raw_r, output_gain);
+                        micro_fade = (micro_fade + micro_fade_step).min(1.0);
+                        pause_fade = 1.0;
+                        smoothed_gain +=
+                            (gain - smoothed_gain).clamp(-micro_fade_step, micro_fade_step);
+                        let (fl, fr) =
+                            dsp.process_with_gain(raw_l, raw_r, smoothed_gain * micro_fade);
+                        last_out_l = fl;
+                        last_out_r = fr;
 
                         if out_channels == 1 {
                             frame[0] = 0.5 * (fl + fr);
@@ -2918,6 +4148,10 @@ fn spawn_cpal_output_thread(
                                 *extra = 0.0;
                             }
                         }
+                    }
+
+                    if use_wsola {
+                        buf_arc.request_seek_frame(pos.floor().max(0.0) as usize);
                     }
 
                     // Retire both Arc page snapshots off the realtime thread without allocating.
@@ -2963,6 +4197,20 @@ fn spawn_cpal_output_thread(
                             .store(rendered_frames == 0 && !finished_now, Ordering::Release);
                         if rendered_frames > 0 {
                             atomics_cb.seeking.store(false, Ordering::Release);
+                            // Effective lead between callback-end playhead and acoustic output:
+                            // backend playback-minus-callback latency + half of the rendered block.
+                            let block_us = rendered_frames * 1_000_000 / u64::from(out_sr);
+                            let sample_lat_us =
+                                hw_latency_us.saturating_add(block_us / 2).min(350_000) as f64;
+                            if smoothed_latency_us <= 0.0 {
+                                smoothed_latency_us = sample_lat_us;
+                            } else {
+                                smoothed_latency_us += (sample_lat_us - smoothed_latency_us) * 0.2;
+                            }
+                            atomics_cb.output_latency_micros.store(
+                                smoothed_latency_us.round() as u64,
+                                Ordering::Relaxed,
+                            );
                         }
                         atomics_cb.rendered_micros.fetch_add(
                             rendered_frames * 1_000_000 / u64::from(out_sr),
@@ -2970,22 +4218,50 @@ fn spawn_cpal_output_thread(
                         );
                     }
                     if finished_now && advanced {
-                        atomics_cb.finished_mix_track.store(
-                            mix_next.as_ref().map_or(0, |(id, _)| *id),
-                            Ordering::Release,
-                        );
                         atomics_cb
-                            .finished_mix_micros
-                            .store(mixed_micros, Ordering::Release);
+                            .crossfade_live_progress_bits
+                            .store(0f32.to_bits(), Ordering::Relaxed);
                         atomics_cb
-                            .finished_playhead
-                            .store(updated, Ordering::Release);
-                        atomics_cb.wake_event_loop();
+                            .crossfade_live_target_id
+                            .store(0, Ordering::Relaxed);
+                        if cached_buf_gen == Some(atomics_cb.active_load_gen.load(Ordering::Acquire))
+                        {
+                            atomics_cb
+                                .finished_load_gen
+                                .store(cb_load_gen, Ordering::Release);
+                            atomics_cb
+                                .finished_track_id
+                                .store(cb_track_id, Ordering::Release);
+                            atomics_cb.finished_mix_track.store(
+                                mix_next.as_ref().map_or(0, |(id, _)| *id),
+                                Ordering::Release,
+                            );
+                            atomics_cb
+                                .finished_mix_micros
+                                .store(mixed_micros, Ordering::Release);
+                            atomics_cb
+                                .finished_playhead
+                                .store(updated, Ordering::Release);
+                            atomics_cb.wake_event_loop();
+                        }
+                    }
+                    if !finished_now && advanced {
+                        atomics_cb
+                            .crossfade_live_progress_bits
+                            .store(live_xfade_prog.to_bits(), Ordering::Relaxed);
+                        atomics_cb
+                            .crossfade_live_target_id
+                            .store(live_xfade_target, Ordering::Relaxed);
                     }
                     if !spec_on {
                         atomics_cb.clear_spectrum();
                     } else {
                         atomics_cb.write_spectrum(&dsp.spectrum);
+                        atomics_cb.write_sub_bass(dsp.sub_bass_energy);
+                        atomics_cb.write_kick_energy(dsp.kick_energy);
+                        atomics_cb.write_mid_energy(dsp.mid_energy);
+                        atomics_cb.write_high_energy(dsp.high_energy);
+                        atomics_cb.write_rms_energy(dsp.rms_energy);
                     }
                 };
                 let on_error = move |err| {
@@ -3003,7 +4279,7 @@ fn spawn_cpal_output_thread(
                         let mut render = render;
                         device.build_output_stream(
                             &cfg,
-                            move |data, _| render(data),
+                            move |data, info| render(data, callback_latency_us(info)),
                             on_error,
                             None,
                         )
@@ -3158,13 +4434,21 @@ fn spawn_cpal_output_thread(
 fn crossfade_gains(progress: f32) -> (f32, f32) {
     let theta = progress.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
     let (incoming, outgoing) = theta.sin_cos();
-    (outgoing, incoming)
+    (outgoing.clamp(0.0, 1.0), incoming.clamp(0.0, 1.0))
+}
+
+fn callback_latency_us(info: &cpal::OutputCallbackInfo) -> u64 {
+    let ts = info.timestamp();
+    ts.playback
+        .duration_since(&ts.callback)
+        .map(|d| (d.as_micros() as u64).min(350_000))
+        .unwrap_or(0)
 }
 
 fn converted_output<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    mut render: impl FnMut(&mut [f32]) + Send + 'static,
+    mut render: impl FnMut(&mut [f32], u64) + Send + 'static,
     on_error: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
@@ -3177,10 +4461,11 @@ where
     let mut scratch = vec![0.0; usize::from(config.channels) * frames];
     device.build_output_stream(
         config,
-        move |data: &mut [T], _| {
+        move |data: &mut [T], info| {
+            let hw_latency_us = callback_latency_us(info);
             for chunk in data.chunks_mut(scratch.len()) {
                 let rendered = &mut scratch[..chunk.len()];
-                render(rendered);
+                render(rendered, hw_latency_us);
                 for (out, sample) in chunk.iter_mut().zip(rendered) {
                     *out = T::from_sample(*sample);
                 }
@@ -3334,38 +4619,60 @@ fn hidden_window_background_loop_advances_once_and_handles_repeat_and_sleep() {
         local_path: Some(root.join(format!("missing_{id}.mp3")).to_string_lossy().into_owned()),
         ..Default::default()
     };
-    {
+    let expected_finish_gen = {
         let mut m = engine.meta.write();
         m.queue_state = crate::queue::QueueState::new(
             vec![make_track(1, "Track 1"), make_track(2, "Track 2")],
             1,
             true,
         );
+        // Fisher-Yates shuffle pins starting track (Track 2) at index 0, Track 1 at index 1.
+        assert_eq!(m.queue_state.current_index(), 0);
+        assert_eq!(m.queue_state.current_track().map(|t| t.id), Some(2));
         m.repeat = RepeatMode::Off;
         m.auto_radio = false;
         m.auto_skip_errors = false;
         m.state = PlayState::Playing;
-    }
+        engine.load_generation()
+    };
 
     // Wait briefly for the background event thread to register itself
     std::thread::sleep(Duration::from_millis(60));
 
     // Simulate CPAL signaling track finish while NO UI frames are ever rendered!
     let cur_bits = engine.atomics.playhead_frames_bits.load(Ordering::Acquire);
-    engine.atomics.finished_playhead.store(cur_bits, Ordering::Release);
+    engine
+        .atomics
+        .finished_load_gen
+        .store(expected_finish_gen, Ordering::Release);
+    engine
+        .atomics
+        .finished_playhead
+        .store(cur_bits, Ordering::Release);
     engine.atomics.wake_event_loop();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while (engine.meta.read().queue_state.current_index() == 1 || wakes.load(Ordering::SeqCst) == 0)
+    while (engine.meta.read().queue_state.current_index() == 0 || wakes.load(Ordering::SeqCst) == 0)
         && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Shuffle must advance from the last queue slot even with repeat disabled.
-    assert_eq!(engine.meta.read().queue_state.current_index(), 0);
-    assert!(wakes.load(Ordering::SeqCst) >= 1, "UI waker must be notified on background advance");
+    // Shuffle must advance from pinned index 0 (Track 2) to index 1 (Track 1) even with repeat disabled.
+    assert_eq!(engine.meta.read().queue_state.current_index(), 1);
+    assert_eq!(
+        engine.meta.read().queue_state.current_track().map(|t| t.id),
+        Some(1)
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "UI waker must be notified on background advance"
+    );
     std::thread::sleep(Duration::from_millis(160));
-    assert_eq!(engine.meta.read().queue_state.current_index(), 0, "must advance exactly once");
+    assert_eq!(
+        engine.meta.read().queue_state.current_index(),
+        1,
+        "must advance exactly once"
+    );
     assert!(!engine.meta.read().queue_state.has_unplayed_shuffle_track());
 
     // Verify enqueue_radio_batch preserves exact API order [10, 11, 12] and rejects stale generation
@@ -3382,34 +4689,11 @@ fn hidden_window_background_loop_advances_once_and_handles_repeat_and_sleep() {
         .iter()
         .map(|t| t.id)
         .collect();
-    assert_eq!(ids, vec![1, 10, 11, 12, 2]);
+    assert_eq!(ids, vec![2, 1, 10, 11, 12]);
     assert!(
         !engine.enqueue_radio_batch(gen_before + 99, vec![make_track(20, "Stale")]),
         "stale radio generation must be ignored"
     );
-
-    // Verify SleepTimerMode::EndOfTrack pauses cleanly into PlayState::Finished without advancing
-    {
-        let mut m = engine.meta.write();
-        let _ = m.queue_state.jump_to(0);
-        m.sleep_mode = SleepTimerMode::EndOfTrack;
-        m.state = PlayState::Playing;
-    }
-    let cur_bits2 = engine.atomics.playhead_frames_bits.load(Ordering::Acquire);
-    engine.atomics.finished_playhead.store(cur_bits2, Ordering::Release);
-    engine.atomics.wake_event_loop();
-    let deadline2 = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline2 {
-        let meta = engine.meta.read();
-        if meta.sleep_mode == SleepTimerMode::Off && meta.state == PlayState::Finished {
-            break;
-        }
-        drop(meta);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(engine.meta.read().sleep_mode, SleepTimerMode::Off);
-    assert_eq!(engine.meta.read().queue_state.current_index(), 0, "EndOfTrack sleep must not advance to next track");
-    assert_eq!(engine.meta.read().state, PlayState::Finished);
 
     // Stop background threads cleanly
     engine._audio_thread_alive.store(false, Ordering::Release);
@@ -3493,4 +4777,572 @@ fn stress_100_rapid_track_switches_clear_ab_loop_and_preserve_session() {
     engine.atomics.wake_event_loop();
     drop(engine);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn crossfade_gains_equal_power_conservation() {
+    let (out0, in0) = crossfade_gains(0.0);
+    assert!((out0 - 1.0).abs() < 1e-6 && in0.abs() < 1e-6);
+
+    let (out1, in1) = crossfade_gains(1.0);
+    assert!(out1.abs() < 1e-6 && (in1 - 1.0).abs() < 1e-6);
+
+    let (out_mid, in_mid) = crossfade_gains(0.5);
+    let half_sqrt = std::f32::consts::FRAC_1_SQRT_2;
+    assert!((out_mid - half_sqrt).abs() < 1e-6 && (in_mid - half_sqrt).abs() < 1e-6);
+
+    for step in 0..=100 {
+        let t = step as f32 / 100.0;
+        let (out_g, in_g) = crossfade_gains(t);
+        let energy = out_g * out_g + in_g * in_g;
+        assert!(
+            (energy - 1.0).abs() < 1e-5,
+            "t={t}: expected equal-power sum 1.0, got {energy}"
+        );
+        assert!((0.0..=1.0).contains(&out_g) && (0.0..=1.0).contains(&in_g));
+    }
+
+    // Out-of-range inputs clamp cleanly
+    assert_eq!(crossfade_gains(-0.5), (1.0, 0.0));
+    assert_eq!(crossfade_gains(1.5), (0.0, 1.0));
+}
+
+#[test]
+fn speed_clamp_matches_spec_and_guards_non_finite() {
+    assert_eq!(clamp_speed(0.1), 0.50);
+    assert_eq!(clamp_speed(0.50), 0.50);
+    assert_eq!(clamp_speed(0.85), 0.85_f32 as f64);
+    assert_eq!(clamp_speed(1.50), 1.50);
+    assert_eq!(clamp_speed(2.5), 1.50);
+    assert_eq!(clamp_speed(f32::NAN), 1.0);
+    assert_eq!(clamp_speed(f32::INFINITY), 1.0);
+}
+
+#[test]
+fn seek_clears_stale_mix_state_and_bumps_generation() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "rustsound-seek-mix-reset-{}-{tick}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let paths = rc_core::AppPaths {
+        db_path: root.join("rustsound.db"),
+        is_portable: true,
+        artwork_cache: root.join("art"),
+        waveform_cache: root.join("wave"),
+        audio_cache: root.join("audio"),
+        downloads_dir: root.join("downloads"),
+        themes_dir: root.join("themes"),
+        root: root.clone(),
+    };
+    let storage = rc_core::Storage::open_at(paths).unwrap();
+    let net = rc_net::NetClient::new(rc_net::NetConfig {
+        mode: rc_net::NetMode::Direct,
+        use_doh: false,
+        use_cf_edge_pool: false,
+        ..Default::default()
+    });
+    let api = SoundCloudApi::new(net, storage);
+    let engine = AudioEngine::new(rt.handle().clone(), api, DspConfig::default(), false);
+
+    let buf_cur = TrackAudioBuffer::new(48_000, 60.0).unwrap();
+    let buf_next = TrackAudioBuffer::new(48_000, 60.0).unwrap();
+    {
+        let mut s = engine.shared.lock();
+        s.buffer = Some(buf_cur);
+        s.buffer_track_id = Some(1);
+        s.mix_next = Some((2, buf_next));
+    }
+    engine.atomics.finished_mix_micros.store(123_456, Ordering::Release);
+    engine.atomics.finished_mix_track.store(2, Ordering::Release);
+    engine.atomics.finished_playhead.store(999, Ordering::Release);
+    let gen_before = engine.atomics.playhead_frames_bits.load(Ordering::Acquire) >> 44;
+
+    engine.seek_seconds(12.5);
+
+    assert!(engine.shared.lock().mix_next.is_none(), "seek must clear mix_next");
+    assert_eq!(engine.atomics.finished_mix_micros.load(Ordering::Acquire), 0);
+    assert_eq!(engine.atomics.finished_mix_track.load(Ordering::Acquire), 0);
+    assert_eq!(engine.atomics.finished_playhead.load(Ordering::Acquire), u64::MAX);
+    let gen_after = engine.atomics.playhead_frames_bits.load(Ordering::Acquire) >> 44;
+    assert_ne!(gen_before, gen_after, "seek must bump playback_generation for micro-fade/DSP reset");
+
+    engine._audio_thread_alive.store(false, Ordering::Release);
+    engine.atomics.wake_event_loop();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn setup_test_engine(prefix: &str) -> (tokio::runtime::Runtime, Arc<AudioEngine>, PathBuf) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tick = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-{prefix}-{}-{tick}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = rc_core::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let net = rc_net::NetClient::new(rc_net::NetConfig {
+            mode: rc_net::NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        let api = SoundCloudApi::new(net, storage);
+        let engine = AudioEngine::new(rt.handle().clone(), api, DspConfig::default(), false);
+        (rt, engine, root)
+    }
+
+    fn teardown_test_engine(engine: Arc<AudioEngine>, root: PathBuf) {
+        engine._audio_thread_alive.store(false, Ordering::Release);
+        engine.atomics.wake_event_loop();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_test_wav(path: &std::path::Path, sample_rate: u32, secs: f64) {
+        let frames = (sample_rate as f64 * secs).round() as usize;
+        let data_len = (frames * 4) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        let sample = (0.2_f32 * 32767.0) as i16;
+        for _ in 0..frames {
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn shuffle_snapshot_updates_immediately_and_unshuffle_restores_order() {
+        let (_rt, engine, root) = setup_test_engine("shuffle-snap");
+        let tracks: Vec<Track> = (1..=12)
+            .map(|id| Track {
+                id,
+                title: format!("T{id}"),
+                duration: 120_000,
+                local_path: Some(root.join(format!("none_{id}.mp3")).to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .collect();
+        let original_ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+        engine.meta.write().queue_state = crate::queue::QueueState::new(tracks, 3, false);
+
+        let before = engine.snapshot();
+        assert!(!before.shuffle);
+        assert_eq!(before.queue_index, 3);
+        assert_eq!(before.current_track.as_ref().map(|t| t.id), Some(4));
+
+        engine.toggle_shuffle();
+        let after = engine.snapshot();
+        assert!(after.shuffle);
+        assert_eq!(after.queue_index, 0, "current track must be pinned at index 0");
+        assert_eq!(after.current_track.as_ref().map(|t| t.id), Some(4));
+        let shuffled_ids: Vec<u64> = after.queue.iter().map(|t| t.id).collect();
+        assert_ne!(shuffled_ids, original_ids, "snapshot queue must immediately reflect shuffled order");
+
+        // Unshuffle restores original order while keeping current track selected.
+        engine.toggle_shuffle();
+        let restored = engine.snapshot();
+        assert!(!restored.shuffle);
+        let restored_ids: Vec<u64> = restored.queue.iter().map(|t| t.id).collect();
+        assert_eq!(restored_ids, original_ids);
+        assert_eq!(restored.current_track.as_ref().map(|t| t.id), Some(4));
+        assert_eq!(restored.queue_index, 3);
+
+        teardown_test_engine(engine, root);
+    }
+
+    #[test]
+    fn stale_load_generation_cannot_overwrite_newer_track() {
+        let (_rt, engine, root) = setup_test_engine("stale-gen");
+        let wav_a = root.join("track_a.wav");
+        let wav_b = root.join("track_b.wav");
+        write_test_wav(&wav_a, 8000, 0.25);
+        write_test_wav(&wav_b, 8000, 0.25);
+
+        let track_a = Track {
+            id: 101,
+            title: "Track A".into(),
+            duration: 1_000,
+            local_path: Some(wav_a.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let track_b = Track {
+            id: 202,
+            title: "Track B".into(),
+            duration: 1_000,
+            local_path: Some(wav_b.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let gen_old = engine.load_generation();
+        engine.play_queue(vec![track_a.clone(), track_b], 1);
+        let gen_new = engine.load_generation();
+        assert!(gen_new > gen_old, "play_queue must bump load_generation");
+
+        // Attempt to start stale load for Track A using the old generation token.
+        engine.start_loading_track_for_gen(track_a, None, gen_old, None);
+
+        // Wait for Track B to finish loading.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let s = engine.shared.lock();
+            if s.buffer_track_id == Some(202) && s.buffer_gen == Some(gen_new) {
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.current_track.as_ref().map(|t| t.id), Some(202));
+        assert_eq!(engine.shared.lock().buffer_track_id, Some(202));
+        assert_eq!(engine.shared.lock().buffer_gen, Some(gen_new));
+
+        // Verify a stale finished_playhead carrying the old generation CANNOT auto-advance Track B.
+        let cur_bits = engine.atomics.playhead_frames_bits.load(Ordering::Acquire);
+        engine.atomics.finished_load_gen.store(gen_old, Ordering::Release);
+        engine.atomics.finished_playhead.store(cur_bits, Ordering::Release);
+        engine.poll_events();
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), Some(202));
+
+        // Verify a stale finished_track_id carrying the CURRENT generation CANNOT auto-advance Track B.
+        engine.atomics.finished_load_gen.store(gen_new, Ordering::Release);
+        engine.atomics.finished_track_id.store(101, Ordering::Release);
+        engine.atomics.finished_playhead.store(cur_bits, Ordering::Release);
+        engine.poll_events();
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), Some(202));
+
+        teardown_test_engine(engine, root);
+    }
+
+    #[test]
+    fn transient_error_classifier_distinguishes_retriable_from_permanent() {
+        for err in [
+            "HLS: поток остановлен после повторов (transient segment[5]: HTTP 503)",
+            "segment[2]: HTTP 429 (rate limited)",
+            "segment[4]: HTTP 502",
+            "segment[1]: network (connection_reset)",
+            "segment[3]: empty segment body",
+            "Таймаут запуска трека. Проверь сеть и аудиовыход.",
+            "decode[6]: Incomplete HLS PCM batch",
+        ] {
+            assert!(is_transient_stream_error(err), "expected transient: {err}");
+        }
+        for err in [
+            "manifest: HTTP 404 (not found)",
+            "manifest: HTTP 403 (expired/forbidden)",
+            "geo-blocked in your region",
+            "Локальный аудиофайл не найден",
+            "Audio start failed: нет доступных потоков",
+        ] {
+            assert!(!is_transient_stream_error(err), "expected permanent/non-transient: {err}");
+        }
+    }
+
+    #[test]
+    fn unavailable_tracks_auto_skip_and_stop_without_infinite_loop() {
+        let (_rt, engine, root) = setup_test_engine("unavail-skip");
+        let good_wav = root.join("good.wav");
+        write_test_wav(&good_wav, 8000, 0.25);
+
+        let tracks = vec![
+            Track {
+                id: 1,
+                title: "Missing 1".into(),
+                duration: 1_000,
+                local_path: Some(root.join("missing_1.wav").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                title: "Missing 2".into(),
+                duration: 1_000,
+                local_path: Some(root.join("missing_2.wav").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            Track {
+                id: 3,
+                title: "Good Track".into(),
+                duration: 1_000,
+                local_path: Some(good_wav.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        ];
+
+        engine.play_queue(tracks, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.current_track.as_ref().map(|t| t.id) == Some(3)
+                && snap.state == PlayState::Playing
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.current_track.as_ref().map(|t| t.id), Some(3));
+        assert!(snap.is_track_unavailable(1), "track 1 must be marked unavailable");
+        assert!(snap.is_track_unavailable(2), "track 2 must be marked unavailable");
+        assert!(!snap.is_track_unavailable(3), "playable track 3 must NOT be unavailable");
+
+        // Now queue ONLY missing tracks with repeat=All -> must terminate cleanly in Error state.
+        let all_bad = vec![
+            Track {
+                id: 11,
+                title: "Bad 11".into(),
+                duration: 1_000,
+                local_path: Some(root.join("bad_11.wav").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            Track {
+                id: 12,
+                title: "Bad 12".into(),
+                duration: 1_000,
+                local_path: Some(root.join("bad_12.wav").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        ];
+        engine.meta.write().repeat = RepeatMode::All;
+        engine.play_queue(all_bad, 0);
+
+        let deadline2 = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline2 {
+            if engine.snapshot().state == PlayState::Error {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let end_snap = engine.snapshot();
+        assert_eq!(end_snap.state, PlayState::Error);
+        assert!(end_snap.is_track_unavailable(11));
+        assert!(end_snap.is_track_unavailable(12));
+
+        // Manual retry succeeds once the file exists -> clears unavailable flag!
+        write_test_wav(&root.join("bad_12.wav"), 8000, 0.25);
+        engine.retry_current_track();
+        let deadline3 = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline3 {
+            let s = engine.snapshot();
+            if s.state == PlayState::Playing && !s.is_track_unavailable(12) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let retry_snap = engine.snapshot();
+        assert_eq!(retry_snap.state, PlayState::Playing);
+        assert!(!retry_snap.is_track_unavailable(12), "manual retry success must clear unavailable flag");
+
+        teardown_test_engine(engine, root);
+    }
+
+    #[test]
+    fn jam_guest_lock_blocks_local_playback_and_allows_jam_sync() {
+        let (_rt, engine, root) = setup_test_engine("jam-guest-lock");
+        let wav_jam = root.join("jam_track.wav");
+        let wav_local = root.join("local_track.wav");
+        write_test_wav(&wav_jam, 8000, 1.0);
+        write_test_wav(&wav_local, 8000, 1.0);
+
+        let jam_track = Track {
+            id: 1001,
+            title: "Jam Track".into(),
+            duration: 1_000,
+            local_path: Some(wav_jam.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let local_track = Track {
+            id: 2002,
+            title: "Local Track".into(),
+            duration: 1_000,
+            local_path: Some(wav_local.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        engine.set_jam_guest_locked(true);
+        assert!(engine.is_jam_guest_locked());
+
+        // Local queue / track switching / wave must be ignored while guest-locked.
+        engine.play_queue(vec![local_track.clone()], 0);
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), None);
+        engine.play_single(local_track.clone());
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), None);
+        engine.play_at_offset(vec![local_track.clone()], 0, 0.25);
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), None);
+        engine.start_personal_wave(Some(local_track.id));
+        assert!(!engine.snapshot().personal_wave);
+
+        // Authoritative Jam sync load must succeed even while locked.
+        engine.load_track_for_jam(jam_track.clone(), 0.0, true);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let s = engine.snapshot();
+            if s.current_track.as_ref().map(|t| t.id) == Some(jam_track.id)
+                && s.state == PlayState::Playing
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let jam_snap = engine.snapshot();
+        assert_eq!(jam_snap.current_track.as_ref().map(|t| t.id), Some(jam_track.id));
+        assert_eq!(jam_snap.state, PlayState::Playing);
+
+        // Local play/pause/seek/next/prev/play_queue/enqueue must all be ignored over the Jam track.
+        engine.play_queue(vec![local_track.clone()], 0);
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), Some(jam_track.id));
+        engine.enqueue_next(local_track.clone());
+        assert_eq!(engine.snapshot().queue.len(), 1);
+        engine.pause();
+        assert_eq!(engine.snapshot().state, PlayState::Playing);
+        engine.toggle_play_pause();
+        assert_eq!(engine.snapshot().state, PlayState::Playing);
+        engine.seek_seconds(0.8);
+        assert!(engine.snapshot().position_secs < 0.7);
+        engine.next_track();
+        engine.prev_track();
+        assert_eq!(engine.snapshot().current_track.as_ref().map(|t| t.id), Some(jam_track.id));
+
+        // Remote Jam pause / play / seek and local volume/mute must still work.
+        engine.jam_remote_pause();
+        assert_eq!(engine.snapshot().state, PlayState::Paused);
+        engine.jam_remote_seek_seconds(0.5);
+        assert!((engine.snapshot().position_secs - 0.5).abs() < 0.15);
+        engine.jam_remote_play();
+        assert!(engine.snapshot().state.is_active());
+        assert_eq!(engine.meta.read().state, PlayState::Playing);
+        assert!(engine.atomics.is_playing.load(Ordering::Acquire));
+
+        engine.set_volume(0.35);
+        assert!((engine.snapshot().volume - 0.35).abs() < 0.01);
+        engine.toggle_mute();
+        assert!(engine.snapshot().muted);
+
+        teardown_test_engine(engine, root);
+    }
+
+    #[test]
+    fn restored_session_exposes_position_and_accepts_seek_before_play() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tick = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-restore-pos-{}-{tick}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = rc_core::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let tr = Track {
+            id: 777,
+            title: "Restored Track".to_string(),
+            duration: 180_000,
+            ..Default::default()
+        };
+        let session = PersistedSession {
+            volume: 0.72,
+            muted: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            queue: vec![tr.clone()],
+            queue_index: 0,
+            position_secs: 66.5,
+        };
+        storage.set_json("playback_session_v1", &session).unwrap();
+
+        let net = rc_net::NetClient::new(rc_net::NetConfig {
+            mode: rc_net::NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        let api = SoundCloudApi::new(net, storage);
+        let engine = AudioEngine::new(rt.handle().clone(), api, DspConfig::default(), false);
+
+        // Immediately on cold start (Paused, no buffer yet), snapshot must report saved pos & duration.
+        let s0 = engine.snapshot();
+        assert_eq!(s0.state, PlayState::Paused);
+        assert_eq!(s0.current_track.as_ref().map(|t| t.id), Some(777));
+        assert!((s0.position_secs - 66.5).abs() < 0.01, "expected 66.5, got {}", s0.position_secs);
+        assert!((s0.duration_secs - 180.0).abs() < 0.01, "expected 180.0, got {}", s0.duration_secs);
+
+        // Manual seek via fraction BEFORE Play must update snapshot and pending_restore_pos_secs.
+        engine.seek_fraction(0.5);
+        let s1 = engine.snapshot();
+        assert!((s1.position_secs - 90.0).abs() < 0.5, "expected ~90.0, got {}", s1.position_secs);
+        assert_eq!(engine.meta.read().pending_restore_pos_secs.map(|v| v.round()), Some(90.0));
+
+        // Direct seek_seconds BEFORE Play clamps safely to duration.
+        engine.seek_seconds(999.0);
+        let s2 = engine.snapshot();
+        assert!((s2.position_secs - 179.9).abs() < 0.2, "expected clamped ~179.9, got {}", s2.position_secs);
+
+        // Re-seeking back and ensuring persistence updates playback_session_v1.
+        engine.seek_seconds(42.0);
+        engine.flush_playback_storage();
+        let saved: PersistedSession = engine.api.storage().get_json("playback_session_v1").unwrap();
+        assert!((saved.position_secs - 42.0).abs() < 0.1, "expected saved 42.0, got {}", saved.position_secs);
+
+        teardown_test_engine(engine, root);
+    }
 }

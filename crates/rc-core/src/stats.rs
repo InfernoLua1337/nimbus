@@ -46,6 +46,44 @@ impl StatsPeriod {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaySource {
+    Nimbus,
+    SoundCloud,
+}
+
+impl PlaySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nimbus => "nimbus",
+            Self::SoundCloud => "soundcloud",
+        }
+    }
+}
+
+/// Raw listening event pulled from SoundCloud `/me/play-history/tracks`.
+/// Decoupled from local SQLite so it can be uploaded straight to a future Nimbus server DB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemotePlayEvent {
+    pub track: crate::Track,
+    /// Unix timestamp in seconds when SoundCloud recorded the play.
+    pub played_at: i64,
+}
+
+/// Canonical server-sync record for play history (`source` distinguishes exact Nimbus plays
+/// from SoundCloud web/mobile plays).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPlayRecord {
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub artwork_url: Option<String>,
+    pub started_at: i64,
+    pub listened_ms: u64,
+    pub source: PlaySource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayHistoryRow {
     pub track_id: u64,

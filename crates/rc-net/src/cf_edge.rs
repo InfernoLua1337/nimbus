@@ -205,7 +205,7 @@ impl CloudFrontEdgePool {
 
                 // Verify minimal HTTP response over TLS to detect post-handshake DPI resets/drops.
                 let probe_req = format!(
-                    "HEAD / HTTP/1.1\r\nHost: {sni}\r\nUser-Agent: Rustsound/{}\r\nConnection: close\r\n\r\n",
+                    "HEAD / HTTP/1.1\r\nHost: {sni}\r\nUser-Agent: Nimbus/{}\r\nConnection: close\r\n\r\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 tokio::time::timeout(

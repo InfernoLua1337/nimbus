@@ -78,6 +78,21 @@ pub struct MediaInfo {
     pub transcodings: Vec<Transcoding>,
 }
 
+/// Метаданные издателя/трека SoundCloud (`publisher_metadata`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PublisherMetadata {
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub writer_composer: Option<String>,
+    #[serde(default)]
+    pub album_title: Option<String>,
+    #[serde(default)]
+    pub release_title: Option<String>,
+    #[serde(default)]
+    pub contains_music: Option<bool>,
+}
+
 /// Трек SoundCloud.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Track {
@@ -110,7 +125,11 @@ pub struct Track {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub permalink: Option<String>,
+    #[serde(default)]
     pub permalink_url: Option<String>,
+    #[serde(default)]
+    pub publisher_metadata: Option<PublisherMetadata>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -131,21 +150,25 @@ impl Track {
         self.local_path.as_deref().is_some_and(|p| !p.is_empty())
     }
 
-    pub fn best_artwork_url(&self) -> Option<String> {
-        let base = self
-            .artwork_url
+    fn raw_artwork_url(&self) -> Option<&str> {
+        self.artwork_url
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.user.avatar_url.as_deref().filter(|s| !s.is_empty()))?;
+            .filter(|s| !s.is_empty() && !s.contains("default_avatar"))
+            .or_else(|| {
+                self.user
+                    .avatar_url
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.contains("default_avatar"))
+            })
+    }
+
+    pub fn best_artwork_url(&self) -> Option<String> {
+        let base = self.raw_artwork_url()?;
         Some(base.replace("-large.", "-t500x500."))
     }
 
     pub fn small_artwork_url(&self) -> Option<String> {
-        let base = self
-            .artwork_url
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.user.avatar_url.as_deref().filter(|s| !s.is_empty()))?;
+        let base = self.raw_artwork_url()?;
         Some(base.replace("-large.", "-t300x300."))
     }
 
@@ -303,11 +326,15 @@ pub struct Playlist {
     #[serde(default)]
     pub artwork_url: Option<String>,
     #[serde(default)]
+    pub calculated_artwork_url: Option<String>,
+    #[serde(default)]
     pub track_count: u64,
     #[serde(default)]
     pub duration: u64,
     #[serde(default)]
     pub is_album: bool,
+    #[serde(default)]
+    pub set_type: Option<String>,
     #[serde(default)]
     pub permalink_url: Option<String>,
     #[serde(default)]
@@ -315,18 +342,80 @@ pub struct Playlist {
 }
 
 impl Playlist {
-    pub fn best_artwork_url(&self) -> Option<String> {
-        let base = self
-            .artwork_url
+    /// True when SoundCloud marks this collection as an album, EP, single, or compilation.
+    #[inline]
+    pub fn is_album_or_release(&self) -> bool {
+        self.is_album
+            || matches!(
+                self.set_type
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("album" | "ep" | "single" | "compilation")
+            )
+    }
+
+    pub fn release_kind_ru(&self) -> &'static str {
+        match self
+            .set_type
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("ep") => "EP",
+            Some("single") => "Сингл",
+            Some("compilation") => "Сборник",
+            Some("album") => "Альбом",
+            _ if self.is_album => "Альбом",
+            _ => "Плейлист",
+        }
+    }
+
+    pub fn release_kind_en(&self) -> &'static str {
+        match self
+            .set_type
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("ep") => "EP",
+            Some("single") => "Single",
+            Some("compilation") => "Compilation",
+            Some("album") => "Album",
+            _ if self.is_album => "Album",
+            _ => "Playlist",
+        }
+    }
+    fn raw_artwork_url(&self) -> Option<&str> {
+        self.artwork_url
             .as_deref()
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.calculated_artwork_url
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| {
                 self.tracks.iter().find_map(|track| {
                     track.artwork_url.as_deref().filter(|url| !url.is_empty())
                 })
             })
-            .or_else(|| self.user.avatar_url.as_deref().filter(|s| !s.is_empty()))?;
+            .or_else(|| {
+                self.user
+                    .avatar_url
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.contains("default_avatar"))
+            })
+    }
+
+    pub fn best_artwork_url(&self) -> Option<String> {
+        let base = self.raw_artwork_url()?;
         Some(base.replace("-large.", "-t500x500."))
+    }
+
+    pub fn small_artwork_url(&self) -> Option<String> {
+        let base = self.raw_artwork_url()?;
+        Some(base.replace("-large.", "-t300x300."))
     }
 }
 
@@ -394,15 +483,17 @@ pub enum WaveMood {
     #[default]
     Any,
     Energetic,
+    Aggressive,
     Happy,
     Calm,
     Sad,
 }
 
 impl WaveMood {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Any,
         Self::Energetic,
+        Self::Aggressive,
         Self::Happy,
         Self::Calm,
         Self::Sad,
@@ -412,6 +503,7 @@ impl WaveMood {
         match self {
             Self::Any => "Любое",
             Self::Energetic => "Бодрое",
+            Self::Aggressive => "Агрессивное",
             Self::Happy => "Весёлое",
             Self::Calm => "Спокойное",
             Self::Sad => "Грустное",
@@ -422,6 +514,7 @@ impl WaveMood {
         match self {
             Self::Any => "Any",
             Self::Energetic => "Energetic",
+            Self::Aggressive => "Aggressive",
             Self::Happy => "Happy",
             Self::Calm => "Calm",
             Self::Sad => "Sad",
@@ -435,6 +528,13 @@ impl WaveMood {
                 "phonk", "drum", "dnb", "dubstep", "techno", "house", "edm", "trap", "hardstyle",
                 "hyperpop", "rock", "metal", "punk", "gym", "workout", "rave", "bass", "energy",
                 "electronic", "dance", "club", "fast", "bpm",
+            ],
+            Self::Aggressive => &[
+                "rage", "opium", "drill", "phonk", "hardstyle", "metal", "punk", "trap", "dnb",
+                "dubstep", "heavy", "bass", "distorted", "mosh", "banger", "aggressive", "angry",
+                "raw", "industrial", "gabber", "hardcore", "riddim", "tearout", "jumpstyle", "gym",
+                "workout", "рейдж", "фонк", "дрилл", "агресс", "хард", "метал", "драйв", "злой",
+                "жёстк", "жестк", "бас", "слэм", "мясо",
             ],
             Self::Happy => &[
                 "happy", "pop", "disco", "funk", "groove", "summer", "vibe", "party", "upbeat",
@@ -450,6 +550,16 @@ impl WaveMood {
                 "night", "blues", "ballad", "post-punk", "postpunk", "cry", "heartbreak", "slowed",
                 "reverb", "miss",
             ],
+        }
+    }
+
+    pub fn anti_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Aggressive | Self::Energetic => &[
+                "slowed", "reverb", "lofi", "lo-fi", "ambient", "chill", "acoustic", "piano",
+                "sleep", "study", "calm", "ballad", "sad", "спокойн", "грустн", "медляк",
+            ],
+            Self::Any | Self::Happy | Self::Calm | Self::Sad => &[],
         }
     }
 }
@@ -535,6 +645,23 @@ pub enum ResolvedEntity {
     Track(Track),
     Playlist(Playlist),
     User(UserProfile),
+}
+
+/// Тип недавней публичной активности друга в SoundCloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FriendActivityKind {
+    Like,
+    Repost,
+    Upload,
+}
+
+/// Запись ленты активности друга в SoundCloud (фолбэк для друзей не в Nimbus).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendActivityItem {
+    pub kind: FriendActivityKind,
+    pub track: Track,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 /// Социальный граф пользователя: взаимные друзья, подписки и подписчики.

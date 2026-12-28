@@ -19,7 +19,7 @@ use win_install::{
 
 include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
 const PAYLOAD_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
-const LOGO_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
+const LOGO_PNG: &[u8] = include_bytes!("../../rc-app/assets/logo_hd.png");
 
 const WIN_W: f32 = 500.0;
 const WIN_H: f32 = 410.0;
@@ -244,7 +244,7 @@ impl InstallerApp {
         let worker = self.worker.clone();
         *worker.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState {
             progress: 0.05,
-            status: "Удаление Rustsound...".to_string(),
+            status: "Удаление Nimbus...".to_string(),
             ..Default::default()
         };
         std::thread::spawn(move || {
@@ -391,7 +391,7 @@ impl InstallerApp {
             ui.add_space(14.0);
 
             ui.label(
-                egui::RichText::new("Rustsound")
+                egui::RichText::new("Nimbus")
                     .size(26.0)
                     .strong()
                     .color(TEXT_MAIN),
@@ -469,7 +469,7 @@ impl InstallerApp {
             ui.add_space(14.0);
 
             ui.label(
-                egui::RichText::new("Rustsound уже установлен")
+                egui::RichText::new("Nimbus уже установлен")
                     .size(23.0)
                     .strong()
                     .color(TEXT_MAIN),
@@ -644,7 +644,7 @@ impl InstallerApp {
             self.draw_hero_logo(ui, 60.0);
             ui.add_space(18.0);
             ui.label(
-                egui::RichText::new("Установка Rustsound…")
+                egui::RichText::new("Установка Nimbus…")
                     .size(20.0)
                     .strong()
                     .color(TEXT_MAIN),
@@ -687,7 +687,7 @@ impl InstallerApp {
                 glass_card(ui, CARD_W, |ui| {
                     ui.label(egui::RichText::new(e).size(12.0).color(TEXT_MAIN));
                     ui.label(self.opts.install_dir.display().to_string());
-                    ui.label("Проверьте доступ к папке и закройте RustSound перед повтором.");
+                    ui.label("Проверьте доступ к папке и закройте Nimbus перед повтором.");
                 });
                 ui.add_space(22.0);
                 if secondary_btn(ui, "← Назад", Vec2::new(140.0, 40.0)).clicked() {
@@ -713,7 +713,7 @@ impl InstallerApp {
 
                 ui.add_space(14.0);
                 ui.label(
-                    egui::RichText::new("Rustsound установлен")
+                    egui::RichText::new("Nimbus установлен")
                         .size(23.0)
                         .strong()
                         .color(TEXT_MAIN),
@@ -749,7 +749,7 @@ impl InstallerApp {
                 });
 
                 ui.add_space(18.0);
-                ui.checkbox(&mut self.launch_after, "Запустить Rustsound сейчас");
+                ui.checkbox(&mut self.launch_after, "Запустить Nimbus сейчас");
                 ui.add_space(16.0);
 
                 let btn_lbl = if self.launch_after {
@@ -775,7 +775,7 @@ impl InstallerApp {
             self.draw_hero_logo(ui, 56.0);
             ui.add_space(14.0);
             ui.label(
-                egui::RichText::new("Удаление Rustsound")
+                egui::RichText::new("Удаление Nimbus")
                     .size(22.0)
                     .strong()
                     .color(TEXT_MAIN),
@@ -872,7 +872,7 @@ impl InstallerApp {
             } else {
                 ui.add_space(102.0);
                 ui.label(
-                    egui::RichText::new("✓  Rustsound удалён")
+                    egui::RichText::new("✓  Nimbus удалён")
                         .size(22.0)
                         .strong()
                         .color(GREEN),
@@ -1040,24 +1040,24 @@ fn danger_solid_btn(ui: &mut Ui, text: &str, size: Vec2) -> egui::Response {
 fn native_message(text: &str, flags: u32) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
     let body: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = "Rustsound Setup".encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "Nimbus Setup".encode_utf16().chain(Some(0)).collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), flags) }
 }
 fn safe_setup(uninstall_mode: bool, args: &[String]) -> anyhow::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_OK, MB_YESNO};
     if uninstall_mode {
         let dir =
-            uninstall_target().ok_or_else(|| anyhow::anyhow!("Установка Rustsound не найдена"))?;
+            uninstall_target().ok_or_else(|| anyhow::anyhow!("Установка Nimbus не найдена"))?;
         if native_message(
             &format!(
-                "Удалить Rustsound из {}? Данные пользователя будут сохранены.",
+                "Удалить Nimbus из {}? Данные пользователя будут сохранены.",
                 dir.display()
             ),
             MB_YESNO | MB_ICONQUESTION,
         ) == IDYES
         {
             run_uninstall(&dir, false, |_, status| setup_log(status))?;
-            native_message("Rustsound удалён.", MB_OK);
+            native_message("Nimbus удалён.", MB_OK);
         }
     } else {
         let mut opts = InstallOptions::default_standard();
@@ -1079,7 +1079,7 @@ fn safe_setup(uninstall_mode: bool, args: &[String]) -> anyhow::Result<()> {
         }
         if native_message(
             &format!(
-                "Установить Rustsound {} в {}?\nИспользуется режим совместимости без GPU-интерфейса.",
+                "Установить Nimbus {} в {}?\nИспользуется режим совместимости без GPU-интерфейса.",
                 APP_VERSION,
                 opts.install_dir.display()
             ),
@@ -1134,7 +1134,7 @@ fn main() -> eframe::Result<()> {
 
     cleanup_stale_helpers();
     setup_log(&format!(
-        "[stage:init] Starting Rustsound Setup {APP_VERSION}; payload={HAS_PAYLOAD}; raw_size={PAYLOAD_RAW_SIZE}; args={:?}",
+        "[stage:init] Starting Nimbus Setup {APP_VERSION}; payload={HAS_PAYLOAD}; raw_size={PAYLOAD_RAW_SIZE}; args={:?}",
         args.iter().skip(1).collect::<Vec<_>>()
     ));
     std::panic::set_hook(Box::new(|info| {
@@ -1147,11 +1147,11 @@ fn main() -> eframe::Result<()> {
                 .iter()
                 .find_map(|arg| arg.strip_prefix("--dir="))
                 .map(PathBuf::from)
-                .ok_or_else(|| anyhow::anyhow!("Путь установленного Rustsound не передан"))?;
+                .ok_or_else(|| anyhow::anyhow!("Путь установленного Nimbus не передан"))?;
             let opts = win_install::existing_update_options(&dir)?;
             if native_message(
                 &format!(
-                    "Обновить Rustsound до {APP_VERSION} в {}?\n\nСначала полностью выйди из Rustsound через меню трея, затем нажми Да. Настройки и музыка сохраняются.",
+                    "Обновить Nimbus до {APP_VERSION} в {}?\n\nСначала полностью выйди из Nimbus через меню трея, затем нажми Да. Настройки и музыка сохраняются.",
                     dir.display()
                 ),
                 MB_YESNO | MB_ICONQUESTION,
@@ -1175,7 +1175,7 @@ fn main() -> eframe::Result<()> {
                     )
                 })?;
             native_message(
-                "Обновление установлено. Если новый Rustsound не запускается, используй Setup --restore-previous.",
+                "Обновление установлено. Если новый Nimbus не запускается, используй Setup --restore-previous.",
                 MB_OK,
             );
             Ok(())
@@ -1183,7 +1183,7 @@ fn main() -> eframe::Result<()> {
         if let Err(error) = result {
             setup_log(&format!("[stage:update_error] {error:#}"));
             native_message(
-                &format!("Не удалось обновить Rustsound: {error:#}"),
+                &format!("Не удалось обновить Nimbus: {error:#}"),
                 MB_OK | MB_ICONERROR,
             );
             std::process::exit(1);
@@ -1197,13 +1197,13 @@ fn main() -> eframe::Result<()> {
             .map(PathBuf::from)
             .or_else(uninstall_target);
         let result = dir
-            .ok_or_else(|| anyhow::anyhow!("Установка Rustsound не найдена"))
+            .ok_or_else(|| anyhow::anyhow!("Установка Nimbus не найдена"))
             .and_then(|dir| restore_setup_backup(&dir));
         match result {
             Ok(()) => {
-                setup_log("Restored previous Rustsound executable");
+                setup_log("Restored previous Nimbus executable");
                 if !silent {
-                    native_message("Восстановлен предыдущий EXE Rustsound.", MB_OK);
+                    native_message("Восстановлен предыдущий EXE Nimbus.", MB_OK);
                 }
             }
             Err(error) => {
@@ -1230,7 +1230,7 @@ fn main() -> eframe::Result<()> {
         if let Err(e) = safe_setup(uninstall_mode, &args) {
             setup_log(&format!("Safe setup: {e:#}"));
             native_message(
-                &format!("Ошибка установки: {e:#}\nЛог: %TEMP%\\Rustsound-Setup.log"),
+                &format!("Ошибка установки: {e:#}\nЛог: %TEMP%\\Nimbus-Setup.log"),
                 MB_OK | MB_ICONERROR,
             );
             std::process::exit(1);
@@ -1240,7 +1240,7 @@ fn main() -> eframe::Result<()> {
     if silent {
         if uninstall_mode {
             let Some(dir) = uninstall_target() else {
-                setup_log("Установка Rustsound не найдена");
+                setup_log("Установка Nimbus не найдена");
                 std::process::exit(1);
             };
             let rm_data = args.iter().any(|a| a == "--purge");
@@ -1297,9 +1297,9 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if uninstall_mode {
-            "Удаление Rustsound"
+            "Удаление Nimbus"
         } else {
-            "Установка Rustsound"
+            "Установка Nimbus"
         })
         .with_inner_size([WIN_W, WIN_H])
         .with_min_inner_size([WIN_W, WIN_H])
@@ -1332,7 +1332,7 @@ fn main() -> eframe::Result<()> {
     setup_log("[stage:gpu_init] Launching eframe/wgpu GUI window");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
-            "Rustsound Setup",
+            "Nimbus Setup",
             native_options,
             Box::new(move |cc| Ok(Box::new(InstallerApp::new(cc, uninstall_mode)))),
         )
@@ -1359,7 +1359,7 @@ fn main() -> eframe::Result<()> {
                 Err(error) => {
                     setup_log(&format!("Fallback launch failed: {error}"));
                     native_message(
-                        "Не удалось открыть режим совместимости. Журнал: %TEMP%\\Rustsound-Setup.log",
+                        "Не удалось открыть режим совместимости. Журнал: %TEMP%\\Nimbus-Setup.log",
                         MB_OK | MB_ICONERROR,
                     );
                 }

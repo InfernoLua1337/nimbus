@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Native pure-Rust GUI installer & uninstaller for Rustsound (zero external dependencies)"
+description = "Native pure-Rust GUI installer & uninstaller for Nimbus (zero external dependencies)"
 
 [[bin]]
 name = "Rustsound-Setup"

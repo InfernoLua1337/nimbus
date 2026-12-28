@@ -1,27 +1,36 @@
 use parking_lot::Mutex;
+use rc_ui_core::theme::adaptive_tint_rgb;
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, wake_ui};
 use std::ffi::c_void;
 use std::sync::{OnceLock, mpsc::Sender};
 
-#[cfg(not(has_tray_fonts))]
-const ONEST_REGULAR_TTF: &[u8] = &[];
-#[cfg(has_tray_fonts)]
-const ONEST_REGULAR_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-Regular.ttf");
-#[cfg(not(has_tray_fonts))]
-const ONEST_SEMIBOLD_TTF: &[u8] = &[];
-#[cfg(has_tray_fonts)]
-const ONEST_SEMIBOLD_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-SemiBold.ttf");
+// Reuse the single embedded Golos Text font bytes from rc-gpui when enabled (no duplicate ~257 KB).
+#[cfg(feature = "gpui-ui")]
+const GOLOS_REGULAR_TTF: &[u8] = rc_gpui::assets::GOLOS_REGULAR;
+#[cfg(feature = "gpui-ui")]
+const GOLOS_MEDIUM_TTF: &[u8] = rc_gpui::assets::GOLOS_MEDIUM;
+#[cfg(feature = "gpui-ui")]
+const GOLOS_SEMIBOLD_TTF: &[u8] = rc_gpui::assets::GOLOS_SEMIBOLD;
+#[cfg(feature = "gpui-ui")]
+const GOLOS_BOLD_TTF: &[u8] = rc_gpui::assets::GOLOS_BOLD;
+#[cfg(not(feature = "gpui-ui"))]
+const GOLOS_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/GolosText-Regular.ttf");
+#[cfg(not(feature = "gpui-ui"))]
+const GOLOS_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/GolosText-Medium.ttf");
+#[cfg(not(feature = "gpui-ui"))]
+const GOLOS_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/GolosText-SemiBold.ttf");
+#[cfg(not(feature = "gpui-ui"))]
+const GOLOS_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/GolosText-Bold.ttf");
 
-static ONEST_REGISTERED: OnceLock<bool> = OnceLock::new();
+static GOLOS_LOADED: OnceLock<bool> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemKind {
     Prev,
     PlayPause,
     Next,
-    Open,
     Like,
-    Mini,
+    Open,
     Quit,
 }
 
@@ -29,7 +38,7 @@ enum ItemKind {
 struct MenuItem {
     kind: ItemKind,
     cmd: TrayCommand,
-    rect: [i32; 4], // [left, top, right, bottom] inside layered bitmap
+    rect: [i32; 4],
     label: String,
     is_danger: bool,
 }
@@ -41,14 +50,20 @@ struct PopupState {
     pad_shadow: i32,
     card_rect: [i32; 4],
     header_rect: [i32; 4],
-    now_playing_rect: [i32; 4],
+    cover_rect: [i32; 4],
+    title_rect: [i32; 4],
+    artist_rect: [i32; 4],
+    time_rect: [i32; 4],
+    rail_rect: [i32; 4],
     sep_ys: Vec<i32>,
     items: Vec<MenuItem>,
+    hover_t: Vec<f32>,
     snapshot: TrayMenuSnapshot,
     hovered: Option<usize>,
     chosen: Option<TrayCommand>,
     closed: bool,
     opened_at: Option<std::time::Instant>,
+    last_tick: std::time::Instant,
     pixels: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -72,7 +87,6 @@ pub fn enable_win_dark_menus() {
             sz_csd_version: [u16; 128],
         }
         unsafe {
-            // Verify OS build >= 17763 (Win10 1809) before calling undocumented uxtheme ordinals 135/136.
             let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
             let h_nt = LoadLibraryExW(
                 ntdll.as_ptr(),
@@ -106,7 +120,6 @@ pub fn enable_win_dark_menus() {
             }
             if let Some(f) = GetProcAddress(hmod, 135usize as *const u8) {
                 let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-                // 1903+ (build >= 18362): 2 = ForceDark; 1809: 1 = AllowDarkModeForApp(TRUE)
                 let mode = if build >= 18362 { 2 } else { 1 };
                 let _ = set_mode(mode);
             }
@@ -119,9 +132,8 @@ pub fn enable_win_dark_menus() {
     });
 }
 
-fn ensure_onest_loaded() -> bool {
-    *ONEST_REGISTERED.get_or_init(|| {
-        if !cfg!(has_tray_fonts) { return false; }
+fn ensure_golos_loaded() -> bool {
+    *GOLOS_LOADED.get_or_init(|| {
         #[link(name = "gdi32")]
         unsafe extern "system" {
             fn AddFontMemResourceEx(
@@ -131,36 +143,46 @@ fn ensure_onest_loaded() -> bool {
                 pnumfonts: *mut u32,
             ) -> *mut c_void;
         }
-        let mut c1 = 0u32;
-        let mut c2 = 0u32;
         unsafe {
-            let h1 = AddFontMemResourceEx(
-                ONEST_REGULAR_TTF.as_ptr().cast(),
-                ONEST_REGULAR_TTF.len() as u32,
-                std::ptr::null_mut(),
-                &mut c1,
-            );
-            let h2 = AddFontMemResourceEx(
-                ONEST_SEMIBOLD_TTF.as_ptr().cast(),
-                ONEST_SEMIBOLD_TTF.len() as u32,
-                std::ptr::null_mut(),
-                &mut c2,
-            );
-            !h1.is_null() && !h2.is_null()
+            let mut ok = true;
+            for bytes in [
+                GOLOS_REGULAR_TTF,
+                GOLOS_MEDIUM_TTF,
+                GOLOS_SEMIBOLD_TTF,
+                GOLOS_BOLD_TTF,
+            ] {
+                let mut count = 0u32;
+                let h = AddFontMemResourceEx(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut count,
+                );
+                if h.is_null() {
+                    ok = false;
+                }
+            }
+            ok
         }
     })
+}
+
+fn format_time(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
 }
 
 fn hit_item(items: &[MenuItem], lparam: isize) -> Option<usize> {
     let x = lparam as i16 as i32;
     let y = (lparam >> 16) as i16 as i32;
-    items.iter().position(|it| {
-        x >= it.rect[0] && x < it.rect[2] && y >= it.rect[1] && y < it.rect[3]
-    })
+    items
+        .iter()
+        .position(|it| x >= it.rect[0] && x < it.rect[2] && y >= it.rect[1] && y < it.rect[3])
 }
 
-/// Shows a crisp per-pixel anti-aliased dark-glass tray popup (`WS_EX_LAYERED` + `UpdateLayeredWindow`)
-/// using embedded `Onest` typography, soft drop shadow, live track status, and supersampled icons.
+/// Shows a bespoke cover-reactive Liquid Glass Nimbus tray popup using embedded `Golos Text`
+/// typography, live rounded album cover, sleek progress rail, Floating Stage Deck transport row,
+/// smooth hover interpolation, and layered soft drop shadow.
 pub fn show_dark_tray_menu(
     tx: &Sender<TrayCommand>,
     wake_slot: &UiWakeSlot,
@@ -179,7 +201,7 @@ pub fn show_dark_tray_menu(
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    let _ = ensure_onest_loaded();
+    let _ = ensure_golos_loaded();
 
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
@@ -194,33 +216,45 @@ pub fn show_dark_tray_menu(
         let scale = dpi / 96.0;
         let px = |v: f32| (v * scale).round() as i32;
 
-        let pad_shadow = px(8.0);
-        let card_w = px(304.0);
-        let inner_pad = px(12.0);
+        let pad_shadow = px(14.0);
+        let card_w = px(316.0);
+        let inner_pad = px(14.0);
         let cx0 = pad_shadow;
         let cx1 = cx0 + card_w;
 
-        let mut y = pad_shadow + px(10.0);
-        let header_h = px(32.0);
+        let mut y = pad_shadow + px(13.0);
+
+        // Header: Nimbus logo + wordmark + live state badge
+        let header_h = px(26.0);
         let header_rect = [cx0 + inner_pad, y, cx1 - inner_pad, y + header_h];
-        y += header_h + px(6.0);
+        y += header_h + px(11.0);
 
-        let now_h = if snapshot.track_title.is_some() {
-            px(46.0)
-        } else {
-            px(24.0)
-        };
-        let now_playing_rect = [cx0 + inner_pad, y, cx1 - inner_pad, y + now_h];
-        y += now_h + px(8.0);
+        // Now Playing hero strip: 50×50 rounded cover + title/artist/timestamp
+        let cover_sz = px(50.0);
+        let cover_rect = [cx0 + inner_pad, y, cx0 + inner_pad + cover_sz, y + cover_sz];
+        let meta_x0 = cover_rect[2] + px(12.0);
+        let meta_x1 = cx1 - inner_pad;
+        let title_rect = [meta_x0, y + px(2.0), meta_x1, y + px(22.0)];
+        let artist_rect = [meta_x0, y + px(21.0), meta_x1, y + px(37.0)];
+        let time_rect = [meta_x0, y + px(36.0), meta_x1, y + px(50.0)];
+        y += cover_sz + px(11.0);
 
-        // 3 crisp icon-only transport buttons (Prev / Play-Pause / Next)
-        let trans_h = px(36.0);
-        let gap = px(8.0);
-        let trans_total_w = card_w - 2 * inner_pad;
-        let side_w = (trans_total_w - 2 * gap) * 30 / 100;
-        let mid_w = trans_total_w - 2 * gap - 2 * side_w;
+        // Sleek 3px progress rail directly beneath Now Playing strip
+        let rail_h = px(3.0);
+        let rail_rect = [cx0 + inner_pad, y, cx1 - inner_pad, y + rail_h];
+        y += rail_h + px(13.0);
+
+        // Floating Stage Deck transport row: [Prev] [PLAY/PAUSE] [Next] [Like]
+        let trans_h = px(38.0);
+        let gap = px(7.0);
         let tx0 = cx0 + inner_pad;
-        let mut items = Vec::with_capacity(7);
+        let avail = card_w - 2 * inner_pad - 3 * gap;
+        let side_w = (avail * 22) / 100;
+        let like_w = (avail * 22) / 100;
+        let play_w = avail - 2 * side_w - like_w;
+
+        let ru = snapshot.is_russian;
+        let mut items = Vec::with_capacity(6);
         items.push(MenuItem {
             kind: ItemKind::Prev,
             cmd: TrayCommand::PrevTrack,
@@ -231,69 +265,53 @@ pub fn show_dark_tray_menu(
         items.push(MenuItem {
             kind: ItemKind::PlayPause,
             cmd: TrayCommand::TogglePlayPause,
-            rect: [tx0 + side_w + gap, y, tx0 + side_w + gap + mid_w, y + trans_h],
+            rect: [tx0 + side_w + gap, y, tx0 + side_w + gap + play_w, y + trans_h],
             label: String::new(),
             is_danger: false,
         });
         items.push(MenuItem {
             kind: ItemKind::Next,
             cmd: TrayCommand::NextTrack,
-            rect: [tx0 + side_w + gap + mid_w + gap, y, cx1 - inner_pad, y + trans_h],
+            rect: [
+                tx0 + side_w + gap + play_w + gap,
+                y,
+                tx0 + side_w + gap + play_w + gap + side_w,
+                y + trans_h,
+            ],
             label: String::new(),
             is_danger: false,
         });
-        y += trans_h + px(10.0);
+        items.push(MenuItem {
+            kind: ItemKind::Like,
+            cmd: TrayCommand::LikeCurrentTrack,
+            rect: [cx1 - inner_pad - like_w, y, cx1 - inner_pad, y + trans_h],
+            label: String::new(),
+            is_danger: false,
+        });
+        y += trans_h + px(13.0);
 
-        let mut sep_ys = Vec::new();
-        sep_ys.push(y);
+        let sep_ys = vec![y];
         y += px(8.0);
 
-        let ru = snapshot.is_russian;
+        // Clean compact action rows: Open Nimbus + Quit
         let row_h = px(34.0);
-        let row_gap = px(2.0);
-        let row_x0 = cx0 + px(8.0);
-        let row_x1 = cx1 - px(8.0);
+        let row_gap = px(3.0);
+        let row_x0 = cx0 + px(9.0);
+        let row_x1 = cx1 - px(9.0);
 
-        let like_label = if snapshot.is_liked {
-            if ru { "Убрать лайк" } else { "Remove like" }
-        } else if ru {
-            "Лайк треку"
-        } else {
-            "Like track"
-        };
-        let action_rows = [
-            (
-                ItemKind::Open,
-                TrayCommand::ShowWindow,
-                if ru { "Открыть приложение" } else { "Open Nimbus" },
-                false,
-            ),
-            (ItemKind::Like, TrayCommand::LikeCurrentTrack, like_label, false),
-            (
-                ItemKind::Mini,
-                TrayCommand::ToggleMiniPlayer,
-                if ru {
-                    "Мини-плеер поверх окон"
-                } else {
-                    "Mini-player always on top"
-                },
-                false,
-            ),
-        ];
-        for (kind, cmd, label, is_danger) in action_rows {
-            items.push(MenuItem {
-                kind,
-                cmd,
-                rect: [row_x0, y, row_x1, y + row_h],
-                label: label.to_string(),
-                is_danger,
-            });
-            y += row_h + row_gap;
-        }
-
-        y += px(4.0);
-        sep_ys.push(y);
-        y += px(7.0);
+        items.push(MenuItem {
+            kind: ItemKind::Open,
+            cmd: TrayCommand::ShowWindow,
+            rect: [row_x0, y, row_x1, y + row_h],
+            label: if ru {
+                "Открыть Nimbus"
+            } else {
+                "Open Nimbus"
+            }
+            .to_string(),
+            is_danger: false,
+        });
+        y += row_h + row_gap;
 
         items.push(MenuItem {
             kind: ItemKind::Quit,
@@ -302,7 +320,7 @@ pub fn show_dark_tray_menu(
             label: if ru { "Выход" } else { "Quit" }.to_string(),
             is_danger: true,
         });
-        y += row_h + px(10.0);
+        y += row_h + px(11.0);
 
         let card_rect = [cx0, pad_shadow, cx1, y];
         let win_w = card_w + 2 * pad_shadow;
@@ -320,7 +338,7 @@ pub fn show_dark_tray_menu(
                 bottom: GetSystemMetrics(SM_CYSCREEN),
             }
         };
-        let margin = px(8.0);
+        let margin = px(10.0);
         let card_h = card_rect[3] - card_rect[1];
         let min_x = work.left + margin - pad_shadow;
         let max_x = (work.right - card_w - margin - pad_shadow).max(min_x);
@@ -335,6 +353,7 @@ pub fn show_dark_tray_menu(
         })
         .clamp(min_y, max_y);
 
+        let hover_t = vec![0.0_f32; items.len()];
         *POPUP_STATE.lock() = Some(PopupState {
             scale,
             win_w,
@@ -342,19 +361,25 @@ pub fn show_dark_tray_menu(
             pad_shadow,
             card_rect,
             header_rect,
-            now_playing_rect,
+            cover_rect,
+            title_rect,
+            artist_rect,
+            time_rect,
+            rail_rect,
             sep_ys,
             items,
+            hover_t,
             snapshot,
             hovered: None,
             chosen: None,
             closed: false,
             opened_at: Some(std::time::Instant::now()),
+            last_tick: std::time::Instant::now(),
             pixels: None,
         });
 
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls_name: Vec<u16> = "RustsoundLayeredTrayPopupV3\0".encode_utf16().collect();
+        let cls_name: Vec<u16> = "NimbusLiquidGlassTrayV4\0".encode_utf16().collect();
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(tray_popup_wnd_proc),
@@ -391,9 +416,7 @@ pub fn show_dark_tray_menu(
         render_and_present_layered(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        if POPUP_STATE.lock().as_ref().is_some_and(|s| s.opened_at.is_some()) {
-            windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, 1, 15, None);
-        }
+        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, 1, 14, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -439,16 +462,42 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                 }
                 0
             }
-            0x0113 if wparam == 1 => { // WM_TIMER
-                let frame = POPUP_STATE.lock().as_mut().and_then(|state| {
-                    let alpha = tray_alpha(state.opened_at);
-                    if alpha == 255 {
-                        state.opened_at = None;
-                        windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, 1);
+            0x0113 if wparam == 1 => {
+                // Smooth open fade + smooth per-button hover interpolation!
+                let mut need_repaint = false;
+                let mut just_alpha: Option<(i32, i32, std::sync::Arc<[u8]>, u8)> = None;
+                {
+                    if let Some(ref mut st) = *POPUP_STATE.lock() {
+                        let now = std::time::Instant::now();
+                        let dt = now.duration_since(st.last_tick).as_secs_f32().clamp(0.001, 0.05);
+                        st.last_tick = now;
+
+                        let k = 1.0 - (-dt / 0.042).exp();
+                        for (i, t) in st.hover_t.iter_mut().enumerate() {
+                            let target = if st.hovered == Some(i) { 1.0 } else { 0.0 };
+                            if (*t - target).abs() > 0.004 {
+                                *t += (target - *t) * k;
+                                if (*t - target).abs() <= 0.008 {
+                                    *t = target;
+                                }
+                                need_repaint = true;
+                            }
+                        }
+
+                        if st.opened_at.is_some() {
+                            let alpha = tray_alpha(st.opened_at);
+                            if alpha == 255 {
+                                st.opened_at = None;
+                            }
+                            if !need_repaint && let Some(ref px) = st.pixels {
+                                just_alpha = Some((st.win_w, st.win_h, px.clone(), alpha));
+                            }
+                        }
                     }
-                    Some((state.win_w, state.win_h, state.pixels.clone()?, alpha))
-                });
-                if let Some((w, h, pixels, alpha)) = frame {
+                }
+                if need_repaint {
+                    render_and_present_layered(hwnd);
+                } else if let Some((w, h, pixels, alpha)) = just_alpha {
                     present_layered(hwnd, w, h, &pixels, alpha);
                 }
                 0
@@ -500,7 +549,9 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                 0
             }
             WM_MOUSEMOVE => {
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent};
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                };
                 let mut event = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -508,29 +559,14 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                     dwHoverTime: 0,
                 };
                 TrackMouseEvent(&mut event);
-                let mut changed = false;
                 if let Some(ref mut st) = *POPUP_STATE.lock() {
-                    let hit = hit_item(&st.items, lparam);
-                    if st.hovered != hit {
-                        st.hovered = hit;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    render_and_present_layered(hwnd);
+                    st.hovered = hit_item(&st.items, lparam);
                 }
                 0
             }
             WM_MOUSELEAVE => {
-                let mut changed = false;
-                if let Some(ref mut st) = *POPUP_STATE.lock()
-                    && st.hovered.is_some()
-                {
+                if let Some(ref mut st) = *POPUP_STATE.lock() {
                     st.hovered = None;
-                    changed = true;
-                }
-                if changed {
-                    render_and_present_layered(hwnd);
                 }
                 0
             }
@@ -584,6 +620,23 @@ struct WinSize {
     cy: i32,
 }
 
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn lerp_rgba4(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    [
+        lerp_u8(a[0], b[0], t),
+        lerp_u8(a[1], b[1], t),
+        lerp_u8(a[2], b[2], t),
+        lerp_u8(a[3], b[3], t),
+    ]
+}
+
 struct Canvas {
     w: usize,
     h: usize,
@@ -623,9 +676,15 @@ impl Canvas {
         self.data[idx + 3] = (255.0 * sa + dst_a * inv).round().clamp(0.0, 255.0) as u8;
     }
 
-    fn fill_round_rect(&mut self, rect: [i32; 4], radius: f32, rgba: [u8; 4]) {
+    fn fill_round_rect_grad(
+        &mut self,
+        rect: [i32; 4],
+        radius: f32,
+        top_rgba: [u8; 4],
+        bot_rgba: [u8; 4],
+    ) {
         let [l, t, r, b] = rect;
-        if r <= l || b <= t || rgba[3] == 0 {
+        if r <= l || b <= t {
             return;
         }
         let cx = (l + r) as f32 * 0.5;
@@ -633,24 +692,107 @@ impl Canvas {
         let hw = (r - l) as f32 * 0.5;
         let hh = (b - t) as f32 * 0.5;
         let rad = radius.min(hw).min(hh).max(0.5);
-        let alpha_base = rgba[3] as f32 / 255.0;
+        let span_y = (b - t).max(1) as f32;
+        let span_x = (r - l).max(1) as f32;
 
         for y in (t - 1).max(0)..=(b + 1).min(self.h as i32 - 1) {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - (hh - rad);
+            let vy = ((py - t as f32) / span_y).clamp(0.0, 1.0);
             for x in (l - 1).max(0)..=(r + 1).min(self.w as i32 - 1) {
                 let px = x as f32 + 0.5;
                 let qx = (px - cx).abs() - (hw - rad);
                 let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - rad;
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    self.blend_px(x, y, rgba[0], rgba[1], rgba[2], cov * alpha_base);
+                    let vx = ((px - l as f32) / span_x).clamp(0.0, 1.0);
+                    let diag = (vy * 0.72 + vx * 0.28).clamp(0.0, 1.0);
+                    let c = lerp_rgba4(top_rgba, bot_rgba, diag);
+                    self.blend_px(x, y, c[0], c[1], c[2], cov * (c[3] as f32 / 255.0));
                 }
             }
         }
     }
 
-    fn stroke_round_rect_inside(&mut self, rect: [i32; 4], radius: f32, width: f32, rgba: [u8; 4]) {
+    fn fill_round_rect(&mut self, rect: [i32; 4], radius: f32, rgba: [u8; 4]) {
+        self.fill_round_rect_grad(rect, radius, rgba, rgba);
+    }
+
+    fn draw_rounded_cover(
+        &mut self,
+        rect: [i32; 4],
+        radius: f32,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+    ) {
+        let [l, t, r, b] = rect;
+        if r <= l || b <= t || src_w == 0 || src_h == 0 || rgba.len() < (src_w * src_h * 4) as usize
+        {
+            return;
+        }
+        let cx = (l + r) as f32 * 0.5;
+        let cy = (t + b) as f32 * 0.5;
+        let hw = (r - l) as f32 * 0.5;
+        let hh = (b - t) as f32 * 0.5;
+        let rad = radius.min(hw).min(hh).max(0.5);
+        let dw = (r - l).max(1) as f32;
+        let dh = (b - t).max(1) as f32;
+
+        for y in (t - 1).max(0)..=(b + 1).min(self.h as i32 - 1) {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - (hh - rad);
+            let v = (((py - t as f32) / dh) * (src_h as f32 - 1.0)).clamp(0.0, src_h as f32 - 1.0);
+            let y0 = v.floor() as u32;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = v - y0 as f32;
+            for x in (l - 1).max(0)..=(r + 1).min(self.w as i32 - 1) {
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - (hw - rad);
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - rad;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.002 {
+                    continue;
+                }
+                let u =
+                    (((px - l as f32) / dw) * (src_w as f32 - 1.0)).clamp(0.0, src_w as f32 - 1.0);
+                let x0 = u.floor() as u32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let fx = u - x0 as f32;
+
+                let sample = |sx: u32, sy: u32| -> [f32; 3] {
+                    let i = ((sy * src_w + sx) * 4) as usize;
+                    [rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32]
+                };
+                let c00 = sample(x0, y0);
+                let c10 = sample(x1, y0);
+                let c01 = sample(x0, y1);
+                let c11 = sample(x1, y1);
+                let r_v = (c00[0] * (1.0 - fx) + c10[0] * fx) * (1.0 - fy)
+                    + (c01[0] * (1.0 - fx) + c11[0] * fx) * fy;
+                let g_v = (c00[1] * (1.0 - fx) + c10[1] * fx) * (1.0 - fy)
+                    + (c01[1] * (1.0 - fx) + c11[1] * fx) * fy;
+                let b_v = (c00[2] * (1.0 - fx) + c10[2] * fx) * (1.0 - fy)
+                    + (c01[2] * (1.0 - fx) + c11[2] * fx) * fy;
+                self.blend_px(
+                    x,
+                    y,
+                    r_v.round().clamp(0.0, 255.0) as u8,
+                    g_v.round().clamp(0.0, 255.0) as u8,
+                    b_v.round().clamp(0.0, 255.0) as u8,
+                    cov,
+                );
+            }
+        }
+    }
+
+    fn stroke_round_rect_inside(
+        &mut self,
+        rect: [i32; 4],
+        radius: f32,
+        width: f32,
+        rgba: [u8; 4],
+    ) {
         let [l, t, r, b] = rect;
         if r <= l || b <= t || rgba[3] == 0 {
             return;
@@ -679,6 +821,20 @@ impl Canvas {
         }
     }
 
+    /// Crisp Liquid Glass top specular highlight running softly along the upper edge inside the card.
+    fn draw_top_specular(&mut self, rect: [i32; 4], radius: f32, rgb: [u8; 3], max_alpha: f32) {
+        let [l, t, r, b] = rect;
+        let cx = (l + r) as f32 * 0.5;
+        let hw = (r - l) as f32 * 0.5;
+        let hh = (b - t) as f32 * 0.5;
+        let rad = radius.min(hw).min(hh).max(0.5);
+        for x in (l + (rad * 0.45) as i32)..(r - (rad * 0.45) as i32) {
+            let u = ((x as f32 - cx).abs() / hw).clamp(0.0, 1.0);
+            let fade = (1.0 - u * u).powf(1.2);
+            self.blend_px(x, t + 1, rgb[0], rgb[1], rgb[2], max_alpha * fade);
+        }
+    }
+
     fn draw_soft_shadow(&mut self, rect: [i32; 4], radius: f32, spread: f32, max_alpha: f32) {
         let [l, t, r, b] = rect;
         let cx = (l + r) as f32 * 0.5;
@@ -696,8 +852,59 @@ impl Canvas {
                 let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - rad;
                 if dist > -2.0 && dist < spread {
                     let norm = (dist.max(0.0) / spread).clamp(0.0, 1.0);
-                    let falloff = (1.0 - norm).powf(2.3) * max_alpha;
+                    let falloff = (1.0 - norm).powf(2.4) * max_alpha;
                     self.blend_px(x, y, 0, 0, 0, falloff);
+                }
+            }
+        }
+    }
+
+    fn draw_radial_glow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        rgb: [u8; 3],
+        max_alpha: f32,
+        clip_rect: Option<([i32; 4], f32)>,
+    ) {
+        if max_alpha <= 0.001 {
+            return;
+        }
+        let r_i = radius.ceil() as i32;
+        let mut ix0 = (cx.floor() as i32 - r_i).max(0);
+        let mut iy0 = (cy.floor() as i32 - r_i).max(0);
+        let mut ix1 = (cx.ceil() as i32 + r_i).min(self.w as i32 - 1);
+        let mut iy1 = (cy.ceil() as i32 + r_i).min(self.h as i32 - 1);
+        if let Some(([cl, ct, cr, cb], _)) = clip_rect {
+            ix0 = ix0.max(cl);
+            iy0 = iy0.max(ct);
+            ix1 = ix1.min(cr);
+            iy1 = iy1.min(cb);
+        }
+        for y in iy0..=iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..=ix1 {
+                let px = x as f32 + 0.5;
+                let mut clip_cov = 1.0_f32;
+                if let Some(([cl, ct, cr, cb], rad)) = clip_rect {
+                    let rcx = (cl + cr) as f32 * 0.5;
+                    let rcy = (ct + cb) as f32 * 0.5;
+                    let hw = (cr - cl) as f32 * 0.5;
+                    let hh = (cb - ct) as f32 * 0.5;
+                    let rr = rad.min(hw).min(hh).max(0.5);
+                    let qx = (px - rcx).abs() - (hw - rr);
+                    let qy = (py - rcy).abs() - (hh - rr);
+                    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - rr;
+                    clip_cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if clip_cov <= 0.002 {
+                        continue;
+                    }
+                }
+                let d = ((px - cx).hypot(py - cy) / radius).clamp(0.0, 1.0);
+                if d < 1.0 {
+                    let a = (1.0 - d * d).powf(2.0) * max_alpha * clip_cov;
+                    self.blend_px(x, y, rgb[0], rgb[1], rgb[2], a);
                 }
             }
         }
@@ -710,54 +917,78 @@ impl Canvas {
         }
     }
 
-    fn draw_logo_white(&mut self, rect: [i32; 4], alpha: f32) {
+    fn draw_logo_colored(&mut self, rect: [i32; 4], rgb: [u8; 3], alpha: f32) {
         let w = (rect[2] - rect[0]).max(4) as f32;
         let h = (rect[3] - rect[1]).max(4) as f32;
         let sc = (w / 64.0).min(h / 44.0);
-        let ox = (rect[0] + rect[2]) as f32 * 0.5 - 32.0 * sc;
-        let oy = (rect[1] + rect[3]) as f32 * 0.5 - 22.0 * sc;
+        let ox = (rect[0] + rect[2]) as f32 * 0.5 - 32.2 * sc;
+        let oy = (rect[1] + rect[3]) as f32 * 0.5 - 23.5 * sc;
 
-        // SDF helper for crisp anti-aliased procedural Nimbus logo (matches assets/nimbus_logo.svg)
         let ix0 = (rect[0] - 2).max(0);
         let iy0 = (rect[1] - 2).max(0);
         let ix1 = (rect[2] + 2).min(self.w as i32 - 1);
         let iy1 = (rect[3] + 2).min(self.h as i32 - 1);
         let sd_circle = |px: f32, py: f32, cx: f32, cy: f32, r: f32| -> f32 {
-            ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt() - r
+            (px - cx).hypot(py - cy) - r
         };
-        let sd_rbox = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> f32 {
-            let hx = (x1 - x0) * 0.5;
-            let hy = (y1 - y0) * 0.5;
-            let qx = (px - (x0 + hx)).abs() - hx + r;
-            let qy = (py - (y0 + hy)).abs() - hy + r;
-            (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+        let smooth_min = |a: f32, b: f32, k: f32| -> f32 {
+            let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
+            b * (1.0 - h) + a * h - k * h * (1.0 - h)
         };
+        let sd_rbox = |px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32| -> f32 {
+            let qx = (px - cx).abs() - (hw - r);
+            let qy = (py - cy).abs() - (hh - r);
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        };
+
+        const HALO_SEGS: usize = 24;
+        let tilt = (-10.5_f32).to_radians();
+        let (ct, st) = (tilt.cos(), tilt.sin());
+        let mut halo_pts = [(0.0_f32, 0.0_f32, 0.0_f32); HALO_SEGS + 1];
+        for (i, slot) in halo_pts.iter_mut().enumerate() {
+            let t = i as f32 / HALO_SEGS as f32;
+            let ang = (196.0 + t * 140.0).to_radians();
+            let ex = 23.6 * ang.cos();
+            let ey = 8.8 * ang.sin();
+            let hx = 32.8 + ex * ct - ey * st;
+            let hy = 18.8 + ex * st + ey * ct;
+            let env = (std::f32::consts::PI * t).sin().powf(0.62);
+            let bias = 0.88 + 0.24 * t;
+            let hw = 0.62 + 1.85 * env * bias;
+            *slot = (hx, hy, hw);
+        }
 
         for iy in iy0..=iy1 {
             for ix in ix0..=ix1 {
                 let lx = (ix as f32 + 0.5 - ox) / sc;
                 let ly = (iy as f32 + 0.5 - oy) / sc;
-                let b1 = sd_rbox(lx, ly, 4.0, 23.0, 8.6, 36.0, 2.3);
-                let b2 = sd_rbox(lx, ly, 11.5, 16.0, 16.1, 36.0, 2.3);
-                let c_base = sd_rbox(lx, ly, 18.8, 18.0, 59.8, 36.0, 9.0);
-                let c1 = sd_circle(lx, ly, 28.5, 21.5, 11.2);
-                let c2 = sd_circle(lx, ly, 39.0, 16.2, 12.2);
-                let c3 = sd_circle(lx, ly, 50.2, 24.4, 10.6);
-                let dome = c_base.min(c1).min(c2).min(c3).max(ly - 36.0);
-                let a_bar1 = (0.5 - b1 * sc).clamp(0.0, 1.0) * 0.72;
-                let a_bar2 = (0.5 - b2 * sc).clamp(0.0, 1.0) * 0.88;
-                let a_dome = (0.5 - dome * sc).clamp(0.0, 1.0) * 0.98;
-                let cov = a_bar1.max(a_bar2).max(a_dome);
+                let d1 = sd_circle(lx, ly, 16.5, 32.0, 8.2);
+                let d2 = sd_circle(lx, ly, 33.8, 26.6, 11.4);
+                let d3 = sd_circle(lx, ly, 47.4, 31.6, 8.6);
+                let d_lobes = smooth_min(smooth_min(d1, d2, 1.6), d3, 1.6);
+                let d_base = sd_rbox(lx, ly, 31.95, 34.4, 15.45, 5.8, 1.0);
+                let d_cloud = d_lobes.min(d_base).max(ly - 40.2);
+
+                let mut d_halo = f32::MAX;
+                for i in 0..HALO_SEGS {
+                    let (ax, ay, ar) = halo_pts[i];
+                    let (bx, by, br) = halo_pts[i + 1];
+                    let bax = bx - ax;
+                    let bay = by - ay;
+                    let inv_l2 = 1.0 / (bax * bax + bay * bay).max(1e-6);
+                    let h = (((lx - ax) * bax + (ly - ay) * bay) * inv_l2).clamp(0.0, 1.0);
+                    let seg_d = (lx - (ax + bax * h)).hypot(ly - (ay + bay * h))
+                        - (ar + (br - ar) * h);
+                    if seg_d < d_halo {
+                        d_halo = seg_d;
+                    }
+                }
+
+                let a_cloud = (0.5 - d_cloud * sc).clamp(0.0, 1.0);
+                let a_halo = (0.5 - d_halo * sc).clamp(0.0, 1.0) * 0.94;
+                let cov = a_cloud.max(a_halo);
                 if cov > 0.004 {
-                    // Subtle negative-space wave notch inside the dome
-                    let wave_y = 26.2 - (((lx - 27.5) / 18.8) * std::f32::consts::TAU).sin() * 3.2;
-                    let in_wave = if (27.5..=46.3).contains(&lx) {
-                        (1.6 - (ly - wave_y).abs()).max(0.0) / 1.6
-                    } else {
-                        0.0
-                    };
-                    let fa = cov * (1.0 - in_wave * 0.42 * a_dome) * alpha;
-                    self.blend_px(ix, iy, 255, 255, 255, fa);
+                    self.blend_px(ix, iy, rgb[0], rgb[1], rgb[2], cov * alpha);
                 }
             }
         }
@@ -771,13 +1002,12 @@ impl Canvas {
         rgb: [u8; 3],
         kind: TrayIconShape,
     ) {
-        let half = (9.0 * scale).ceil() as i32;
+        let half = (9.5 * scale).ceil() as i32;
         let ix0 = (cx.floor() as i32 - half).max(0);
         let iy0 = (cy.floor() as i32 - half).max(0);
         let ix1 = (cx.ceil() as i32 + half).min(self.w as i32 - 1);
         let iy1 = (cy.ceil() as i32 + half).min(self.h as i32 - 1);
 
-        // 4x4 stratified supersampling for crisp anti-aliased vector geometry at any DPI
         const OFF: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
         for y in iy0..=iy1 {
             for x in ix0..=ix1 {
@@ -792,8 +1022,7 @@ impl Canvas {
                     }
                 }
                 if hits > 0 {
-                    let cov = hits as f32 / 16.0;
-                    self.blend_px(x, y, rgb[0], rgb[1], rgb[2], cov);
+                    self.blend_px(x, y, rgb[0], rgb[1], rgb[2], hits as f32 / 16.0);
                 }
             }
         }
@@ -809,8 +1038,8 @@ enum TrayIconShape {
     Open,
     HeartOutline,
     HeartFilled,
-    Mini,
     Quit,
+    MusicNote,
 }
 
 #[inline]
@@ -832,75 +1061,82 @@ fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f3
 }
 
 #[inline]
+fn dot2(x: f32, y: f32) -> f32 {
+    x * x + y * y
+}
+
+/// Exact Euclidean heart SDF (Inigo Quilez formula) so outline & filled hearts are razor-sharp.
+#[inline]
 fn heart_sdf(x: f32, y: f32) -> f32 {
-    // Classic smooth heart implicit equation scaled to ~11x10 logical box
-    let nx = x / 4.8;
-    let ny = -(y - 0.5) / 4.8;
-    let v = nx * nx + ny * ny - 1.0;
-    v * v * v - nx * nx * ny * ny * ny
+    let px = (x / 8.4).abs();
+    let py = -(y - 4.6) / 8.4;
+    if py + px > 1.0 {
+        return (dot2(px - 0.25, py - 0.75).sqrt() - std::f32::consts::SQRT_2 * 0.25) * 8.4;
+    }
+    let m = 0.5 * (px + py).max(0.0);
+    let d1 = dot2(px, py - 1.0);
+    let d2 = dot2(px - m, py - m);
+    let sign = if px - py < 0.0 { -1.0 } else { 1.0 };
+    d1.min(d2).sqrt() * sign * 8.4
 }
 
 #[inline]
 fn sample_icon_shape(x: f32, y: f32, kind: TrayIconShape) -> bool {
     match kind {
         TrayIconShape::Prev => {
-            let bar = (-5.6..=-3.8).contains(&x) && (-4.6..=4.6).contains(&y);
-            let tri = point_in_triangle(x, y, (-2.6, 0.0), (5.0, -4.6), (5.0, 4.6));
+            let bar = (-5.5..=-3.8).contains(&x) && (-4.6..=4.6).contains(&y);
+            let tri = point_in_triangle(x, y, (-2.5, 0.0), (4.8, -4.6), (4.8, 4.6));
             bar || tri
         }
         TrayIconShape::Next => {
-            let bar = (3.8..=5.6).contains(&x) && (-4.6..=4.6).contains(&y);
-            let tri = point_in_triangle(x, y, (2.6, 0.0), (-5.0, -4.6), (-5.0, 4.6));
+            let bar = (3.8..=5.5).contains(&x) && (-4.6..=4.6).contains(&y);
+            let tri = point_in_triangle(x, y, (2.5, 0.0), (-4.8, -4.6), (-4.8, 4.6));
             bar || tri
         }
-        TrayIconShape::Play => point_in_triangle(x, y, (-3.6, -5.2), (5.2, 0.0), (-3.6, 5.2)),
+        TrayIconShape::Play => point_in_triangle(x, y, (-3.4, -5.2), (5.2, 0.0), (-3.4, 5.2)),
         TrayIconShape::Pause => {
-            let left = (-4.2..=-1.5).contains(&x) && (-4.8..=4.8).contains(&y);
-            let right = (1.5..=4.2).contains(&x) && (-4.8..=4.8).contains(&y);
+            let left = (-4.0..=-1.35).contains(&x) && (-4.8..=4.8).contains(&y);
+            let right = (1.35..=4.0).contains(&x) && (-4.8..=4.8).contains(&y);
             left || right
         }
         TrayIconShape::Open => {
             let r = 0.85;
-            dist_segment(x, y, -4.2, 4.2, 4.0, -4.0) <= r
-                || dist_segment(x, y, -0.5, -4.0, 4.0, -4.0) <= r
-                || dist_segment(x, y, 4.0, -4.0, 4.0, 0.5) <= r
+            dist_segment(x, y, -4.0, 4.0, 3.9, -3.9) <= r
+                || dist_segment(x, y, -0.4, -3.9, 3.9, -3.9) <= r
+                || dist_segment(x, y, 3.9, -3.9, 3.9, 0.4) <= r
         }
         TrayIconShape::HeartFilled => heart_sdf(x, y) <= 0.0,
-        TrayIconShape::HeartOutline => {
-            let d = heart_sdf(x, y);
-            (-0.38..=0.06).contains(&d)
-        }
-        TrayIconShape::Mini => {
-            let r = 0.72;
-            let frame = dist_segment(x, y, -5.8, -4.2, 5.8, -4.2) <= r
-                || dist_segment(x, y, 5.8, -4.2, 5.8, 4.2) <= r
-                || dist_segment(x, y, 5.8, 4.2, -5.8, 4.2) <= r
-                || dist_segment(x, y, -5.8, 4.2, -5.8, -4.2) <= r;
-            let pip = (0.2..=4.6).contains(&x) && (0.0..=3.2).contains(&y);
-            frame || pip
-        }
+        TrayIconShape::HeartOutline => heart_sdf(x, y).abs() <= 0.68,
         TrayIconShape::Quit => {
-            let r = 0.85;
-            dist_segment(x, y, -4.0, -4.0, 4.0, 4.0) <= r
-                || dist_segment(x, y, 4.0, -4.0, -4.0, 4.0) <= r
+            let r = 0.82;
+            dist_segment(x, y, -3.8, -3.8, 3.8, 3.8) <= r
+                || dist_segment(x, y, 3.8, -3.8, -3.8, 3.8) <= r
+        }
+        TrayIconShape::MusicNote => {
+            let head1 = (x + 2.4).hypot(y - 3.6) <= 2.2;
+            let head2 = (x - 3.2).hypot(y - 2.6) <= 2.2;
+            let stem1 = dist_segment(x, y, -0.5, 3.4, -0.5, -4.2) <= 0.85;
+            let stem2 = dist_segment(x, y, 5.1, 2.4, 5.1, -5.2) <= 0.85;
+            let beam = dist_segment(x, y, -0.5, -4.0, 5.1, -5.0) <= 1.25;
+            head1 || head2 || stem1 || stem2 || beam
         }
     }
 }
 
-unsafe fn draw_antialiased_text(
+unsafe fn draw_golos_text(
     canvas: &mut Canvas,
     rect: [i32; 4],
     text: &str,
     size_px: f32,
-    semibold: bool,
+    weight: i32,
     rgb: [u8; 3],
     right_align: bool,
 ) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateFontW, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD,
-        SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, SelectObject, SetBkColor,
+        SetBkMode, SetTextColor, TRANSPARENT,
     };
 
     #[link(name = "gdi32")]
@@ -930,10 +1166,10 @@ unsafe fn draw_antialiased_text(
             header: BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 bi_width: tw,
-                bi_height: -th, // top-down
+                bi_height: -th,
                 bi_planes: 1,
                 bi_bit_count: 32,
-                bi_compression: 0, // BI_RGB
+                bi_compression: 0,
                 bi_size_image: 0,
                 bi_xpels_per_meter: 0,
                 bi_ypels_per_meter: 0,
@@ -943,14 +1179,7 @@ unsafe fn draw_antialiased_text(
             colors: [0],
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            0,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
+        let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
         if dib.is_null() || bits.is_null() {
             let _ = DeleteDC(mem_dc);
             return;
@@ -959,25 +1188,37 @@ unsafe fn draw_antialiased_text(
         let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (tw * th * 4) as usize);
         slice.fill(0);
 
-        let face_name = "Segoe UI\0";
-        let face: Vec<u16> = face_name.encode_utf16().collect();
+        // GDI `CreateFontW` resolves by legacy TTF `nameID=1` (NOT typographic `nameID=16`)!
+        // Match the exact static font face names embedded in GolosText-*.ttf so Medium & SemiBold
+        // render crisply without synthetic faux-bolding.
+        let (face_str, gdi_weight) = if ensure_golos_loaded() {
+            if weight >= 650 {
+                ("Golos Text\0", 700)
+            } else if weight >= 550 {
+                ("Golos Text SemiBold\0", 400)
+            } else if weight >= 450 {
+                ("Golos Text Medium\0", 400)
+            } else {
+                ("Golos Text\0", 400)
+            }
+        } else {
+            ("Segoe UI\0", weight)
+        };
+        let face: Vec<u16> = face_str.encode_utf16().collect();
+
         let hfont = CreateFontW(
             -(size_px.round() as i32),
             0,
             0,
             0,
-            if semibold {
-                FW_SEMIBOLD as i32
-            } else {
-                FW_NORMAL as i32
-            },
+            gdi_weight,
             0,
             0,
             0,
             1, // DEFAULT_CHARSET
             0,
             0,
-            5, // CLEARTYPE_QUALITY (crisp Windows native subpixel hinting!)
+            4, // ANTIALIASED_QUALITY (clean alpha coverage without ClearType color fringing!)
             0,
             face.as_ptr(),
         );
@@ -1008,8 +1249,7 @@ unsafe fn draw_antialiased_text(
                 let si = ((ly * tw + lx) * 4) as usize;
                 let cov_u8 = src[si].max(src[si + 1]).max(src[si + 2]);
                 if cov_u8 > 0 {
-                    // Slight gamma boost keeps light text on dark obsidian razor-sharp
-                    let cov = (cov_u8 as f32 / 255.0).powf(0.86);
+                    let cov = cov_u8 as f32 / 255.0;
                     canvas.blend_px(rect[0] + lx, rect[1] + ly, rgb[0], rgb[1], rgb[2], cov);
                 }
             }
@@ -1024,6 +1264,8 @@ unsafe fn draw_antialiased_text(
 }
 
 unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD};
+
     let snap_opt = POPUP_STATE.lock().as_ref().map(|s| {
         (
             s.scale,
@@ -1032,11 +1274,15 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
             s.pad_shadow,
             s.card_rect,
             s.header_rect,
-            s.now_playing_rect,
+            s.cover_rect,
+            s.title_rect,
+            s.artist_rect,
+            s.time_rect,
+            s.rail_rect,
             s.sep_ys.clone(),
             s.items.clone(),
+            s.hover_t.clone(),
             s.snapshot.clone(),
-            s.hovered,
         )
     });
     let Some((
@@ -1046,11 +1292,15 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
         pad_shadow,
         card_rect,
         header_rect,
-        now_rect,
+        cover_rect,
+        title_rect,
+        artist_rect,
+        time_rect,
+        rail_rect,
         sep_ys,
         items,
+        hover_t,
         snap,
-        hovered,
     )) = snap_opt
     else {
         return;
@@ -1058,63 +1308,239 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
 
     let px = |v: f32| (v * scale).round() as i32;
     let mut canvas = Canvas::new(win_w as usize, win_h as usize);
+    let acc = snap.accent_rgb;
+    let is_light = snap.is_light;
 
-    // 1. Soft outer drop shadow + cool smoked obsidian glass card matching New Dark
-    canvas.draw_soft_shadow(card_rect, 18.0 * scale, pad_shadow as f32, 0.28);
-    canvas.fill_round_rect(card_rect, 18.0 * scale, [16, 20, 30, 244]);
-    canvas.stroke_round_rect_inside(card_rect, 18.0 * scale, 1.0 * scale.max(1.0), [255, 255, 255, 34]);
+    // Cover-reactive Liquid Glass palette (1:1 with main Nimbus chrome_glass!)
+    let (
+        card_top,
+        card_bot,
+        rim_col,
+        spec_rgb,
+        spec_a,
+        divider_col,
+        text_primary,
+        text_secondary,
+        text_muted,
+        tile_idle,
+        tile_hov,
+        play_idle,
+        play_hov,
+        play_fg,
+        row_hov_rgb,
+    ) = if is_light {
+        let top = adaptive_tint_rgb(253, acc, 0.08, None);
+        let bot = adaptive_tint_rgb(236, acc, 0.14, None);
+        let rim = adaptive_tint_rgb(20, acc, 0.16, None);
+        let fill_t = adaptive_tint_rgb(16, acc, 0.14, None);
+        let play_b = adaptive_tint_rgb(22, acc, 0.14, None);
+        (
+            [top[0], top[1], top[2], 245],
+            [bot[0], bot[1], bot[2], 248],
+            [rim[0], rim[1], rim[2], 34],
+            [255, 255, 255],
+            0.85,
+            [rim[0], rim[1], rim[2], 24],
+            [20, 22, 26],
+            [78, 84, 96],
+            [116, 122, 134],
+            [fill_t[0], fill_t[1], fill_t[2], 18],
+            [fill_t[0], fill_t[1], fill_t[2], 34],
+            [play_b[0], play_b[1], play_b[2], 250],
+            [acc[0], acc[1], acc[2], 255],
+            [255, 255, 255],
+            [fill_t[0], fill_t[1], fill_t[2], 24],
+        )
+    } else {
+        let top = adaptive_tint_rgb(38, acc, 0.16, None);
+        let bot = adaptive_tint_rgb(13, acc, 0.10, None);
+        let rim = adaptive_tint_rgb(245, acc, 0.18, None);
+        let fill_t = adaptive_tint_rgb(240, acc, 0.14, None);
+        let play_b = adaptive_tint_rgb(246, acc, 0.10, None);
+        (
+            [top[0], top[1], top[2], 240],
+            [bot[0], bot[1], bot[2], 246],
+            [rim[0], rim[1], rim[2], 38],
+            rim,
+            0.22,
+            [rim[0], rim[1], rim[2], 22],
+            [246, 248, 252],
+            [180, 186, 198],
+            [132, 138, 150],
+            [fill_t[0], fill_t[1], fill_t[2], 16],
+            [fill_t[0], fill_t[1], fill_t[2], 34],
+            [play_b[0], play_b[1], play_b[2], 252],
+            [255, 255, 255, 255],
+            [14, 15, 20],
+            [fill_t[0], fill_t[1], fill_t[2], 26],
+        )
+    };
 
-    // 2. Header: crisp Nimbus vector logo + title
+    let card_r = 22.0 * scale;
+
+    // 1. Soft multi-layer ambient shadow + cover-reactive Liquid Glass card
+    canvas.draw_soft_shadow(card_rect, card_r, pad_shadow as f32, if is_light { 0.22 } else { 0.44 });
+    canvas.fill_round_rect_grad(card_rect, card_r, card_top, card_bot);
+
+    // Subtle soft accent ambient glow strictly clipped INSIDE the rounded glass card!
+    canvas.draw_radial_glow(
+        (cover_rect[0] + cover_rect[2]) as f32 * 0.5,
+        (cover_rect[1] + cover_rect[3]) as f32 * 0.5,
+        78.0 * scale,
+        acc,
+        if is_light { 0.10 } else { 0.20 },
+        Some((card_rect, card_r)),
+    );
+
+    canvas.stroke_round_rect_inside(card_rect, card_r, 1.0 * scale.max(1.0), rim_col);
+    canvas.draw_top_specular(card_rect, card_r, spec_rgb, spec_a);
+
+    // 2. Header: Nimbus logo + Golos Text wordmark + subtle live status pill
     let logo_rc = [
         header_rect[0],
-        header_rect[1] + px(6.0),
-        header_rect[0] + px(26.0),
-        header_rect[3] - px(6.0),
+        header_rect[1] + px(3.0),
+        header_rect[0] + px(24.0),
+        header_rect[3] - px(3.0),
     ];
-    canvas.draw_logo_white(logo_rc, 0.96);
+    canvas.draw_logo_colored(logo_rc, text_primary, 0.96);
 
     unsafe {
-        draw_antialiased_text(
+        draw_golos_text(
             &mut canvas,
             [
-                header_rect[0] + px(32.0),
+                header_rect[0] + px(30.0),
                 header_rect[1],
-                header_rect[2] - px(58.0),
+                header_rect[2] - px(80.0),
                 header_rect[3],
             ],
             "Nimbus",
-            14.5 * scale,
-            true,
-            [242, 244, 248],
+            14.0 * scale,
+            FW_BOLD as i32,
+            text_primary,
             false,
         );
     }
 
-    // Clean minimal tray header without noisy version pill clutter.
+    // Subtle status pill right-aligned in header
+    let status_txt = if snap.is_playing {
+        if snap.is_russian { "Играет" } else { "Playing" }
+    } else if snap.track_title.is_some() {
+        if snap.is_russian { "Пауза" } else { "Paused" }
+    } else if snap.is_russian {
+        "Ожидание"
+    } else {
+        "Idle"
+    };
+    let pill_w = px(68.0);
+    let pill_rc = [
+        header_rect[2] - pill_w,
+        header_rect[1] + px(3.0),
+        header_rect[2],
+        header_rect[3] - px(3.0),
+    ];
+    canvas.fill_round_rect(pill_rc, 10.0 * scale, tile_idle);
+    let dot_col = if snap.is_playing {
+        [52, 211, 153]
+    } else {
+        text_muted
+    };
+    let dot_cx = pill_rc[0] as f32 + 9.0 * scale;
+    let dot_cy = (pill_rc[1] + pill_rc[3]) as f32 * 0.5;
+    canvas.draw_radial_glow(
+        dot_cx,
+        dot_cy,
+        4.5 * scale,
+        dot_col,
+        if snap.is_playing { 0.45 } else { 0.0 },
+        Some((pill_rc, 10.0 * scale)),
+    );
+    let dot_r = px(2.8);
+    canvas.fill_round_rect(
+        [
+            dot_cx as i32 - dot_r,
+            dot_cy as i32 - dot_r,
+            dot_cx as i32 + dot_r,
+            dot_cy as i32 + dot_r,
+        ],
+        dot_r as f32,
+        [dot_col[0], dot_col[1], dot_col[2], 255],
+    );
+    unsafe {
+        draw_golos_text(
+            &mut canvas,
+            [pill_rc[0] + px(15.0), pill_rc[1], pill_rc[2] - px(4.0), pill_rc[3]],
+            status_txt,
+            10.0 * scale,
+            FW_MEDIUM as i32,
+            text_secondary,
+            false,
+        );
+    }
 
-    // 3. Now Playing info block
+    // 3. Hero Now Playing cover (50×50 rounded art + rim + shadow)
+    let cov_r = 12.0 * scale;
+    canvas.draw_soft_shadow(cover_rect, cov_r, 8.0 * scale, 0.28);
+    if let Some((cw, ch, ref bytes)) = snap.cover_rgba {
+        canvas.draw_rounded_cover(cover_rect, cov_r, cw, ch, bytes);
+    } else {
+        canvas.fill_round_rect_grad(
+            cover_rect,
+            cov_r,
+            [acc[0], acc[1], acc[2], 70],
+            tile_idle,
+        );
+        canvas.draw_sdf_icon(
+            (cover_rect[0] + cover_rect[2]) as f32 * 0.5,
+            (cover_rect[1] + cover_rect[3]) as f32 * 0.5,
+            scale * 1.15,
+            text_secondary,
+            TrayIconShape::MusicNote,
+        );
+    }
+    canvas.stroke_round_rect_inside(cover_rect, cov_r, 1.0 * scale.max(1.0), rim_col);
+
+    // Track title, artist & tabular timestamp in Golos Text
     if let Some(ref title) = snap.track_title {
-        let mid_y = now_rect[1] + px(21.0);
+        let artist = snap.track_artist.as_deref().unwrap_or("SoundCloud");
+        let time_str = if snap.duration_secs > 0.1 {
+            format!(
+                "{} / {}",
+                format_time(snap.position_secs),
+                format_time(snap.duration_secs)
+            )
+        } else {
+            String::new()
+        };
         unsafe {
-            draw_antialiased_text(
+            draw_golos_text(
                 &mut canvas,
-                [now_rect[0], now_rect[1], now_rect[2], mid_y],
+                title_rect,
                 title,
                 13.0 * scale,
-                true,
-                [242, 244, 248],
+                FW_SEMIBOLD as i32,
+                text_primary,
                 false,
             );
-            let artist = snap.track_artist.as_deref().unwrap_or("SoundCloud");
-            draw_antialiased_text(
+            draw_golos_text(
                 &mut canvas,
-                [now_rect[0], mid_y, now_rect[2], now_rect[3]],
+                artist_rect,
                 artist,
                 11.5 * scale,
-                false,
-                [174, 182, 199],
+                FW_NORMAL as i32,
+                text_secondary,
                 false,
             );
+            if !time_str.is_empty() {
+                draw_golos_text(
+                    &mut canvas,
+                    time_rect,
+                    &time_str,
+                    10.5 * scale,
+                    FW_MEDIUM as i32,
+                    text_muted,
+                    false,
+                );
+            }
         }
     } else {
         let idle = if snap.is_russian {
@@ -1123,125 +1549,161 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
             "Nothing playing"
         };
         unsafe {
-            draw_antialiased_text(
+            draw_golos_text(
                 &mut canvas,
-                now_rect,
+                [title_rect[0], cover_rect[1], title_rect[2], cover_rect[3]],
                 idle,
-                12.0 * scale,
-                false,
-                [150, 158, 174],
+                12.5 * scale,
+                FW_MEDIUM as i32,
+                text_muted,
                 false,
             );
         }
     }
 
-    // 4. Subtle dividers
+    // 4. Sleek 3px progress rail with cover-accent gradient fill
+    let rr = (rail_rect[3] - rail_rect[1]) as f32 * 0.5;
+    canvas.fill_round_rect(rail_rect, rr, tile_idle);
+    let prog = snap.progress.clamp(0.0, 1.0);
+    if prog > 0.004 {
+        let rw = ((rail_rect[2] - rail_rect[0]) as f32 * prog).round() as i32;
+        if rw >= 2 {
+            let tip = if is_light {
+                acc
+            } else {
+                [
+                    ((acc[0] as f32 * 0.30) + 185.0).clamp(0.0, 255.0) as u8,
+                    ((acc[1] as f32 * 0.30) + 185.0).clamp(0.0, 255.0) as u8,
+                    ((acc[2] as f32 * 0.30) + 185.0).clamp(0.0, 255.0) as u8,
+                ]
+            };
+            canvas.fill_round_rect_grad(
+                [rail_rect[0], rail_rect[1], rail_rect[0] + rw, rail_rect[3]],
+                rr,
+                [acc[0], acc[1], acc[2], 235],
+                [tip[0], tip[1], tip[2], 255],
+            );
+        }
+    }
+
+    // 5. Hairline divider
     for &sy in &sep_ys {
         canvas.draw_hline(
-            card_rect[0] + px(12.0),
-            card_rect[2] - px(12.0),
+            card_rect[0] + px(14.0),
+            card_rect[2] - px(14.0),
             sy,
-            [255, 255, 255, 20],
+            divider_col,
         );
     }
 
-    // 5. Neutral platinum Liquid Glass Play/Pause pill (ZERO neon orange!)
-    let acc = if snap.accent_rgb[0] > 220 && snap.accent_rgb[1] < 130 {
-        [244, 246, 250]
-    } else {
-        snap.accent_rgb
-    };
-    let acc_luma = 0.299 * acc[0] as f32 + 0.587 * acc[1] as f32 + 0.114 * acc[2] as f32;
-    let acc_fg = if acc_luma > 135.0 {
-        [14, 15, 20]
-    } else {
-        [255, 255, 255]
-    };
-
-    // 6. Render transport buttons and action rows
+    // 6. Floating Stage Deck transport buttons + compact action rows with smooth hover interpolation
     for (idx, item) in items.iter().enumerate() {
-        let is_hov = hovered == Some(idx);
+        let ht = hover_t.get(idx).copied().unwrap_or(0.0);
         let is_transport = matches!(
             item.kind,
-            ItemKind::Prev | ItemKind::PlayPause | ItemKind::Next
+            ItemKind::Prev | ItemKind::PlayPause | ItemKind::Next | ItemKind::Like
         );
         if is_transport {
-            let (fill, icon_rgb) = if item.kind == ItemKind::PlayPause {
-                let bg = if is_hov {
-                    [
-                        acc[0].saturating_add(18),
-                        acc[1].saturating_add(18),
-                        acc[2].saturating_add(18),
-                        255,
-                    ]
-                } else {
-                    [acc[0], acc[1], acc[2], 245]
-                };
-                (bg, acc_fg)
-            } else {
-                let bg = if is_hov {
-                    [42, 45, 56, 255]
-                } else {
-                    [22, 23, 28, 255]
-                };
-                (bg, [242, 244, 248])
-            };
-            canvas.fill_round_rect(item.rect, if item.kind == ItemKind::PlayPause { 18.0 * scale } else { 12.0 * scale }, fill);
             let cx = (item.rect[0] + item.rect[2]) as f32 * 0.5;
             let cy = (item.rect[1] + item.rect[3]) as f32 * 0.5;
-            let shape = match item.kind {
-                ItemKind::Prev => TrayIconShape::Prev,
-                ItemKind::Next => TrayIconShape::Next,
-                ItemKind::PlayPause => {
-                    if snap.is_playing {
-                        TrayIconShape::Pause
-                    } else {
-                        TrayIconShape::Play
-                    }
-                }
-                _ => TrayIconShape::Play,
-            };
-            canvas.draw_sdf_icon(cx, cy, scale, icon_rgb, shape);
-        } else {
-            if is_hov {
-                let hover_fill = if item.is_danger {
-                    [255, 92, 92, 34]
+            if item.kind == ItemKind::PlayPause {
+                let rad = 13.0 * scale;
+                // Soft luminous accent halo behind Play key clipped inside the card!
+                canvas.draw_radial_glow(
+                    cx,
+                    cy + 2.0 * scale,
+                    28.0 * scale,
+                    acc,
+                    (if is_light { 0.14 } else { 0.18 }) + 0.14 * ht,
+                    Some((card_rect, card_r)),
+                );
+                let bg = lerp_rgba4(play_idle, play_hov, ht);
+                canvas.fill_round_rect(item.rect, rad, bg);
+                let shape = if snap.is_playing {
+                    TrayIconShape::Pause
                 } else {
-                    [255, 255, 255, 22]
+                    TrayIconShape::Play
                 };
-                canvas.fill_round_rect(item.rect, 9.0 * scale, hover_fill);
+                canvas.draw_sdf_icon(cx, cy, scale * 1.05, play_fg, shape);
+            } else {
+                let rad = 12.0 * scale;
+                let bg = lerp_rgba4(tile_idle, tile_hov, ht);
+                canvas.fill_round_rect(item.rect, rad, bg);
+                canvas.stroke_round_rect_inside(item.rect, rad, 1.0 * scale.max(1.0), divider_col);
+                let (icon_rgb, shape) = match item.kind {
+                    ItemKind::Prev => (
+                        [
+                            lerp_u8(text_secondary[0], text_primary[0], ht),
+                            lerp_u8(text_secondary[1], text_primary[1], ht),
+                            lerp_u8(text_secondary[2], text_primary[2], ht),
+                        ],
+                        TrayIconShape::Prev,
+                    ),
+                    ItemKind::Next => (
+                        [
+                            lerp_u8(text_secondary[0], text_primary[0], ht),
+                            lerp_u8(text_secondary[1], text_primary[1], ht),
+                            lerp_u8(text_secondary[2], text_primary[2], ht),
+                        ],
+                        TrayIconShape::Next,
+                    ),
+                    ItemKind::Like => (
+                        if snap.is_liked {
+                            [255, 55, 95]
+                        } else {
+                            [
+                                lerp_u8(text_secondary[0], text_primary[0], ht),
+                                lerp_u8(text_secondary[1], text_primary[1], ht),
+                                lerp_u8(text_secondary[2], text_primary[2], ht),
+                            ]
+                        },
+                        if snap.is_liked {
+                            TrayIconShape::HeartFilled
+                        } else {
+                            TrayIconShape::HeartOutline
+                        },
+                    ),
+                    _ => (text_primary, TrayIconShape::Play),
+                };
+                canvas.draw_sdf_icon(cx, cy, scale * 0.96, icon_rgb, shape);
             }
-            let (text_rgb, icon_rgb, shape) = match item.kind {
-                ItemKind::Open => ([242, 244, 248], [210, 216, 228], TrayIconShape::Open),
-                ItemKind::Like => (
-                    [242, 244, 248],
-                    if snap.is_liked { [255, 55, 95] } else { [210, 216, 228] },
-                    if snap.is_liked {
-                        TrayIconShape::HeartFilled
-                    } else {
-                        TrayIconShape::HeartOutline
-                    },
-                ),
-                ItemKind::Mini => ([242, 244, 248], [210, 216, 228], TrayIconShape::Mini),
-                ItemKind::Quit => ([255, 151, 147], [255, 151, 147], TrayIconShape::Quit),
-                _ => ([242, 244, 248], [242, 244, 248], TrayIconShape::Open),
+        } else {
+            if ht > 0.01 {
+                let hov_rgba = if item.is_danger {
+                    [239, 68, 68, (32.0 * ht) as u8]
+                } else {
+                    [row_hov_rgb[0], row_hov_rgb[1], row_hov_rgb[2], (row_hov_rgb[3] as f32 * ht) as u8]
+                };
+                canvas.fill_round_rect(item.rect, 10.0 * scale, hov_rgba);
+            }
+            let (text_rgb, icon_rgb, shape) = if item.is_danger {
+                ([248, 113, 113], [248, 113, 113], TrayIconShape::Quit)
+            } else {
+                (
+                    text_primary,
+                    [
+                        lerp_u8(text_secondary[0], text_primary[0], ht),
+                        lerp_u8(text_secondary[1], text_primary[1], ht),
+                        lerp_u8(text_secondary[2], text_primary[2], ht),
+                    ],
+                    TrayIconShape::Open,
+                )
             };
-            let ic_cx = item.rect[0] as f32 + 18.0 * scale;
+            let ic_cx = item.rect[0] as f32 + 16.0 * scale;
             let ic_cy = (item.rect[1] + item.rect[3]) as f32 * 0.5;
-            canvas.draw_sdf_icon(ic_cx, ic_cy, scale * 0.92, icon_rgb, shape);
-
+            canvas.draw_sdf_icon(ic_cx, ic_cy, scale * 0.90, icon_rgb, shape);
             unsafe {
-                draw_antialiased_text(
+                draw_golos_text(
                     &mut canvas,
                     [
-                        item.rect[0] + px(36.0),
+                        item.rect[0] + px(34.0),
                         item.rect[1],
                         item.rect[2] - px(10.0),
                         item.rect[3],
                     ],
                     &item.label,
-                    13.0 * scale,
-                    false,
+                    12.5 * scale,
+                    FW_MEDIUM as i32,
                     text_rgb,
                     false,
                 );
@@ -1262,24 +1724,28 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
 fn tray_alpha(opened_at: Option<std::time::Instant>) -> u8 {
     let Some(opened_at) = opened_at else { return 255 };
     let t = (opened_at.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
-    (255.0 * (1.0 - (1.0 - t).powi(2))).round() as u8
+    (255.0 * (1.0 - (1.0 - t).powi(3))).round() as u8
 }
 
 unsafe fn monitor_dpi(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::Graphics::Gdi::HMONITOR;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     let name: Vec<_> = "shcore.dll".encode_utf16().chain([0]).collect();
-    let lib = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let lib =
+        unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if lib.is_null() {
         return None;
     }
-    let dpi = unsafe { GetProcAddress(lib, c"GetDpiForMonitor".as_ptr().cast()) }.and_then(|address| {
-        let get: unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32 =
-            unsafe { std::mem::transmute(address) };
-        let (mut x, mut y) = (0, 0);
-        (unsafe { get(monitor, 0, &mut x, &mut y) } == 0 && x > 0).then_some(x)
-    });
+    let dpi =
+        unsafe { GetProcAddress(lib, c"GetDpiForMonitor".as_ptr().cast()) }.and_then(|address| {
+            let get: unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32 =
+                unsafe { std::mem::transmute(address) };
+            let (mut x, mut y) = (0, 0);
+            (unsafe { get(monitor, 0, &mut x, &mut y) } == 0 && x > 0).then_some(x)
+        });
     unsafe { FreeLibrary(lib) };
     dpi
 }
@@ -1322,7 +1788,6 @@ unsafe fn present_layered(
         ) -> i32;
     }
 
-    // 7. Present premultiplied BGRA buffer to layered HWND via UpdateLayeredWindow
     unsafe {
         let screen_dc = GetDC(std::ptr::null_mut());
         let mem_dc = CreateCompatibleDC(screen_dc);
@@ -1353,10 +1818,10 @@ unsafe fn present_layered(
                 cy: win_h,
             };
             let blend = BlendFunction {
-                blend_op: 0, // AC_SRC_OVER
+                blend_op: 0,
                 blend_flags: 0,
                 source_constant_alpha: alpha,
-                alpha_format: 1, // AC_SRC_ALPHA
+                alpha_format: 1,
             };
             let _ = UpdateLayeredWindow(
                 hwnd,
@@ -1367,7 +1832,7 @@ unsafe fn present_layered(
                 &src_pt,
                 0,
                 &blend,
-                2, // ULW_ALPHA
+                2,
             );
             let _ = SelectObject(mem_dc, old_bmp);
             let _ = DeleteObject(dib);
