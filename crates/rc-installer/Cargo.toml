@@ -7,7 +7,7 @@ authors.workspace = true
 description = "Native pure-Rust GUI installer & uninstaller for Nimbus (zero external dependencies)"
 
 [[bin]]
-name = "Rustsound-Setup"
+name = "Nimbus-Setup"
 path = "src/main.rs"
 
 [dependencies]
