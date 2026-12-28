@@ -1,20 +1,27 @@
 # Build artifacts and compiled binaries
 /target/
+/target-*/
+/dist/
 /rc-jam-server
 *.exe
 *.msi
 *.zip
 *.7z
+*.rar
+*.tar.gz
 *.pdb
 *.elf
 *.out
 SHA256SUMS.txt
+release-manifest.json
+latest.json
 
 # Local reference materials, screenshots, and media
 /_ref/
 /wallpapers-local/
 /docs/images/telegram-avatar.png
 /tiktok-widget/
+/node_modules/
 
 # Local data, databases, and logs
 /data/
@@ -26,6 +33,9 @@ SHA256SUMS.txt
 *.sqlite-wal
 *.sqlite-shm
 *.bak
+*.orig
+*.rej
+*.old
 *.dump
 *.dmp
 *.log
