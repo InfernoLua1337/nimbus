@@ -120,17 +120,18 @@ fn main() {
     let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe");
     let stage = if warp_mode { "WARP" } else if safe_mode { "safe" } else { "normal" };
     startup_log(stage, "Starting UI");
-    let urls: Vec<&String> = args
+    let urls: Vec<String> = args
         .iter()
-        .filter(|arg| rc_core::ipc::is_soundcloud_url(arg))
+        .filter_map(|arg| extract_soundcloud_url(arg))
         .collect();
+    let url_refs: Vec<&String> = urls.iter().collect();
 
-    let _instance_guard = match acquire_single_instance(&urls) {
+    let _instance_guard = match acquire_single_instance(&url_refs) {
         Some(guard) => guard,
         None => return,
     };
     if !args.iter().any(|arg| arg == "--startup-retry") {
-        for url in urls {
+        for url in &urls {
             if rc_core::ipc::queue_soundcloud_url(url).is_err() {
                 show_startup_error("Не удалось передать ссылку SoundCloud.");
             }
@@ -281,6 +282,54 @@ impl Drop for SingleInstanceGuard {
             }
         }
     }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Accepts direct `https://soundcloud.com/...` URLs as well as `nimbus://open?url=...` protocol links.
+fn extract_soundcloud_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if rc_core::ipc::is_soundcloud_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("nimbus://")
+        .or_else(|| trimmed.strip_prefix("NIMBUS://"))?;
+    let query = rest.split_once('?').map(|(_, q)| q)?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "url"
+        {
+            let decoded = percent_decode(v);
+            if rc_core::ipc::is_soundcloud_url(&decoded) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 /// Ensures only one Nimbus instance runs at a time; focuses the existing window and forwards URLs if already open.
