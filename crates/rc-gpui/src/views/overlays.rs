@@ -2495,19 +2495,40 @@ pub fn render_karaoke_view(
                     .and_then(|u| app.images.get_or_load(u));
                 let body_txt = c.body.trim().replace('\n', " ");
                 let card_bg = if pal.is_light {
-                    rgba_u8(255, 255, 255, 168)
+                    let bg_rgb = rc_ui_core::theme::adaptive_tint_rgb(252, acc, 0.14, None);
+                    rgba_u8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 164)
                 } else {
-                    rgba_u8(16, 18, 26, 118)
+                    let bg_rgb = rc_ui_core::theme::adaptive_tint_rgb(32, acc, 0.30, None);
+                    rgba_u8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 88)
                 };
                 let card_rim = if pal.is_light {
-                    rgba_u8(15, 23, 42, 22)
+                    rgba_u8(acc[0], acc[1], acc[2], 44)
                 } else {
-                    rgba_u8(255, 255, 255, 26)
+                    let rim_rgb = rc_ui_core::theme::adaptive_tint_rgb(246, acc, 0.24, None);
+                    rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 42)
                 };
                 let time_bg = if pal.is_light {
-                    rgba_u8(acc[0], acc[1], acc[2], 30)
+                    rgba_u8(acc[0], acc[1], acc[2], 32)
                 } else {
-                    rgba_u8(255, 255, 255, 22)
+                    rgba_u8(acc[0], acc[1], acc[2], 54)
+                };
+                let name_fg = if pal.is_light {
+                    rgba_u8(18, 22, 30, 240)
+                } else {
+                    let n_rgb = rc_ui_core::theme::adaptive_tint_rgb(250, acc, 0.10, None);
+                    rgba_u8(n_rgb[0], n_rgb[1], n_rgb[2], 244)
+                };
+                let time_fg = if pal.is_light {
+                    pal.text_secondary
+                } else {
+                    let t_rgb = rc_ui_core::theme::adaptive_tint_rgb(242, acc, 0.24, None);
+                    rgba_u8(t_rgb[0], t_rgb[1], t_rgb[2], 228)
+                };
+                let body_fg = if pal.is_light {
+                    rgba_u8(36, 40, 52, 228)
+                } else {
+                    let b_rgb = rc_ui_core::theme::adaptive_tint_rgb(242, acc, 0.10, None);
+                    rgba_u8(b_rgb[0], b_rgb[1], b_rgb[2], 226)
                 };
                 slot = slot.child(
                     div()
@@ -2520,13 +2541,22 @@ pub fn render_karaoke_view(
                         .bg(card_bg)
                         .border_1()
                         .border_color(card_rim)
-                        .shadow(vec![gpui::BoxShadow {
-                            color: rgba_u8(0, 0, 0, if pal.is_light { 16 } else { 64 }).into(),
-                            offset: point(px(0.0), px(8.0)),
-                            blur_radius: px(22.0),
-                            spread_radius: px(0.0),
-                            inset: false,
-                        }])
+                        .shadow(vec![
+                            gpui::BoxShadow {
+                                color: rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 12 } else { 22 }).into(),
+                                offset: point(px(0.0), px(4.0)),
+                                blur_radius: px(18.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            },
+                            gpui::BoxShadow {
+                                color: rgba_u8(0, 0, 0, if pal.is_light { 14 } else { 42 }).into(),
+                                offset: point(px(0.0), px(8.0)),
+                                blur_radius: px(22.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            },
+                        ])
                         .opacity(alpha)
                         .flex()
                         .items_center()
@@ -2552,11 +2582,7 @@ pub fn render_karaoke_view(
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .line_height(px(15.0))
-                                                .text_color(if pal.is_light {
-                                                    rgba_u8(18, 22, 30, 240)
-                                                } else {
-                                                    rgba_u8(248, 250, 255, 242)
-                                                })
+                                                .text_color(name_fg)
                                                 .whitespace_nowrap()
                                                 .overflow_hidden()
                                                 .truncate()
@@ -2573,11 +2599,7 @@ pub fn render_karaoke_view(
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .line_height(px(12.0))
-                                                .text_color(if pal.is_light {
-                                                    pal.text_secondary
-                                                } else {
-                                                    rgba_u8(226, 232, 244, 210)
-                                                })
+                                                .text_color(time_fg)
                                                 .child(format_time_ms(c.timestamp_ms)),
                                         ),
                                 )
@@ -2590,11 +2612,7 @@ pub fn render_karaoke_view(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::NORMAL)
                                         .line_height(px(17.0))
-                                        .text_color(if pal.is_light {
-                                            rgba_u8(36, 40, 52, 228)
-                                        } else {
-                                            rgba_u8(228, 232, 242, 226)
-                                        })
+                                        .text_color(body_fg)
                                         .child(body_txt),
                                 ),
                         ),
