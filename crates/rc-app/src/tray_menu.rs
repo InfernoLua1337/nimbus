@@ -47,6 +47,8 @@ struct PopupState {
     scale: f32,
     win_w: i32,
     win_h: i32,
+    target_wx: i32,
+    target_wy: i32,
     pad_shadow: i32,
     card_rect: [i32; 4],
     header_rect: [i32; 4],
@@ -59,11 +61,15 @@ struct PopupState {
     items: Vec<MenuItem>,
     hover_t: Vec<f32>,
     snapshot: TrayMenuSnapshot,
+    live_snapshot: std::sync::Arc<Mutex<TrayMenuSnapshot>>,
     hovered: Option<usize>,
     chosen: Option<TrayCommand>,
     closed: bool,
     opened_at: Option<std::time::Instant>,
     last_tick: std::time::Instant,
+    anim_phase: f32,
+    last_eq_tick: std::time::Instant,
+    slide_done: bool,
     pixels: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -186,8 +192,9 @@ fn hit_item(items: &[MenuItem], lparam: isize) -> Option<usize> {
 pub fn show_dark_tray_menu(
     tx: &Sender<TrayCommand>,
     wake_slot: &UiWakeSlot,
-    snapshot: TrayMenuSnapshot,
+    live_snapshot: std::sync::Arc<Mutex<TrayMenuSnapshot>>,
 ) {
+    let snapshot = live_snapshot.lock().clone();
     use windows_sys::Win32::Foundation::{HWND, POINT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetDC, GetDeviceCaps, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -354,10 +361,14 @@ pub fn show_dark_tray_menu(
         .clamp(min_y, max_y);
 
         let hover_t = vec![0.0_f32; items.len()];
+        let now_open = std::time::Instant::now();
+        let slide_off = px(10.0);
         *POPUP_STATE.lock() = Some(PopupState {
             scale,
             win_w,
             win_h,
+            target_wx: wx,
+            target_wy: wy,
             pad_shadow,
             card_rect,
             header_rect,
@@ -370,11 +381,15 @@ pub fn show_dark_tray_menu(
             items,
             hover_t,
             snapshot,
+            live_snapshot,
             hovered: None,
             chosen: None,
             closed: false,
-            opened_at: Some(std::time::Instant::now()),
-            last_tick: std::time::Instant::now(),
+            opened_at: Some(now_open),
+            last_tick: now_open,
+            anim_phase: 0.0,
+            last_eq_tick: now_open,
+            slide_done: false,
             pixels: None,
         });
 
@@ -400,7 +415,7 @@ pub fn show_dark_tray_menu(
             cls_name.as_ptr(),
             WS_POPUP,
             wx,
-            wy,
+            wy + slide_off,
             win_w,
             win_h,
             std::ptr::null_mut(),
@@ -463,9 +478,10 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                 0
             }
             0x0113 if wparam == 1 => {
-                // Smooth open fade + smooth per-button hover interpolation!
+                // Smooth open fade + slide-up, live equalizer pulse, live track progress & hover lerp.
                 let mut need_repaint = false;
                 let mut just_alpha: Option<(i32, i32, std::sync::Arc<[u8]>, u8)> = None;
+                let mut move_pos: Option<(i32, i32)> = None;
                 {
                     if let Some(ref mut st) = *POPUP_STATE.lock() {
                         let now = std::time::Instant::now();
@@ -484,9 +500,42 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                             }
                         }
 
-                        if st.opened_at.is_some() {
+                        // Sync live playback snapshot (progress, timer, track changes, play/pause, like).
+                        let latest = st.live_snapshot.lock().clone();
+                        let meta_changed = latest.is_playing != st.snapshot.is_playing
+                            || latest.is_liked != st.snapshot.is_liked
+                            || latest.track_title != st.snapshot.track_title
+                            || latest.track_artist != st.snapshot.track_artist
+                            || (latest.position_secs.floor() as i64)
+                                != (st.snapshot.position_secs.floor() as i64)
+                            || (latest.progress - st.snapshot.progress).abs() > 0.006;
+                        if meta_changed {
+                            st.snapshot = latest;
+                            need_repaint = true;
+                        }
+
+                        // Subtle animated 3-bar equalizer pulse (~30 fps while playing).
+                        if st.snapshot.is_playing {
+                            st.anim_phase += dt * 4.8;
+                            if now.duration_since(st.last_eq_tick).as_millis() >= 33 {
+                                st.last_eq_tick = now;
+                                need_repaint = true;
+                            }
+                        }
+
+                        if let Some(opened_at) = st.opened_at {
+                            let elapsed = opened_at.elapsed().as_secs_f32();
+                            let t_slide = (elapsed / 0.18).clamp(0.0, 1.0);
+                            let ease_s = 1.0 - (1.0 - t_slide).powi(3);
+                            if !st.slide_done {
+                                let dy = ((1.0 - ease_s) * 10.0 * st.scale).round() as i32;
+                                move_pos = Some((st.target_wx, st.target_wy + dy));
+                                if t_slide >= 1.0 {
+                                    st.slide_done = true;
+                                }
+                            }
                             let alpha = tray_alpha(st.opened_at);
-                            if alpha == 255 {
+                            if alpha == 255 && st.slide_done {
                                 st.opened_at = None;
                             }
                             if !need_repaint && let Some(ref px) = st.pixels {
@@ -494,6 +543,20 @@ unsafe extern "system" fn tray_popup_wnd_proc(
                             }
                         }
                     }
+                }
+                if let Some((nx, ny)) = move_pos {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
                 if need_repaint {
                     render_and_present_layered(hwnd);
@@ -1157,6 +1220,11 @@ unsafe fn draw_golos_text(
         return;
     }
 
+    // 2x supersampling eliminates GDI stem snapping / pixelation at 10-14px.
+    const SS: i32 = 2;
+    let stw = tw * SS;
+    let sth = th * SS;
+
     unsafe {
         let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
         if mem_dc.is_null() {
@@ -1165,8 +1233,8 @@ unsafe fn draw_golos_text(
         let bmi = BitmapInfo {
             header: BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                bi_width: tw,
-                bi_height: -th,
+                bi_width: stw,
+                bi_height: -sth,
                 bi_planes: 1,
                 bi_bit_count: 32,
                 bi_compression: 0,
@@ -1185,7 +1253,7 @@ unsafe fn draw_golos_text(
             return;
         }
         let old_bmp = SelectObject(mem_dc, dib);
-        let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (tw * th * 4) as usize);
+        let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (stw * sth * 4) as usize);
         slice.fill(0);
 
         // GDI `CreateFontW` resolves by legacy TTF `nameID=1` (NOT typographic `nameID=16`)!
@@ -1207,7 +1275,7 @@ unsafe fn draw_golos_text(
         let face: Vec<u16> = face_str.encode_utf16().collect();
 
         let hfont = CreateFontW(
-            -(size_px.round() as i32),
+            -((size_px * SS as f32).round() as i32),
             0,
             0,
             0,
@@ -1230,8 +1298,8 @@ unsafe fn draw_golos_text(
         let mut local_rc = RECT {
             left: 0,
             top: 0,
-            right: tw,
-            bottom: th,
+            right: stw,
+            bottom: sth,
         };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         let align = if right_align { DT_RIGHT } else { DT_LEFT };
@@ -1243,13 +1311,18 @@ unsafe fn draw_golos_text(
             align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        let src = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
+        let src = std::slice::from_raw_parts(bits as *const u8, (stw * sth * 4) as usize);
         for ly in 0..th {
             for lx in 0..tw {
-                let si = ((ly * tw + lx) * 4) as usize;
-                let cov_u8 = src[si].max(src[si + 1]).max(src[si + 2]);
-                if cov_u8 > 0 {
-                    let cov = cov_u8 as f32 / 255.0;
+                let mut sum = 0u32;
+                for sy in 0..SS {
+                    for sx in 0..SS {
+                        let si = (((ly * SS + sy) * stw + (lx * SS + sx)) * 4) as usize;
+                        sum += src[si].max(src[si + 1]).max(src[si + 2]) as u32;
+                    }
+                }
+                if sum > 0 {
+                    let cov = (sum as f32 / (255.0 * (SS * SS) as f32)).clamp(0.0, 1.0);
                     canvas.blend_px(rect[0] + lx, rect[1] + ly, rgb[0], rgb[1], rgb[2], cov);
                 }
             }
@@ -1283,6 +1356,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
             s.items.clone(),
             s.hover_t.clone(),
             s.snapshot.clone(),
+            s.anim_phase,
         )
     });
     let Some((
@@ -1301,6 +1375,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
         items,
         hover_t,
         snap,
+        anim_phase,
     )) = snap_opt
     else {
         return;
@@ -1439,36 +1514,40 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
         header_rect[3] - px(3.0),
     ];
     canvas.fill_round_rect(pill_rc, 10.0 * scale, tile_idle);
-    let dot_col = if snap.is_playing {
-        [52, 211, 153]
+    if snap.is_playing {
+        // Animated 3-bar mini equalizer inside the live status pill.
+        let eq_x0 = pill_rc[0] + px(6.5);
+        let eq_cy = (pill_rc[1] + pill_rc[3]) as f32 * 0.5;
+        let bar_w = (2.0 * scale).round().max(1.0) as i32;
+        let bar_gap = (1.6 * scale).round().max(1.0) as i32;
+        let bar_col = [acc[0], acc[1], acc[2], 255];
+        for b in 0..3 {
+            let phase = anim_phase + b as f32 * 1.45;
+            let h_frac = 0.36 + 0.64 * (phase.sin() * 0.5 + 0.5);
+            let bh = (h_frac * 9.0 * scale).round().max(2.0) as i32;
+            let bx0 = eq_x0 + b * (bar_w + bar_gap);
+            let by0 = (eq_cy - bh as f32 * 0.5).round() as i32;
+            canvas.fill_round_rect([bx0, by0, bx0 + bar_w, by0 + bh], bar_w as f32 * 0.5, bar_col);
+        }
     } else {
-        text_muted
-    };
-    let dot_cx = pill_rc[0] as f32 + 9.0 * scale;
-    let dot_cy = (pill_rc[1] + pill_rc[3]) as f32 * 0.5;
-    canvas.draw_radial_glow(
-        dot_cx,
-        dot_cy,
-        4.5 * scale,
-        dot_col,
-        if snap.is_playing { 0.45 } else { 0.0 },
-        Some((pill_rc, 10.0 * scale)),
-    );
-    let dot_r = px(2.8);
-    canvas.fill_round_rect(
-        [
-            dot_cx as i32 - dot_r,
-            dot_cy as i32 - dot_r,
-            dot_cx as i32 + dot_r,
-            dot_cy as i32 + dot_r,
-        ],
-        dot_r as f32,
-        [dot_col[0], dot_col[1], dot_col[2], 255],
-    );
+        let dot_cx = pill_rc[0] as f32 + 9.0 * scale;
+        let dot_cy = (pill_rc[1] + pill_rc[3]) as f32 * 0.5;
+        let dot_r = px(2.8);
+        canvas.fill_round_rect(
+            [
+                dot_cx as i32 - dot_r,
+                dot_cy as i32 - dot_r,
+                dot_cx as i32 + dot_r,
+                dot_cy as i32 + dot_r,
+            ],
+            dot_r as f32,
+            [text_muted[0], text_muted[1], text_muted[2], 255],
+        );
+    }
     unsafe {
         draw_golos_text(
             &mut canvas,
-            [pill_rc[0] + px(15.0), pill_rc[1], pill_rc[2] - px(4.0), pill_rc[3]],
+            [pill_rc[0] + px(if snap.is_playing { 19.0 } else { 15.0 }), pill_rc[1], pill_rc[2] - px(4.0), pill_rc[3]],
             status_txt,
             10.0 * scale,
             FW_MEDIUM as i32,

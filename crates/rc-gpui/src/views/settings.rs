@@ -2314,7 +2314,7 @@ pub fn render_settings(
             social_group = social_group
                 .child(setting_row(
                     loc("Hide RPC while paused", "Скрывать RPC на паузе"),
-                    None::<&str>,
+                    Some(loc("When off, Discord shows «Paused» and your current tab", "Если выключено, Discord покажет «На паузе» и текущую вкладку")),
                     toggle_switch("set_discord_hide_pause", "set_discord_hide_pause", hide_pause, pal, anim_on, cx)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.hub.prefs.discord_hide_on_pause = !this.hub.prefs.discord_hide_on_pause;
@@ -2340,12 +2340,27 @@ pub fn render_settings(
 
         let share_friends = app.hub.prefs.share_listening_with_friends;
         social_group = social_group.child(setting_row(
-            loc("Share listening activity", "Показывать друзьям, что я слушаю"),
-            Some(loc("Lets mutual friends see your live track in the Friends tab", "Друзья видят текущий трек во вкладке «Друзья»")),
+            loc("Share online & last seen", "Показывать онлайн и когда я был в сети"),
+            Some(loc("Shows your live track in Friends and last-seen time in your Nimbus profile", "Друзья видят текущий трек, а в профиле видно время последней активности")),
             toggle_switch("set_share_friends", "set_share_friends", share_friends, pal, anim_on, cx)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let next = !this.hub.prefs.share_listening_with_friends;
                     this.hub.jam_set_share_listening(next);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            pal,
+            false,
+        ));
+
+        let show_in_top = app.hub.prefs.show_in_leaderboard;
+        social_group = social_group.child(setting_row(
+            loc("Show in leaderboard", "Показывать меня в топе слушателей"),
+            Some(loc("Include your account in the Nimbus Top Listeners ranking", "Участвовать в общем рейтинге слушателей Nimbus")),
+            toggle_switch("set_show_in_lb", "set_show_in_lb", show_in_top, pal, anim_on, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = !this.hub.prefs.show_in_leaderboard;
+                    this.hub.set_show_in_leaderboard(next);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -2772,6 +2787,121 @@ pub fn render_settings(
             );
         adv_col = adv_col.child(jam_server_card);
 
+        // Version & Updates card
+        let upd_avail = app.hub.available_update.clone();
+        let upd_busy = app.hub.update_check_in_flight;
+        let upd_status_lbl = if upd_busy {
+            loc("Checking…", "Проверка…").to_string()
+        } else if let Some(ref rel) = upd_avail {
+            format!("{} v{}", loc("Available", "Доступна"), rel.version)
+        } else if app.hub.update_check_error.is_some() {
+            loc("Offline", "Нет связи").to_string()
+        } else if app.hub.update_checked_once {
+            loc("Up to date", "Актуальная").to_string()
+        } else {
+            format!("v{}", rc_core::CURRENT_VERSION)
+        };
+        let upd_status_col = if upd_avail.is_some() {
+            pal.accent
+        } else if app.hub.update_check_error.is_some() {
+            pal.warn_amber
+        } else if app.hub.update_checked_once {
+            pal.ok_green
+        } else {
+            pal.text_muted
+        };
+        let has_current_notes = app.hub.current_release_notes.is_some();
+        let upd_card = settings_inner_card(pal)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text_primary)
+                            .child(loc("Updates & Version", "Обновления и версия")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if upd_avail.is_some() {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(upd_status_col)
+                            .child(upd_status_lbl),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(format!(
+                        "{}: Nimbus v{} · {}",
+                        loc("Installed", "Установлена"),
+                        rc_core::CURRENT_VERSION,
+                        if rc_core::updater::updates_configured() {
+                            loc("Ed25519 manifest verified", "Ed25519-подпись вкл")
+                        } else {
+                            loc("local build (unsigned manifest)", "локальная сборка")
+                        }
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        action_pill(
+                            "set_upd_check",
+                            if upd_busy {
+                                loc("Checking…", "Проверка…")
+                            } else {
+                                loc("Check for updates", "Проверить обновления")
+                            },
+                            pal.surface,
+                            pal.text_primary,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.check_for_server_updates(true);
+                            cx.notify();
+                        })),
+                    )
+                    .children(upd_avail.clone().map(|rel| {
+                        action_pill(
+                            "set_upd_open",
+                            format!("{} v{}", loc("What's new in", "Что нового в"), rel.version),
+                            act_bg,
+                            act_fg,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.open_update_modal();
+                            cx.notify();
+                        }))
+                    }))
+                    .children(has_current_notes.then(|| {
+                        action_pill(
+                            "set_upd_changelog",
+                            loc("Changelog", "Чейнджлог"),
+                            pal.surface,
+                            pal.text_secondary,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.open_current_changelog_modal();
+                            cx.notify();
+                        }))
+                    })),
+            );
+        adv_col = adv_col.child(upd_card);
+
         // Network & Anti-Block
         let saved_cfg = app.hub.api.net().config();
         app.hub.net_draft.ensure_initialized(&saved_cfg);
@@ -2973,21 +3103,131 @@ pub fn render_settings(
             net_card = net_card.child(div().text_xs().text_color(pal.err_red).child(err.to_string()));
         }
         if let Some(ref rep) = app.hub.diag_report {
-            net_card = net_card.child(
+            let proxy_label = app
+                .hub
+                .api
+                .net()
+                .config()
+                .upstream_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| {
+                    let after_scheme = u.split_once("://").map(|(_, rest)| rest).unwrap_or(u);
+                    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+                    if host_port.is_empty() {
+                        "Вкл".to_string()
+                    } else {
+                        host_port.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "Выкл".to_string());
+            let badge = |label: String, ok: bool| {
                 div()
-                    .text_xs()
-                    .text_color(if rep.overall_ok { pal.ok_green } else { pal.warn_amber })
-                    .child(format!(
-                        "DoH:{} ({}ms) · API:{} ({}ms) · CDN:{} ({}ms) — {}",
-                        if rep.doh_ok { "OK" } else { "FAIL" },
-                        rep.doh_latency_ms,
-                        if rep.api_ok { "OK" } else { "FAIL" },
-                        rep.api_latency_ms,
-                        if rep.audio_cdn_ok { "OK" } else { "FAIL" },
-                        rep.cdn_latency_ms,
-                        rep.recommendation
-                    )),
-            );
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .bg(if ok {
+                        rgba_u8(34, 197, 94, if pal.is_light { 24 } else { 32 })
+                    } else {
+                        rgba_u8(245, 158, 11, if pal.is_light { 24 } else { 34 })
+                    })
+                    .border_1()
+                    .border_color(if ok {
+                        rgba_u8(34, 197, 94, 70)
+                    } else {
+                        rgba_u8(245, 158, 11, 80)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if ok { pal.ok_green } else { pal.warn_amber })
+                    .child(label)
+            };
+            let mut diag_box = div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(badge(format!("DoH · {} мс", rep.doh_latency_ms), rep.doh_ok))
+                        .child(badge(format!("API · {} мс", rep.api_latency_ms), rep.api_ok))
+                        .child(badge(format!("CDN · {} мс", rep.cdn_latency_ms), rep.audio_cdn_ok))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(pal.glass)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(10.5))
+                                .text_color(pal.text_secondary)
+                                .child(format!("Стратегия: {}", rep.active_strategy)),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(pal.glass)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(10.5))
+                                .text_color(pal.text_secondary)
+                                .child(format!("Прокси: {proxy_label}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if rep.overall_ok {
+                            pal.ok_green
+                        } else {
+                            pal.warn_amber
+                        })
+                        .child(rep.recommendation.clone()),
+                );
+            if !rep.steps.is_empty() {
+                let mut steps_col = div().flex().flex_col().gap(px(3.0));
+                for st in rep.steps.iter().take(12) {
+                    let st_col = if st.ok { pal.ok_green } else { pal.err_red };
+                    let suffix = if let Some(ref cat) = st.error_category {
+                        format!("{} мс · {cat}", st.latency_ms)
+                    } else {
+                        format!("{} мс", st.latency_ms)
+                    };
+                    steps_col = steps_col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(999.0)).bg(st_col).flex_shrink_0())
+                                    .child(div().text_color(pal.text_secondary).truncate().child(st.name.clone())),
+                            )
+                            .child(div().flex_shrink_0().text_color(pal.text_muted).child(suffix)),
+                    );
+                }
+                diag_box = diag_box.child(steps_col);
+            }
+            net_card = net_card.child(diag_box);
         }
         adv_col = adv_col.child(net_card);
 
@@ -3263,7 +3503,87 @@ pub fn render_settings(
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(divider_col)
-                .child(logout_btn),
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(logout_btn)
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .id("settings_link_tg")
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .hover(|s| s.text_color(pal.text_primary))
+                                        .child("Telegram")
+                                        .on_click(|_, _, _| {
+                                            open_allowed_link("https://t.me/nimbusclient");
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.text_muted)
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings_link_gh")
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .hover(|s| s.text_color(pal.text_primary))
+                                        .child("GitHub")
+                                        .on_click(|_, _, _| {
+                                            open_allowed_link(
+                                                "https://github.com/NimbusMusic/nimbus",
+                                            );
+                                        }),
+                                ),
+                        )
+                        .child({
+                            let ver_has_update = app.hub.available_update.is_some();
+                            div()
+                                .id("settings_version_btn")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(10.5))
+                                .text_color(pal.text_muted)
+                                .hover(|s| s.text_color(pal.text_primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.hub.available_update.is_some() {
+                                        this.hub.open_update_modal();
+                                    } else {
+                                        this.hub.open_current_changelog_modal();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "© 2026 Nimbus · GPL-3.0 · v{}",
+                                    rc_core::CURRENT_VERSION
+                                ))
+                                .children(ver_has_update.then(|| {
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(999.0))
+                                        .bg(pal.accent)
+                                }))
+                        }),
+                ),
         );
 
     let scroll_content = div()
@@ -3443,7 +3763,7 @@ pub fn render_diagnostics_section(
                         m.max_frame_ms,
                         m.hitch_50_count,
                         m.hitch_100_count,
-                        m.ram_mib.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into())
+                        m.ram_mib.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into())
                     )),
             )
             .child(
@@ -3452,8 +3772,8 @@ pub fn render_diagnostics_section(
                     .text_color(pal.text_secondary)
                     .child(format!(
                         "Startup DB:{}ms 1stFrame:{}ms · Audio buf {:.1}s (ur:{} lock:{}) · Tex {} ({}h/{}ev)",
-                        st.storage_open_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into()),
-                        st.first_frame_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into()),
+                        st.storage_open_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
+                        st.first_frame_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
                         m.audio_buffered_secs,
                         m.pcm_underruns,
                         m.pcm_lock_misses,
@@ -3530,4 +3850,42 @@ pub fn render_diagnostics_section(
     }
 
     card.into_any_element()
+}
+
+fn open_allowed_link(url: &str) {
+    if !matches!(
+        url,
+        "https://t.me/nimbusclient" | "https://github.com/NimbusMusic/nimbus"
+    ) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lpoperation: *const u16,
+                lpfile: *const u16,
+                lpparameters: *const u16,
+                lpdirectory: *const u16,
+                nshowcmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                5,
+            );
+        }
+    }
 }

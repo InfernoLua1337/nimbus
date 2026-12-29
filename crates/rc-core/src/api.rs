@@ -257,7 +257,7 @@ fn parse_mutation_response(op: MutationOp, resp: &rc_net::HttpResponse) -> Resul
             }
             403 => {
                 return Err(anyhow!(
-                    "SoundCloud отклонил операцию «{label}» (HTTP 403 Forbidden — нет прав доступа или ограничение API, без подтверждённой CAPTCHA)."
+                    "SoundCloud отклонил операцию «{label}» (HTTP 403 Forbidden - нет прав доступа или ограничение API, без подтверждённой CAPTCHA)."
                 ));
             }
             429 => {
@@ -795,6 +795,10 @@ impl SoundCloudApi {
 
     pub fn has_token(&self) -> bool {
         self.oauth_token.read().is_some()
+    }
+
+    pub fn oauth_token_cloned(&self) -> Option<String> {
+        self.oauth_token.read().clone()
     }
 
     pub fn session_generation(&self) -> u64 {
@@ -1471,7 +1475,7 @@ impl SoundCloudApi {
                 && (row.track_id & 0x8000_0000_0000_0000) == 0
                 && seen_seed.insert(row.track_id)
             {
-                seed_ids.push((row.track_id, format!("{} — {}", row.artist, row.title)));
+                seed_ids.push((row.track_id, format!("{} - {}", row.artist, row.title)));
                 if seed_ids.len() >= 3 {
                     break;
                 }

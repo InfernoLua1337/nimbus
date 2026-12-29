@@ -163,6 +163,8 @@ pub struct PlaybackSnapshot {
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub queue: Arc<Vec<Track>>,
+    pub queue_sources: Arc<Vec<Option<String>>>,
+    pub queue_origin: Option<String>,
     pub queue_index: usize,
     pub spectrum: [f32; SPECTRUM_BARS],
     /// Smoothed sub-bass (25–72 Hz) energy in `0.0..=1.0` with independent auto-gain (pre-gain/pre-FX).
@@ -1371,8 +1373,17 @@ impl AudioEngine {
         self.refresh_discord_activity();
     }
 
+    pub fn set_discord_activity_label(&self, label: Option<String>) {
+        self.discord.set_activity_label(label);
+        self.refresh_discord_activity();
+    }
+
     pub fn discord_status(&self) -> DiscordStatus {
         self.discord.status()
+    }
+
+    pub fn take_discord_join_requests(&self) -> Vec<String> {
+        self.discord.take_join_requests()
     }
 
     fn update_discord_track(&self, track: &Track, is_playing: bool, position_secs: f64) {
@@ -1386,7 +1397,7 @@ impl AudioEngine {
         if let Some(track) = snapshot.current_track {
             self.update_discord_track(&track, snapshot.state.is_active(), snapshot.position_secs);
         } else {
-            self.discord.clear_activity();
+            self.discord.update_idle();
         }
     }
 
@@ -2054,6 +2065,15 @@ impl AudioEngine {
     }
 
     pub fn play_queue(self: &Arc<Self>, queue: Vec<Track>, start_index: usize) {
+        self.play_queue_from(queue, start_index, None);
+    }
+
+    pub fn play_queue_from(
+        self: &Arc<Self>,
+        queue: Vec<Track>,
+        start_index: usize,
+        origin: Option<String>,
+    ) {
         if self.is_jam_guest_locked() || queue.is_empty() {
             return;
         }
@@ -2065,7 +2085,7 @@ impl AudioEngine {
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
-            m.queue_state.replace_all(queue, idx);
+            m.queue_state.replace_all_with_source(queue, idx, origin);
             m.state = PlayState::Loading;
             m.error = None;
             m.consecutive_failures = 0;
@@ -2238,15 +2258,16 @@ impl AudioEngine {
                     .storage()
                     .set_json("wave_recent_seen", &updated_seen);
                 let user_paused = !initial && m.state == PlayState::Paused;
+                let wave_label = Some("Моя волна".to_string());
                 if initial {
-                    m.queue_state.replace_all(tracks, 0);
+                    m.queue_state.replace_all_with_source(tracks, 0, wave_label);
                 } else {
                     if m.queue_state.len() > 150 {
                         let trim = m.queue_state.len() - 150;
                         m.queue_state.trim_front(trim);
                     }
                     let next_idx = m.queue_state.len();
-                    m.queue_state.extend_end(tracks);
+                    m.queue_state.extend_end_with_source(tracks, wave_label);
                     if user_paused {
                         return;
                     }
@@ -2289,6 +2310,16 @@ impl AudioEngine {
         start_index: usize,
         offset_secs: f64,
     ) {
+        self.play_at_offset_from(queue, start_index, offset_secs, None);
+    }
+
+    pub fn play_at_offset_from(
+        self: &Arc<Self>,
+        queue: Vec<Track>,
+        start_index: usize,
+        offset_secs: f64,
+        origin: Option<String>,
+    ) {
         if self.is_jam_guest_locked() || queue.is_empty() {
             return;
         }
@@ -2300,7 +2331,7 @@ impl AudioEngine {
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
-            m.queue_state.replace_all(queue, idx);
+            m.queue_state.replace_all_with_source(queue, idx, origin);
             m.state = PlayState::Loading;
             m.error = None;
             m.consecutive_failures = 0;
@@ -2473,11 +2504,15 @@ impl AudioEngine {
     }
 
     pub fn enqueue_next(&self, track: Track) {
+        self.enqueue_next_from(track, None);
+    }
+
+    pub fn enqueue_next_from(&self, track: Track, origin: Option<String>) {
         if self.is_jam_guest_locked() {
             return;
         }
         let mut m = self.meta.write();
-        m.queue_state.enqueue_next(track);
+        m.queue_state.enqueue_next_with_source(track, origin);
         drop(m);
         self.persist_session_now();
     }
@@ -2501,18 +2536,23 @@ impl AudioEngine {
         if fresh.is_empty() {
             return false;
         }
-        m.queue_state.insert_batch_after_current(fresh);
+        m.queue_state
+            .insert_batch_after_current_with_source(fresh, Some("Похожие".to_string()));
         drop(m);
         self.persist_session_now();
         true
     }
 
     pub fn enqueue_end(&self, track: Track) {
+        self.enqueue_end_from(track, None);
+    }
+
+    pub fn enqueue_end_from(&self, track: Track, origin: Option<String>) {
         if self.is_jam_guest_locked() {
             return;
         }
         let mut m = self.meta.write();
-        m.queue_state.enqueue_end(track);
+        m.queue_state.enqueue_end_with_source(track, origin);
         drop(m);
         self.persist_session_now();
     }
@@ -3136,6 +3176,73 @@ impl AudioEngine {
         self.advance_next(None);
     }
 
+    fn spawn_auto_radio_next(
+        self: &Arc<Self>,
+        seed_track: Track,
+        request: u64,
+        expected_gen: u64,
+    ) {
+        let eng = self.clone();
+        let api = self.api.clone();
+        let session = api.session_generation();
+        self.rt.spawn(async move {
+            let res = api.get_related_tracks(seed_track.id, 15).await;
+            let next_to_play = {
+                let mut m = eng.meta.write();
+                if m.wave_request != request
+                    || eng.load_generation.load(Ordering::Acquire) != expected_gen
+                {
+                    return;
+                }
+                if api.session_generation() != session
+                    || eng.jam_guest_locked.load(Ordering::Acquire)
+                {
+                    m.radio_loading = false;
+                    return;
+                }
+                m.radio_loading = false;
+                let user_paused = m.state == PlayState::Paused;
+                match res {
+                    Ok(rel) if !rel.is_empty() => {
+                        let existing: std::collections::HashSet<u64> =
+                            m.queue_state.tracks_slice().iter().map(|t| t.id).collect();
+                        let fresh: Vec<Track> = rel
+                            .into_iter()
+                            .filter(|t| !existing.contains(&t.id))
+                            .collect();
+                        if fresh.is_empty() {
+                            m.state = PlayState::Paused;
+                            None
+                        } else {
+                            let next_idx = m.queue_state.len();
+                            m.queue_state
+                                .extend_end_with_source(fresh, Some("Автомикс".to_string()));
+                            if user_paused {
+                                None
+                            } else {
+                                m.state = PlayState::Loading;
+                                m.queue_state
+                                    .jump_to(next_idx)
+                                    .map(|tr| (tr, eng.bump_load_generation()))
+                            }
+                        }
+                    }
+                    _ => {
+                        m.state = PlayState::Paused;
+                        None
+                    }
+                }
+            };
+            if let Some((tr, load_gen)) = next_to_play {
+                eng.persist_session_now();
+                eng.start_loading_track_for_gen(tr, None, load_gen, None);
+            } else {
+                eng.smtc.lock().set_status(false);
+                eng.refresh_discord_activity();
+            }
+        });
+    }
+
     fn advance_next(self: &Arc<Self>, mixed: Option<(u64, f64)>) {
         self.advance_next_inner(mixed, false);
     }
@@ -3190,7 +3297,9 @@ impl AudioEngine {
                 m.queue_state
                     .advance_next_skipping_unavailable(personal_wave, repeat_all, &unavail)
             } else {
-                m.queue_state.advance_next(personal_wave, 0)
+                let empty = std::collections::HashSet::new();
+                m.queue_state
+                    .advance_next_skipping_unavailable(personal_wave, repeat_all, &empty)
             };
             let Some(track) = picked else {
                 if skip_unavailable {
@@ -3198,9 +3307,21 @@ impl AudioEngine {
                     self.atomics.buffering.store(false, Ordering::Release);
                     m.state = PlayState::Error;
                     m.error = Some("Все доступные треки в очереди недоступны.".to_string());
-                } else {
-                    m.state = PlayState::Finished;
+                    return;
                 }
+                if m.auto_radio && !m.radio_loading {
+                    if let Some(seed_track) = m.queue_state.current_track().cloned() {
+                        if !seed_track.is_local() {
+                            m.radio_loading = true;
+                            let request = m.wave_request;
+                            let expected_gen = self.load_generation.load(Ordering::Acquire);
+                            drop(m);
+                            self.spawn_auto_radio_next(seed_track, request, expected_gen);
+                            return;
+                        }
+                    }
+                }
+                m.state = PlayState::Finished;
                 return;
             };
             m.wave_request = m.wave_request.wrapping_add(1);
@@ -3387,7 +3508,7 @@ impl AudioEngine {
             let mut ok = 0usize;
             let mut fail = 0usize;
             for tr in cloud_tracks {
-                let title = format!("{} — {}", tr.user.display_name(), tr.title);
+                let title = format!("{} - {}", tr.user.display_name(), tr.title);
                 if !eng.download_prog.lock().begin_track(title) {
                     break;
                 }
@@ -3512,6 +3633,8 @@ impl AudioEngine {
             shuffle: m.queue_state.shuffle,
             repeat: m.repeat,
             queue: m.queue_state.tracks_arc(),
+            queue_sources: m.queue_state.sources_arc(),
+            queue_origin: m.queue_state.default_source().map(str::to_owned),
             queue_index: m.queue_state.current_index(),
             spectrum: self.atomics.read_spectrum(),
             sub_bass_energy: self.atomics.read_sub_bass(),

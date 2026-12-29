@@ -15,6 +15,7 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_RELEASES_URL: &str = "https://github.com/NimbusMusic/nimbus/releases/latest";
 const REPO: &str = match option_env!("NIMBUS_RELEASE_REPO") {
     Some(s) => s,
     None => "",
@@ -287,6 +288,72 @@ pub async fn download_and_launch_update(
     _: impl FnMut(u64, u64) + Send,
 ) -> Result<()> {
     bail!("Обновление поддерживается только на Windows")
+}
+
+/// Validates that an informational release link is a clean `https://` URL on port 443
+/// with no embedded credentials, then opens it in the user's default browser.
+pub fn is_safe_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.port_or_known_default() == Some(443)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+pub fn open_release_url(url: &str) -> bool {
+    let target = if url.trim().is_empty() {
+        DEFAULT_RELEASES_URL
+    } else {
+        url.trim()
+    };
+    if !is_safe_release_url(target) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lpoperation: *const u16,
+                lpfile: *const u16,
+                lpparameters: *const u16,
+                lpdirectory: *const u16,
+                nshowcmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                5, // SW_SHOW
+            )
+        };
+        rc > 32
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        false
+    }
 }
 
 /// Setup keeps a previous EXE; only a successfully rendered app marks it healthy.

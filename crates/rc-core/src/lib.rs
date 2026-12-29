@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod captcha;
+pub mod cloud_sync;
 pub mod dpapi;
 pub mod import;
 pub mod jam;
@@ -31,12 +32,17 @@ pub use lyrics::{
     fetch_track_lyrics_with_override, identify_track, normalize_plain_lyrics_lines,
     parse_and_clean_track, parse_lrc, parse_section_header, save_lyrics_offset,
 };
+pub use cloud_sync::{
+    AppReleaseInfo, CloudSyncClient, GlobalTrackEntry, LeaderboardEntry, LeaderboardPeriod,
+    PlaySyncResponse, PublicServerConfig, SYNC_BATCH_SIZE, ServerUpdateCheck, UserNimbusStatus,
+};
 pub use jam::{
     ClockEstimator, DEFAULT_JAM_HEALTH_URL, DEFAULT_JAM_WS_URL, FriendPresence,
     JAM_DRIFT_CHECK_INTERVAL_MS, JAM_SEEK_DRIFT_THRESHOLD_MS, JAM_SERVER_URL_ENV, JamClient,
     JamConnectionStatus, JamEventKind, JamIncoming, JamMember, JamRoomState, JamTrack,
     PresencePayload, compute_backoff_delay, compute_jam_sync_position_ms, compute_rtt_and_offset,
     default_jam_ws_url, health_url_from_ws_url, normalize_ws_url, now_unix_ms, should_seek_jam,
+    api_base_url_from_ws_url,
 };
 pub use models::{
     ArtistPage, FeedItem, FriendActivityItem, FriendActivityKind, HomeShelf, OfflineTrackEntry,
@@ -58,8 +64,9 @@ pub use storage::{
 };
 pub use tagging::{encode_ringtone_wav, inject_ogg_opus_tags};
 pub use updater::{
-    UpdateConfig, UpdateManifest, check_for_update, download_and_launch_update, is_newer_version,
-    mark_startup_ok, release_manifest_url, updates_configured,
+    CURRENT_VERSION, DEFAULT_RELEASES_URL, UpdateConfig, UpdateManifest, check_for_update,
+    download_and_launch_update, is_newer_version, is_safe_release_url, mark_startup_ok,
+    open_release_url, release_manifest_url, updates_configured,
 };
 pub mod ipc;
 

@@ -7,7 +7,9 @@ use crate::views::{
 };
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 use rc_audio::PlaybackSnapshot;
-use rc_core::{FriendActivityItem, FriendActivityKind, FriendPresence, JamConnectionStatus};
+use rc_core::{
+    FriendActivityItem, FriendActivityKind, FriendPresence, JamConnectionStatus, LeaderboardPeriod,
+};
 use rc_ui_core::i18n::loc;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -154,6 +156,7 @@ pub fn render_friends(
         SharedString::from(format!("Взаимные ({})", app.hub.social.mutual_friends.len())),
         SharedString::from(format!("Подписки ({})", app.hub.social.followings.len())),
         SharedString::from(format!("Подписчики ({})", app.hub.social.followers.len())),
+        SharedString::from(loc("Top", "Топ")),
     ];
     let fr_tabs = sliding_pill_bar(
         app,
@@ -169,9 +172,72 @@ pub fn render_friends(
         cx,
         |this, idx, cx| {
             this.friends_tab = idx as u8;
+            if idx == 3 && this.hub.leaderboard.is_empty() && !this.hub.leaderboard_loading {
+                let p = this.hub.leaderboard_period;
+                this.hub.refresh_leaderboard(p);
+            }
             cx.notify();
         },
     );
+
+    if ftab == 3 {
+        let board_view = render_leaderboard_panel(app, pal, cx);
+        return div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px(px(pad_x))
+            .pt(px(78.0))
+            .pb(px(108.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text_primary)
+                            .child(loc("Friends & Community", "Друзья и Сообщество")),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(fr_tabs)
+                            .child(
+                                icon_btn(
+                                    "fr_lb_refresh",
+                                    "icons/refresh.svg",
+                                    32.0,
+                                    15.0,
+                                    pal.text_secondary,
+                                    pal.glass,
+                                    pal.glass_elevated,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let p = this.hub.leaderboard_period;
+                                    this.hub.refresh_leaderboard(p);
+                                    this.hub.trigger_cloud_play_sync();
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .child(board_view)
+            .into_any_element();
+    }
 
     // Show ONLY actively playing friends (`is_playing == true`) in "Сейчас слушают" / Live.
     // Paused friends stay calmly in the regular friends list below without a misleading green Live badge.
@@ -556,7 +622,7 @@ pub fn render_friends(
                 } else {
                     loc(
                         "Nobody here yet. Follow artists & friends!",
-                        "Здесь пока пусто — подписывайся на друзей и артистов!",
+                        "Здесь пока пусто - подписывайся на друзей и артистов!",
                     )
                 }),
         );
@@ -1199,6 +1265,284 @@ pub fn render_friends(
                         ),
                 ),
         )
+        .into_any_element()
+}
+
+fn render_leaderboard_panel(
+    app: &mut NimbusGpuiApp,
+    pal: &GpuiPalette,
+    cx: &mut Context<NimbusGpuiApp>,
+) -> AnyElement {
+    let period = app.hub.leaderboard_period;
+    let period_idx = match period {
+        LeaderboardPeriod::Days7 => 0,
+        LeaderboardPeriod::Days30 => 1,
+        LeaderboardPeriod::AllTime => 2,
+    };
+    let period_labels = [
+        SharedString::from(loc("7 days", "7 дней")),
+        SharedString::from(loc("30 days", "30 дней")),
+        SharedString::from(loc("All time", "Всё время")),
+    ];
+    let period_bar = sliding_pill_bar(
+        app,
+        "lb_period_seg",
+        &period_labels,
+        Some(period_idx),
+        12.5,
+        5.0,
+        pal.glass_elevated,
+        pal.card_hover,
+        pal,
+        true,
+        cx,
+        |this, idx, cx| {
+            let next = match idx {
+                0 => LeaderboardPeriod::Days7,
+                1 => LeaderboardPeriod::Days30,
+                _ => LeaderboardPeriod::AllTime,
+            };
+            this.hub.refresh_leaderboard(next);
+            cx.notify();
+        },
+    );
+
+    let show_me = app.hub.prefs.show_in_leaderboard;
+    let my_uid = app.hub.current_user_id();
+    let acc = pal.accent_rgb;
+    let active_accent = readable_accent(pal);
+
+    let privacy_pill = div()
+        .id("lb_privacy_btn")
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(99.0))
+        .cursor_pointer()
+        .bg(if show_me {
+            rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 34 } else { 42 })
+        } else {
+            pal.glass_elevated
+        })
+        .border_1()
+        .border_color(if show_me {
+            rgba_u8(acc[0], acc[1], acc[2], 120)
+        } else {
+            pal.glass_rim
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if show_me {
+            active_accent
+        } else {
+            pal.text_secondary
+        })
+        .child(if show_me {
+            loc("Visible in top", "Я в топе: вкл")
+        } else {
+            loc("Hidden from top", "Я в топе: скрыт")
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            let next = !this.hub.prefs.show_in_leaderboard;
+            this.hub.set_show_in_leaderboard(next);
+            cx.notify();
+        }));
+
+    let mut list = div()
+        .id("lb_scroll")
+        .flex_1()
+        .min_w_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .pr(px(4.0));
+
+    if app.hub.leaderboard_loading && app.hub.leaderboard.is_empty() {
+        list = list.child(
+            div()
+                .py(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(pal.text_secondary)
+                .child(loc("Loading leaderboard…", "Загрузка топа…")),
+        );
+    } else if let Some(ref err) = app.hub.leaderboard_error
+        && app.hub.leaderboard.is_empty()
+    {
+        list = list.child(
+            div()
+                .py(px(36.0))
+                .px(px(16.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(loc("Server unavailable", "Сервер недоступен")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_muted)
+                        .child(err.clone()),
+                ),
+        );
+    } else if app.hub.leaderboard.is_empty() {
+        list = list.child(
+            div()
+                .py(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(pal.text_secondary)
+                .child(loc(
+                    "No listening activity recorded for this period yet",
+                    "За этот период пока нет прослушиваний",
+                )),
+        );
+    } else {
+        for entry in app.hub.leaderboard.clone() {
+            let is_me = my_uid == Some(entry.sc_user_id);
+            let av = app
+                .images
+                .get_or_load(entry.avatar_url.as_deref().unwrap_or(""));
+            let rank_color = match entry.rank {
+                1 => rgba_u8(255, 206, 68, 255),
+                2 => rgba_u8(204, 214, 228, 255),
+                3 => rgba_u8(214, 146, 94, 255),
+                _ => pal.text_muted,
+            };
+            let hours = entry.total_minutes / 60;
+            let mins = entry.total_minutes % 60;
+            let time_label = if hours > 0 {
+                format!("{hours} {} {mins} {}", loc("h", "ч"), loc("m", "м"))
+            } else {
+                format!("{mins} {}", loc("min", "мин"))
+            };
+            list = list.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
+                    .bg(if is_me {
+                        rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 28 } else { 36 })
+                    } else {
+                        pal.glass_elevated
+                    })
+                    .border_1()
+                    .border_color(if is_me {
+                        rgba_u8(acc[0], acc[1], acc[2], 140)
+                    } else {
+                        pal.glass_rim
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(32.0))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rank_color)
+                            .child(format!("#{}", entry.rank)),
+                    )
+                    .child(artwork_box(av, 36.0, 18.0, pal))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(entry.username),
+                            )
+                            .when(is_me, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(99.0))
+                                        .bg(rgba_u8(acc[0], acc[1], acc[2], 48))
+                                        .text_xs()
+                                        .text_color(active_accent)
+                                        .child(loc("You", "Вы")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child(format!("{} {}", entry.plays, loc("plays", "просл."))),
+                    )
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(time_label),
+                    ),
+            );
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .p(px(18.0))
+        .rounded(px(22.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.glass_rim)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.text_primary)
+                                .child(loc("Top Listeners", "Топ слушателей")),
+                        )
+                        .child(period_bar),
+                )
+                .child(privacy_pill),
+        )
+        .child(list)
         .into_any_element()
 }
 

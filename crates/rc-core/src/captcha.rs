@@ -521,7 +521,7 @@ mod wv2_session {
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
     const WINDOW_CLASS_NAME: PCWSTR = w!("NimbusWebView2SessionWindow");
-    const WINDOW_TITLE: PCWSTR = w!("Проверка безопасности — Nimbus");
+    const WINDOW_TITLE: PCWSTR = w!("Проверка безопасности - Nimbus");
     const SOUNDCLOUD_COOKIE_URI: PCWSTR = w!("https://soundcloud.com");
     const CAPTCHA_COOKIE_URI: PCWSTR = w!("https://geo.captcha-delivery.com");
     const WM_USER_EXEC_CMD: u32 = WM_APP + 10;

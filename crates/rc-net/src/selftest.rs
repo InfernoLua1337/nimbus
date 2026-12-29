@@ -139,7 +139,7 @@ pub async fn run_quick_selftest(net: &NetClient, auto_recover: bool) -> QuickSel
         )
     } else if api_state == ProbeEndpointState::Forbidden {
         format!(
-            "Узел API достигнут, но доступ запрещён (HTTP 403 — проверь прокси/регион) · {ping_ms} мс"
+            "Узел API достигнут, но доступ запрещён (HTTP 403 - проверь прокси/регион) · {ping_ms} мс"
         )
     } else {
         format!(

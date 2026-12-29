@@ -125,8 +125,8 @@ impl ActiveSeason {
                 loc("Now: New Year (forced)", "Сейчас: Новый год (вручную)")
             }
             (_, Self::WinterNewYear) => loc(
-                "Now: New Year (Dec 15 – Jan 15)",
-                "Сейчас: Новый год (15 дек – 15 янв)",
+                "Now: New Year (Dec 15 - Jan 15)",
+                "Сейчас: Новый год (15 дек - 15 янв)",
             ),
             (_, Self::None) => loc("Now: no effect", "Сейчас: без эффекта"),
         }

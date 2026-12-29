@@ -289,6 +289,7 @@ pub struct NimbusGpuiApp {
     last_jam_host_sync_at: Instant,
     applying_remote_state: bool,
     last_discord_jam: Option<(String, usize)>,
+    last_discord_activity: Option<String>,
     jam_guest_loading_track_id: Option<u64>,
     jam_guest_awaiting_ready_seek: Option<u64>,
     jam_guest_failed_track_id: Option<u64>,
@@ -365,6 +366,7 @@ pub struct NimbusGpuiApp {
     hotkey_like_enabled_atomic: Arc<AtomicBool>,
     hotkey_like_pending: Arc<AtomicU64>,
     last_toast_seq: u64,
+    last_island_update_ver: Option<String>,
     last_auto_track_id: u64,
     last_prefetched_next_id: u64,
     start_instant: Instant,
@@ -650,6 +652,7 @@ impl NimbusGpuiApp {
             last_jam_host_sync_at: Instant::now() - Duration::from_secs(60),
             applying_remote_state: false,
             last_discord_jam: None,
+            last_discord_activity: None,
             jam_guest_loading_track_id: None,
             jam_guest_awaiting_ready_seek: None,
             jam_guest_failed_track_id: None,
@@ -726,6 +729,7 @@ impl NimbusGpuiApp {
             hotkey_like_enabled_atomic,
             hotkey_like_pending,
             last_toast_seq: 0,
+            last_island_update_ver: None,
             last_auto_track_id: 0,
             last_prefetched_next_id: 0,
             start_instant: Instant::now(),
@@ -799,8 +803,8 @@ impl NimbusGpuiApp {
             self.hub.push_toast_with_kind(
                 rc_ui_core::hub::ToastKind::Info,
                 loc(
-                    "Playback is controlled by the host — leave Jam to play My Wave",
-                    "Воспроизведением управляет хост — выйдите из Jam, чтобы включить Мою волну",
+                    "Playback is controlled by the host - leave Jam to play My Wave",
+                    "Воспроизведением управляет хост - выйдите из Jam, чтобы включить Мою волну",
                 ),
             );
         }
@@ -955,6 +959,43 @@ impl NimbusGpuiApp {
         }
     }
 
+    fn current_queue_origin(&self) -> String {
+        use rc_ui_core::prefs::{LibraryTab, NavPage};
+        match self.hub.page {
+            NavPage::Home => "Главная".to_string(),
+            NavPage::Feed => "Лента".to_string(),
+            NavPage::Reels => "Рилсы".to_string(),
+            NavPage::Friends => "Друзья".to_string(),
+            NavPage::Search => "Поиск".to_string(),
+            NavPage::Stats => "Итоги".to_string(),
+            NavPage::TrackDetail => "Трек".to_string(),
+            NavPage::Artist => self
+                .hub
+                .current_artist
+                .as_ref()
+                .map(|a| a.profile.display_name().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("Артист · {n}"))
+                .unwrap_or_else(|| "Артист".to_string()),
+            NavPage::PlaylistDetail => self
+                .hub
+                .current_playlist
+                .as_ref()
+                .map(|p| p.title.clone())
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("Плейлист · {t}"))
+                .unwrap_or_else(|| "Плейлист".to_string()),
+            NavPage::Library => match self.hub.library_tab {
+                LibraryTab::Likes => "Лайки".to_string(),
+                LibraryTab::Playlists => "Плейлисты".to_string(),
+                LibraryTab::History => "История".to_string(),
+                LibraryTab::Offline => "Офлайн".to_string(),
+                LibraryTab::Local => "Локальные".to_string(),
+            },
+            NavPage::Settings => "Очередь".to_string(),
+        }
+    }
+
     pub fn player_play_queue(&mut self, queue: Vec<rc_core::Track>, start_index: usize) {
         if self.hub.jam_is_guest() {
             self.notify_host_controls_only();
@@ -966,7 +1007,8 @@ impl NimbusGpuiApp {
         self.reels_queue_active = false;
         let idx = start_index.min(queue.len() - 1);
         let cur = queue[idx].clone();
-        self.audio.play_queue(queue.clone(), idx);
+        let origin = self.current_queue_origin();
+        self.audio.play_queue_from(queue.clone(), idx, Some(origin));
         if self.hub.jam_is_host() {
             let upcoming: Vec<rc_core::JamTrack> = queue
                 .iter()
@@ -1003,7 +1045,9 @@ impl NimbusGpuiApp {
         }
         let idx = start_index.min(queue.len() - 1);
         let cur = queue[idx].clone();
-        self.audio.play_at_offset(queue.clone(), idx, offset_secs);
+        let origin = self.current_queue_origin();
+        self.audio
+            .play_at_offset_from(queue.clone(), idx, offset_secs, Some(origin));
         if self.hub.jam_is_host() {
             let ms = (offset_secs.max(0.0) * 1000.0).round() as u64;
             let upcoming: Vec<rc_core::JamTrack> = queue
@@ -1044,7 +1088,8 @@ impl NimbusGpuiApp {
             }
             return;
         }
-        self.audio.enqueue_next(track);
+        self.audio
+            .enqueue_next_from(track, Some("Вручную · далее".to_string()));
         self.hub.push_toast_with_kind(
             rc_ui_core::hub::ToastKind::Success,
             loc("Queued next", "Будет играть следующим"),
@@ -1070,7 +1115,8 @@ impl NimbusGpuiApp {
             }
             return;
         }
-        self.audio.enqueue_end(track);
+        self.audio
+            .enqueue_end_from(track, Some("Вручную".to_string()));
         self.hub.push_toast_with_kind(
             rc_ui_core::hub::ToastKind::Success,
             loc("Added to queue", "Добавлено в очередь"),
@@ -1184,6 +1230,76 @@ impl NimbusGpuiApp {
                 .set_discord_jam(desired_discord_jam.map(|(code, member_count)| {
                     rc_audio::DiscordJamContext { code, member_count }
                 }));
+        }
+
+        let desired_discord_activity: Option<String> = if self.karaoke_mode {
+            Some("В караоке".to_string())
+        } else {
+            let label = match self.hub.page {
+                NavPage::Home => {
+                    if self.audio.snapshot().auto_radio {
+                        "Моя волна".to_string()
+                    } else {
+                        "Главная".to_string()
+                    }
+                }
+                NavPage::Feed => "Лента".to_string(),
+                NavPage::Reels => "Листает Рилсы".to_string(),
+                NavPage::Friends => "Друзья".to_string(),
+                NavPage::Library => "Медиатека".to_string(),
+                NavPage::Search => "Поиск".to_string(),
+                NavPage::Stats => "Итоги года".to_string(),
+                NavPage::TrackDetail => self
+                    .hub
+                    .current_track_detail
+                    .as_ref()
+                    .map(|t| t.title.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|title| format!("Трек · {title}"))
+                    .unwrap_or_else(|| "Страница трека".to_string()),
+                NavPage::Artist => self
+                    .hub
+                    .current_artist
+                    .as_ref()
+                    .map(|a| a.profile.display_name().trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|name| format!("Артист · {name}"))
+                    .unwrap_or_else(|| "Профиль артиста".to_string()),
+                NavPage::PlaylistDetail => self
+                    .hub
+                    .current_playlist
+                    .as_ref()
+                    .map(|pl| {
+                        let kind = pl.release_kind_ru();
+                        let title = pl.title.trim();
+                        if !title.is_empty() {
+                            format!("{kind} · {title}")
+                        } else {
+                            kind.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "Плейлист".to_string()),
+                NavPage::Settings => "Настройки".to_string(),
+            };
+            Some(label)
+        };
+        if desired_discord_activity != self.last_discord_activity {
+            self.last_discord_activity = desired_discord_activity.clone();
+            self.audio
+                .set_discord_activity_label(desired_discord_activity);
+        }
+
+        // Handle native Spotify-style Discord `ACTIVITY_JOIN` chat invites.
+        for join_code in self.audio.take_discord_join_requests() {
+            self.island_state
+                .lock()
+                .push_command(crate::island::IslandCommand::OpenMain);
+            self.hub.navigate_to(NavPage::Friends);
+            self.hub.jam_join_room(&join_code);
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Info,
+                format!("Подключаюсь к Jam {join_code} из Discord..."),
+            );
         }
 
         // 2. Apply any resolved non-Jam friend play request (e.g. "Включить" on live friend).
@@ -2142,7 +2258,7 @@ impl NimbusGpuiApp {
                 ),
                 22..=26 => (
                     "Эпоха стриминга".to_string(),
-                    "Свежие релизы и хиты последних лет — твоя база.".to_string(),
+                    "Свежие релизы и хиты последних лет - твоя база.".to_string(),
                 ),
                 27..=32 => (
                     "Золотая эра SoundCloud".to_string(),
@@ -2154,7 +2270,7 @@ impl NimbusGpuiApp {
                 ),
                 41..=52 => (
                     "ДНК нулевых".to_string(),
-                    "Вкус с выдержкой — проверенный звук прошлых эпох.".to_string(),
+                    "Вкус с выдержкой - проверенный звук прошлых эпох.".to_string(),
                 ),
                 _ => (
                     "Старая школа".to_string(),
@@ -2508,6 +2624,31 @@ impl NimbusGpuiApp {
                     _ => "Nimbus".into(),
                 };
                 st.notif_sub = crate::views::clean_toast_text(&toast_text);
+            }
+        }
+        // Always surface available updates in Dynamic Island once per version at launch,
+        // even if another toast (e.g. login success) arrived on the same frame.
+        if let Some(ref rel) = self.hub.available_update {
+            let dismissed = self.hub.update_dismissed_version.as_deref() == Some(rel.version.as_str());
+            let already_shown = self.last_island_update_ver.as_deref() == Some(rel.version.as_str());
+            if !dismissed && !already_shown {
+                let ver = rel.version.clone();
+                self.last_island_update_ver = Some(ver.clone());
+                self.ensure_island_window();
+                {
+                    let mut st = self.island_state.lock();
+                    st.notif_seq = st.notif_seq.wrapping_add(1);
+                    st.notif_is_error = false;
+                    st.notif_kind = crate::island::IslandNotifKind::Info;
+                    st.notif_can_retry_like = false;
+                    st.notif_title = format!("Nimbus v{ver}");
+                    st.notif_sub = loc(
+                        "Update available - click to view",
+                        "Доступно обновление - нажми",
+                    )
+                    .into();
+                }
+                crate::island::wake_island_thread();
             }
         }
 
@@ -3097,11 +3238,23 @@ impl NimbusGpuiApp {
         if self.last_ipc_check.elapsed() >= Duration::from_millis(450) {
             self.last_ipc_check = Instant::now();
             for _ in 0..8 {
-                let Ok(Some(url)) = rc_core::ipc::take_soundcloud_url() else {
+                let Ok(Some(ev)) = rc_core::ipc::take_inbox_event() else {
                     break;
                 };
-                self.hub.search_query = url;
-                self.hub.submit_search();
+                match ev {
+                    rc_core::ipc::IpcLinkEvent::SoundCloudUrl(url) => {
+                        self.hub.search_query = url;
+                        self.hub.submit_search();
+                    }
+                    rc_core::ipc::IpcLinkEvent::JamJoin(code) => {
+                        self.hub.navigate_to(NavPage::Friends);
+                        self.hub.jam_join_room(&code);
+                        self.hub.push_toast_with_kind(
+                            rc_ui_core::hub::ToastKind::Info,
+                            format!("Подключаюсь к Jam {code}..."),
+                        );
+                    }
+                }
                 window.activate_window();
             }
         }
@@ -3187,6 +3340,8 @@ impl NimbusGpuiApp {
         if key.eq_ignore_ascii_case("escape") {
             if self.context_menu.is_some() {
                 self.close_context_menu();
+            } else if self.hub.whats_new_modal.is_some() {
+                self.hub.close_whats_new_modal();
             } else if self.snippet_modal.is_some() {
                 self.snippet_modal = None;
             } else if self.wave_tune_open {
@@ -3957,7 +4112,7 @@ impl gpui::Render for NimbusGpuiApp {
             if self.lyrics_manual_track_id != tr.id {
                 self.lyrics_manual_track_id = tr.id;
                 self.lyrics_manual_query =
-                    format!("{} — {}", tr.user.display_name(), tr.title);
+                    format!("{} - {}", tr.user.display_name(), tr.title);
             }
         }
 

@@ -23,6 +23,7 @@ tray-icon.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 windows-sys.workspace = true
+windows.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

@@ -1486,6 +1486,169 @@ pub fn render_artist(
                                 .text_xs()
                                 .text_color(pal.text_muted)
                                 .child(meta)
+                        }))
+                        .children(app.hub.artist_nimbus_status.get(&prof_id).filter(|s| s.registered).map(|st| {
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            let online = st.share_presence && st.is_online;
+                            let playing_title = if online && st.is_playing {
+                                st.track_title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            };
+                            let status_suffix = if !st.share_presence {
+                                None
+                            } else if st.is_online {
+                                Some(loc("online", "онлайн").to_string())
+                            } else if let Some(ts) = st.last_active_at {
+                                let diff = (now_secs - ts).max(0);
+                                let ago = if diff < 60 {
+                                    loc("just now", "только что").to_string()
+                                } else if diff < 3600 {
+                                    format!("{} {}", diff / 60, loc("min ago", "мин назад"))
+                                } else if diff < 86_400 {
+                                    format!("{} {}", diff / 3600, loc("h ago", "ч назад"))
+                                } else if diff < 86_400 * 2 {
+                                    loc("yesterday", "вчера").to_string()
+                                } else {
+                                    format!("{} {}", diff / 86_400, loc("d ago", "дн назад"))
+                                };
+                                Some(ago)
+                            } else {
+                                None
+                            };
+                            let dot_col = if online {
+                                rgba_u8(74, 222, 128, 255)
+                            } else {
+                                pal.text_muted
+                            };
+                            let dot_ring = rgba_u8(74, 222, 128, if pal.is_light { 42 } else { 52 });
+                            let shell_bg = if pal.is_light {
+                                rgba_u8(255, 255, 255, 168)
+                            } else {
+                                rgba_u8(14, 15, 20, 118)
+                            };
+                            let shell_rim = if pal.is_light {
+                                rgba_u8(15, 23, 42, 22)
+                            } else {
+                                rgba_u8(255, 255, 255, 28)
+                            };
+                            let has_second_line = playing_title.is_some();
+                            let mut card = div()
+                                .mt(px(6.0))
+                                .w_full()
+                                .max_w(px(236.0))
+                                .px(px(11.0))
+                                .py(px(if has_second_line { 8.0 } else { 6.0 }))
+                                .rounded(px(if has_second_line { 14.0 } else { 999.0 }))
+                                .bg(shell_bg)
+                                .border_1()
+                                .border_color(shell_rim)
+                                .shadow(vec![gpui::BoxShadow {
+                                    color: rgba_u8(0, 0, 0, if pal.is_light { 12 } else { 42 }).into(),
+                                    offset: gpui::point(px(0.0), px(4.0)),
+                                    blur_radius: px(14.0),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }])
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .w(px(12.0))
+                                                .h(px(12.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(999.0))
+                                                .bg(if online {
+                                                    dot_ring
+                                                } else {
+                                                    rgba_u8(0, 0, 0, 0)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(dot_col),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family("Golos Text")
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.text_primary)
+                                                .child("Nimbus"),
+                                        )
+                                        .children(status_suffix.map(|s| {
+                                            div()
+                                                .min_w_0()
+                                                .font_family("Golos Text")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(if online {
+                                                    if pal.is_light {
+                                                        rgba_u8(22, 163, 74, 255)
+                                                    } else {
+                                                        rgba_u8(134, 239, 172, 230)
+                                                    }
+                                                } else {
+                                                    pal.text_muted
+                                                })
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .truncate()
+                                                .child(s)
+                                        })),
+                                );
+                            if let Some(title) = playing_title {
+                                card = card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .pl(px(19.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            icon_svg("icons/wave.svg")
+                                                .size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_color(readable_accent(pal)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .font_family("Golos Text")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.text_secondary)
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .truncate()
+                                                .child(title),
+                                        ),
+                                );
+                            }
+                            card
                         })),
                 ),
         )
@@ -1985,6 +2148,9 @@ struct RepostsUiState {
     /// 0 = Crate Grid («Полка»), 1 = Compact List («Список»)
     view_mode: usize,
     artist_filter: Option<String>,
+    enter_anim: f32,
+    last_tick: Option<std::time::Instant>,
+    last_sig: u64,
 }
 
 fn reposts_ui() -> &'static parking_lot::Mutex<RepostsUiState> {
@@ -2073,7 +2239,7 @@ pub(crate) fn render_reposts_showcase(
                     .text_color(pal.text_secondary)
                     .child(loc(
                         "Repost tracks you want to keep on display and they will appear here as sleeves.",
-                        "Репость треки, которые хочешь оставить на виду — они соберутся здесь в виниловую полку.",
+                        "Репость треки, которые хочешь оставить на виду - они соберутся здесь в виниловую полку.",
                     )),
             )
             .into_any_element();
@@ -2083,6 +2249,44 @@ pub(crate) fn render_reposts_showcase(
         let st = reposts_ui().lock();
         (st.view_mode, st.artist_filter.clone())
     };
+    let anim_sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id_prefix.hash(&mut h);
+        view_mode.hash(&mut h);
+        active_artist.hash(&mut h);
+        tracks.len().hash(&mut h);
+        h.finish()
+    };
+    let enter_t = {
+        let mut st = reposts_ui().lock();
+        let now = std::time::Instant::now();
+        if !anim_on {
+            st.last_sig = anim_sig;
+            st.enter_anim = 1.0;
+            st.last_tick = Some(now);
+            1.0_f32
+        } else {
+            if st.last_sig != anim_sig {
+                st.last_sig = anim_sig;
+                st.enter_anim = 0.0;
+                st.last_tick = Some(now);
+            } else if st.enter_anim < 1.0 {
+                let dt = st
+                    .last_tick
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                    .unwrap_or(0.016)
+                    .clamp(0.001, 0.05);
+                st.last_tick = Some(now);
+                st.enter_anim = (st.enter_anim + dt / 0.36).min(1.0);
+            }
+            if st.enter_anim < 1.0 {
+                cx.notify();
+            }
+            st.enter_anim
+        }
+    };
+    let hero_ease = 1.0 - (1.0 - enter_t.clamp(0.0, 1.0)).powi(3);
 
     // Build top artist filter chips from real repost counts
     let mut artist_counts: std::collections::HashMap<String, usize> =
@@ -2283,7 +2487,7 @@ pub(crate) fn render_reposts_showcase(
                             .child(
                                 div()
                                     .h_full()
-                                    .w(gpui::relative(frac))
+                                    .w(gpui::relative((frac * hero_ease).max(0.02)))
                                     .rounded(px(2.0))
                                     .bg(if is_sel {
                                         readable_accent(pal)
@@ -2301,8 +2505,14 @@ pub(crate) fn render_reposts_showcase(
         col
     };
 
+    let hero_cov_hkey = crate::views::hover_key_str("rep_hero_cover");
+    let hero_cov_ht = crate::views::hover_progress(hero_cov_hkey, 175.0, anim_on);
+    let hero_cov_sz = if compact_hero { 108.0 } else { 156.0 };
     let spotlight_card = div()
         .id((id_prefix, 9999usize))
+        .relative()
+        .top(px((1.0 - hero_ease) * 10.0))
+        .opacity(0.25 + 0.75 * hero_ease)
         .w_full()
         .flex_shrink_0()
         .flex()
@@ -2328,21 +2538,53 @@ pub(crate) fn render_reposts_showcase(
                 .child(
                     div()
                         .id("rep_hero_cover")
+                        .relative()
+                        .top(px(-hero_cov_ht * 3.0))
                         .flex_shrink_0()
                         .rounded(px(20.0))
+                        .overflow_hidden()
                         .shadow(vec![gpui::BoxShadow {
-                            color: rgba_u8(0, 0, 0, if pal.is_light { 26 } else { 104 }).into(),
-                            offset: gpui::point(px(0.0), px(12.0)),
-                            blur_radius: px(32.0),
+                            color: rgba_u8(0, 0, 0, if pal.is_light { 26 } else { 104 + (hero_cov_ht * 32.0) as u8 }).into(),
+                            offset: gpui::point(px(0.0), px(12.0 + hero_cov_ht * 4.0)),
+                            blur_radius: px(32.0 + hero_cov_ht * 8.0),
                             spread_radius: px(-8.0),
                             inset: false,
                         }])
                         .cursor_pointer()
+                        .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                            crate::views::set_hover_state(hero_cov_hkey, *hovered);
+                            cx.notify();
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.player_play_queue(hero_play_q.clone(), spotlight);
                             cx.notify();
                         }))
-                        .child(artwork_box(hero_art, if compact_hero { 108.0 } else { 156.0 }, 20.0, pal)),
+                        .child(artwork_box(hero_art, hero_cov_sz, 20.0, pal))
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(10.0))
+                                .bottom(px(10.0 + (1.0 - hero_cov_ht) * 6.0))
+                                .w(px(40.0))
+                                .h(px(40.0))
+                                .rounded(px(20.0))
+                                .bg(rgba_u8(12, 14, 20, 224))
+                                .border_1()
+                                .border_color(rgba_u8(255, 255, 255, 68))
+                                .opacity(hero_cov_ht)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon_svg(if cur_id == Some(hero_tr.id) && snap.state.is_active() {
+                                        "icons/pause.svg"
+                                    } else {
+                                        "icons/play.svg"
+                                    })
+                                    .size(px(15.0))
+                                    .text_color(rgba_u8(255, 255, 255, 248)),
+                                ),
+                        ),
                 )
                 .child(
                     div()
@@ -2634,10 +2876,14 @@ pub(crate) fn render_reposts_showcase(
                 )
             };
 
+            let stagger = ((idx.min(12) as f32) * 0.045).min(0.45);
+            let local_t = ((enter_t - stagger) / (1.0 - stagger)).clamp(0.0, 1.0);
+            let card_ease = 1.0 - (1.0 - local_t).powi(3);
             let sleeve = div()
                 .id(("rep_card", idx))
                 .relative()
-                .top(px(-ht * 3.0))
+                .top(px(-ht * 4.0 + (1.0 - card_ease) * 14.0))
+                .opacity(0.18 + 0.82 * card_ease)
                 .flex_1()
                 .min_w_0()
                 .p(px(10.0))
@@ -2645,6 +2891,13 @@ pub(crate) fn render_reposts_showcase(
                 .bg(card_bg)
                 .border_1()
                 .border_color(rim)
+                .shadow(vec![gpui::BoxShadow {
+                    color: rgba_u8(0, 0, 0, if pal.is_light { (ht * 24.0) as u8 } else { (16.0 + ht * 68.0) as u8 }).into(),
+                    offset: gpui::point(px(0.0), px(4.0 + ht * 8.0)),
+                    blur_radius: px(10.0 + ht * 16.0),
+                    spread_radius: px(-4.0),
+                    inset: false,
+                }])
                 .cursor_pointer()
                 .active(|s| s.opacity(0.84))
                 .flex()
@@ -2680,7 +2933,7 @@ pub(crate) fn render_reposts_showcase(
                             div()
                                 .absolute()
                                 .right(px(8.0))
-                                .bottom(px(8.0))
+                                .bottom(px(8.0 + if is_cur { 0.0 } else { (1.0 - ht) * 8.0 }))
                                 .w(px(36.0))
                                 .h(px(36.0))
                                 .rounded(px(18.0))
@@ -2692,6 +2945,13 @@ pub(crate) fn render_reposts_showcase(
                                 .border_1()
                                 .border_color(rgba_u8(255, 255, 255, 56))
                                 .opacity(if is_cur { 1.0 } else { ht })
+                                .shadow(vec![gpui::BoxShadow {
+                                    color: rgba_u8(0, 0, 0, 96).into(),
+                                    offset: gpui::point(px(0.0), px(4.0)),
+                                    blur_radius: px(12.0),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }])
                                 .flex()
                                 .items_center()
                                 .justify_center()

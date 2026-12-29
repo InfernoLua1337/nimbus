@@ -38,6 +38,7 @@ fn fisher_yates_shuffle<T>(slice: &mut [T], mut seed: u64) {
 pub struct QueueEntry {
     pub entry_id: u64,
     pub track: Track,
+    pub source: Option<String>,
 }
 
 /// Manages playback queue order, unique entry IDs, true Fisher-Yates shuffle order
@@ -47,6 +48,8 @@ pub struct QueueEntry {
 pub struct QueueState {
     entries: Vec<QueueEntry>,
     tracks_arc: Arc<Vec<Track>>,
+    sources_arc: Arc<Vec<Option<String>>>,
+    default_source: Option<String>,
     current_index: usize,
     next_entry_id: u64,
     pub shuffle: bool,
@@ -82,6 +85,7 @@ impl QueueState {
                 QueueEntry {
                     entry_id: id,
                     track,
+                    source: None,
                 }
             })
             .collect();
@@ -93,6 +97,8 @@ impl QueueState {
         let mut state = Self {
             entries,
             tracks_arc: Arc::new(Vec::new()),
+            sources_arc: Arc::new(Vec::new()),
+            default_source: None,
             current_index,
             next_entry_id: next_id,
             shuffle: false,
@@ -111,6 +117,19 @@ impl QueueState {
 
     fn rebuild_arc(&mut self) {
         self.tracks_arc = Arc::new(self.entries.iter().map(|e| e.track.clone()).collect());
+        self.sources_arc = Arc::new(self.entries.iter().map(|e| e.source.clone()).collect());
+    }
+
+    pub fn sources_arc(&self) -> Arc<Vec<Option<String>>> {
+        Arc::clone(&self.sources_arc)
+    }
+
+    pub fn default_source(&self) -> Option<&str> {
+        self.default_source.as_deref()
+    }
+
+    pub fn set_default_source(&mut self, source: Option<String>) {
+        self.default_source = source;
     }
 
     pub fn len(&self) -> usize {
@@ -146,8 +165,25 @@ impl QueueState {
     }
 
     pub fn replace_all(&mut self, tracks: Vec<Track>, start_index: usize) {
+        self.replace_all_with_source(tracks, start_index, None);
+    }
+
+    pub fn replace_all_with_source(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        source: Option<String>,
+    ) {
         let shuffle = self.shuffle;
-        *self = Self::new(tracks, start_index, shuffle);
+        let mut next = Self::new(tracks, start_index, shuffle);
+        if let Some(ref src) = source {
+            for e in &mut next.entries {
+                e.source = Some(src.clone());
+            }
+            next.default_source = Some(src.clone());
+            next.rebuild_arc();
+        }
+        *self = next;
     }
 
     /// Replaces only the upcoming tracks after `current_index` without disturbing the current track.
@@ -164,6 +200,7 @@ impl QueueState {
             self.entries.push(QueueEntry {
                 entry_id: id,
                 track,
+                source: None,
             });
         }
         self.rebuild_arc();
@@ -249,12 +286,13 @@ impl QueueState {
         }
     }
 
-    fn alloc_entry(&mut self, track: Track) -> QueueEntry {
+    fn alloc_entry_with_source(&mut self, track: Track, source: Option<String>) -> QueueEntry {
         let id = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
         QueueEntry {
             entry_id: id,
             track,
+            source,
         }
     }
 
@@ -274,8 +312,12 @@ impl QueueState {
     /// Inserts `track` right after the current track AND prioritizes it in `priority_next`
     /// so it ALWAYS plays next even when Shuffle is active (and even if that track ID played earlier).
     pub fn enqueue_next(&mut self, track: Track) {
+        self.enqueue_next_with_source(track, None);
+    }
+
+    pub fn enqueue_next_with_source(&mut self, track: Track, source: Option<String>) {
         let anchor_id = self.current_entry_id();
-        let entry = self.alloc_entry(track);
+        let entry = self.alloc_entry_with_source(track, source);
         let eid = entry.entry_id;
         if self.entries.is_empty() {
             self.entries.push(entry);
@@ -294,17 +336,27 @@ impl QueueState {
     /// Inserts a batch of tracks (e.g., Track Radio recommendations `[B, C, D]`) right after
     /// the current track in exact API order (NOT reversed!).
     pub fn insert_batch_after_current(&mut self, tracks: Vec<Track>) {
+        self.insert_batch_after_current_with_source(tracks, None);
+    }
+
+    pub fn insert_batch_after_current_with_source(
+        &mut self,
+        tracks: Vec<Track>,
+        source: Option<String>,
+    ) {
         if tracks.is_empty() {
             return;
         }
         if self.entries.is_empty() {
-            self.replace_all(tracks, 0);
+            self.replace_all_with_source(tracks, 0, source);
             return;
         }
         let anchor_id = self.current_entry_id();
         let insert_at = (self.current_index + 1).min(self.entries.len());
-        let new_entries: Vec<QueueEntry> =
-            tracks.into_iter().map(|t| self.alloc_entry(t)).collect();
+        let new_entries: Vec<QueueEntry> = tracks
+            .into_iter()
+            .map(|t| self.alloc_entry_with_source(t, source.clone()))
+            .collect();
         let new_ids: Vec<u64> = new_entries.iter().map(|e| e.entry_id).collect();
         self.entries.splice(insert_at..insert_at, new_entries);
         self.insert_after_current_in_original(anchor_id, &new_ids);
@@ -312,7 +364,11 @@ impl QueueState {
     }
 
     pub fn enqueue_end(&mut self, track: Track) {
-        let entry = self.alloc_entry(track);
+        self.enqueue_end_with_source(track, None);
+    }
+
+    pub fn enqueue_end_with_source(&mut self, track: Track, source: Option<String>) {
+        let entry = self.alloc_entry_with_source(track, source);
         let eid = entry.entry_id;
         self.entries.push(entry);
         if let Some(ref mut orig) = self.original_order {
@@ -322,12 +378,16 @@ impl QueueState {
     }
 
     pub fn extend_end(&mut self, tracks: Vec<Track>) {
+        self.extend_end_with_source(tracks, None);
+    }
+
+    pub fn extend_end_with_source(&mut self, tracks: Vec<Track>, source: Option<String>) {
         if tracks.is_empty() {
             return;
         }
         let mut new_ids = Vec::with_capacity(tracks.len());
         for t in tracks {
-            let entry = self.alloc_entry(t);
+            let entry = self.alloc_entry_with_source(t, source.clone());
             new_ids.push(entry.entry_id);
             self.entries.push(entry);
         }
@@ -725,13 +785,13 @@ pub fn decide_playback_recovery(input: RecoveryPolicyInput) -> RecoveryAction {
     match input.failure_kind {
         RecoveryFailureKind::NetworkDown => {
             return RecoveryAction::PreservePositionAndStop {
-                reason: "Потеряно сетевое соединение — позиция сохранена. Проверь сеть в Диагностике."
+                reason: "Потеряно сетевое соединение - позиция сохранена. Проверь сеть в Диагностике."
                     .to_string(),
             };
         }
         RecoveryFailureKind::AudioDeviceUnavailable => {
             return RecoveryAction::PreservePositionAndStop {
-                reason: "Аудиоустройство недоступно — позиция сохранена. Проверь вывод звука."
+                reason: "Аудиоустройство недоступно - позиция сохранена. Проверь вывод звука."
                     .to_string(),
             };
         }
@@ -751,7 +811,7 @@ pub fn decide_playback_recovery(input: RecoveryPolicyInput) -> RecoveryAction {
     let next_consecutive = input.consecutive_failures.saturating_add(1);
     if next_consecutive >= 3 {
         return RecoveryAction::StopWithDiagnostics {
-            reason: "3 ошибки воспроизведения подряд — остановка. Открой Настройки → Диагностика."
+            reason: "3 ошибки воспроизведения подряд - остановка. Открой Настройки → Диагностика."
                 .to_string(),
         };
     }

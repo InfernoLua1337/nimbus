@@ -1,6 +1,7 @@
 use parking_lot::{Condvar, Mutex};
 use rc_core::Track;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -60,8 +61,10 @@ struct State {
     enabled: bool,
     config: DiscordRpcConfig,
     context_title: Option<String>,
+    activity_label: Option<String>,
     jam: Option<DiscordJamContext>,
     activity: Option<Value>,
+    pending_joins: VecDeque<String>,
     revision: u64,
     status: DiscordStatus,
     stop: bool,
@@ -83,8 +86,10 @@ impl DiscordRpc {
                 enabled,
                 config: DiscordRpcConfig::default(),
                 context_title: None,
+                activity_label: None,
                 jam: None,
                 activity: None,
+                pending_joins: VecDeque::new(),
                 revision: 1,
                 status,
                 stop: false,
@@ -132,8 +137,37 @@ impl DiscordRpc {
         self.shared.0.lock().jam = jam;
     }
 
+    pub fn set_activity_label(&self, label: Option<String>) {
+        let clean = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut state = self.shared.0.lock();
+        if state.activity_label != clean {
+            state.activity_label = clean;
+            state.revision = state.revision.wrapping_add(1);
+            self.shared.1.notify_one();
+        }
+    }
+
+    pub fn update_idle(&self) {
+        let mut state = self.shared.0.lock();
+        state.activity = idle_activity(
+            state.config,
+            state.activity_label.as_deref(),
+            state.jam.as_ref(),
+        );
+        state.revision = state.revision.wrapping_add(1);
+        self.shared.1.notify_one();
+    }
+
     pub fn status(&self) -> DiscordStatus {
         self.shared.0.lock().status
+    }
+
+    /// Drains room codes received from Discord `ACTIVITY_JOIN` ("Join Jam" / chat invite clicks).
+    pub fn take_join_requests(&self) -> Vec<String> {
+        let mut state = self.shared.0.lock();
+        state.pending_joins.drain(..).collect()
     }
 
     pub fn update_track(&self, track: &Track, is_playing: bool, position_secs: f64, speed: f64) {
@@ -150,6 +184,7 @@ impl DiscordRpc {
             now_ms,
             state.config,
             state.context_title.as_deref(),
+            state.activity_label.as_deref(),
             state.jam.as_ref(),
         );
         state.activity = activity;
@@ -186,6 +221,10 @@ fn valid_discord_image_url(url: &str) -> bool {
 /// Public HTTPS bridge that opens the track in Nimbus via `nimbus://open?url=...`
 /// (Discord Rich Presence buttons reject custom URI schemes directly).
 pub const NIMBUS_OPEN_BRIDGE_URL: &str = "https://allah-agency.lol/open";
+
+/// Square 512x512 Nimbus icon used in Jam Discord RPC invites so Discord's chat embed
+/// never displays a stale cover from a previous track while `party.id` stays active.
+pub const NIMBUS_ICON_URL: &str = "https://allah-agency.lol/brand/nimbus-icon.png";
 
 fn valid_soundcloud_button_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
@@ -244,6 +283,37 @@ fn resolve_large_text(
     "Nimbus".to_string()
 }
 
+fn idle_activity(
+    config: DiscordRpcConfig,
+    activity_label: Option<&str>,
+    jam: Option<&DiscordJamContext>,
+) -> Option<Value> {
+    let details = if let Some(jam) = jam {
+        clamp_discord_field(
+            &format!("В комнате Jam {} ({})", jam.code, jam.member_count.max(1)),
+            128,
+            "Nimbus Jam",
+        )
+    } else {
+        clamp_discord_field(activity_label.unwrap_or("В приложении"), 128, "Nimbus")
+    };
+    let state = if jam.is_some() {
+        "Ожидает трек"
+    } else {
+        "Ничего не играет"
+    };
+    Some(json!({
+        "type": 2,
+        "status_display_type": config.status_display_type as u8,
+        "details": details,
+        "state": state,
+        "assets": {
+            "large_image": "nimbus",
+            "large_text": "Nimbus",
+        },
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn track_activity(
     track: &Track,
@@ -253,20 +323,50 @@ fn track_activity(
     now_ms: u64,
     config: DiscordRpcConfig,
     context_title: Option<&str>,
+    activity_label: Option<&str>,
     jam: Option<&DiscordJamContext>,
 ) -> Option<Value> {
     if !playing && config.hide_on_pause {
         return None;
     }
 
-    let title = clamp_discord_field(&track.title, 128, "Nimbus");
-    let artist = clamp_discord_field(track.user.display_name(), 128, "SoundCloud");
+    let raw_artist = track.user.display_name();
+    let title = if jam.is_some() {
+        let joined = format!("{raw_artist} - {}", track.title.trim());
+        clamp_discord_field(&joined, 128, "Nimbus Jam")
+    } else {
+        clamp_discord_field(&track.title, 128, "Nimbus")
+    };
+    let state_line = if !playing {
+        if let Some(jam) = jam {
+            format!("На паузе · Jam {}", jam.code)
+        } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
+            format!("{raw_artist} · На паузе · {act}")
+        } else {
+            format!("{raw_artist} · На паузе")
+        }
+    } else if let Some(jam) = jam {
+        format!("Jam {} · Слушают вместе", jam.code)
+    } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
+        format!("{raw_artist} · {act}")
+    } else {
+        raw_artist.to_string()
+    };
+    let artist = clamp_discord_field(&state_line, 128, "SoundCloud");
 
-    let large_image = track
-        .best_artwork_url()
-        .filter(|u| valid_discord_image_url(u))
-        .unwrap_or_else(|| "nimbus".to_string());
-    let large_text = resolve_large_text(track, context_title, jam);
+    let large_image = if jam.is_some() {
+        NIMBUS_ICON_URL.to_string()
+    } else {
+        track
+            .best_artwork_url()
+            .filter(|u| valid_discord_image_url(u))
+            .unwrap_or_else(|| NIMBUS_ICON_URL.to_string())
+    };
+    let large_text = resolve_large_text(
+        track,
+        context_title.or(activity_label),
+        jam,
+    );
 
     let mut assets = json!({
         "large_image": large_image,
@@ -276,24 +376,26 @@ fn track_activity(
     if !playing {
         let paused_small = if let Some(jam) = jam {
             clamp_discord_field(&format!("На паузе · Jam {}", jam.code), 128, "На паузе")
+        } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
+            clamp_discord_field(&format!("На паузе · {act}"), 128, "На паузе")
         } else {
             "На паузе".to_string()
         };
-        assets["small_image"] = json!("nimbus");
+        if jam.is_none() {
+            assets["small_image"] = json!(NIMBUS_ICON_URL);
+        }
         assets["small_text"] = json!(paused_small);
-    } else if let Some(jam) = jam {
-        let count = jam.member_count.max(1);
-        let jam_label = clamp_discord_field(
-            &format!("В комнате Jam {} · {count} участн.", jam.code),
-            128,
-            "Nimbus Jam",
-        );
-        assets["small_image"] = json!("nimbus");
-        assets["small_text"] = json!(jam_label);
+    } else if jam.is_some() {
+        // Skip duplicate small_image in Jam mode since large_image is already the Nimbus icon.
+    } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
+        assets["small_image"] = json!(NIMBUS_ICON_URL);
+        assets["small_text"] = json!(clamp_discord_field(act, 128, "Nimbus"));
     }
 
     let mut activity = json!({
-        "type": 2,
+        // Discord desktop only exposes the native `+` chat invite button for `type: 0` (Playing)
+        // on third-party Rich Presence apps (`type: 2` invites are reserved for Spotify).
+        "type": if jam.is_some() { 0 } else { 2 },
         "status_display_type": config.status_display_type as u8,
         "details": title,
         "state": artist,
@@ -325,25 +427,65 @@ fn track_activity(
         });
     }
 
-    if let Some(ref permalink) = track.permalink_url
+    if let Some(jam) = jam {
+        // Discord forbids combining `buttons` and `secrets` in the same activity.
+        // Using `party` + `secrets.join` unlocks native Spotify-style chat invites and "Join" buttons.
+        let clean_code = jam.code.trim().to_ascii_uppercase();
+        let member_count = jam.member_count.max(1);
+        // Keep party slots compact (e.g. 1/4 instead of 1/16) so Discord doesn't render 15 empty dots.
+        let max_size = (member_count + 2).clamp(4, 16);
+        activity["instance"] = json!(true);
+        activity["party"] = json!({
+            "id": format!("nimbus-jam-{clean_code}"),
+            "size": [member_count, max_size],
+        });
+        activity["secrets"] = json!({
+            "join": format!("nimbus-jam:{clean_code}"),
+        });
+    } else if let Some(ref permalink) = track.permalink_url
         && let Some(nimbus_url) = nimbus_listen_button_url(permalink)
     {
-        let nimbus_label = if let Some(jam) = jam {
-            clamp_discord_field(
-                &format!("Слушать · Jam {}", jam.code),
-                32,
-                "Слушать в Nimbus",
-            )
-        } else {
-            "Слушать в Nimbus".to_string()
-        };
         activity["buttons"] = json!([{
-            "label": nimbus_label,
+            "label": "Слушать в Nimbus",
             "url": nimbus_url,
         }]);
     }
 
     Some(activity)
+}
+
+fn parse_join_secret(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("nimbus-jam:")
+        .unwrap_or_else(|| raw.trim());
+    let upper = stripped.trim().to_ascii_uppercase();
+    let suffix = upper.strip_prefix("NMB-").unwrap_or(&upper);
+    if suffix.len() == 3 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(format!("NMB-{suffix}"))
+    } else if (3..=12).contains(&upper.len())
+        && upper
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        Some(upper)
+    } else {
+        None
+    }
+}
+
+fn enqueue_join_if_event(shared: &Arc<(Mutex<State>, Condvar)>, value: &Value) {
+    if value["evt"] == "ACTIVITY_JOIN"
+        && let Some(secret) = value["data"]["secret"].as_str()
+        && let Some(code) = parse_join_secret(secret)
+    {
+        let mut st = shared.0.lock();
+        if st.pending_joins.back().map(String::as_str) != Some(code.as_str())
+            && st.pending_joins.len() < 8
+        {
+            st.pending_joins.push_back(code);
+        }
+    }
 }
 
 impl Drop for DiscordRpc {
@@ -360,7 +502,12 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
         let (enabled, activity, revision, stop) = {
             let mut state = shared.0.lock();
             if state.revision == sent_revision && !state.stop {
-                shared.1.wait_for(&mut state, Duration::from_secs(8));
+                let wait_dur = if pipe.is_some() {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_secs(4)
+                };
+                shared.1.wait_for(&mut state, wait_dur);
             }
             (
                 state.enabled,
@@ -371,7 +518,7 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
         };
         let desired = enabled && !stop;
         if !desired && let Some(mut old) = pipe.take() {
-            let _ = send_activity(&mut old, None, revision);
+            let _ = send_activity(&mut old, None, revision, &shared);
         }
         if stop {
             break;
@@ -383,7 +530,10 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
 
         let status = (|| {
             if pipe.is_none() {
-                pipe = Some(connect(APPLICATION_ID)?);
+                let mut conn = connect(APPLICATION_ID, &shared)?;
+                // Best-effort subscribe for native Spotify-style `ACTIVITY_JOIN` chat invites.
+                let _ = subscribe_activity_join(&mut conn, &shared);
+                pipe = Some(conn);
                 sent_revision = 0;
             }
             let Some(connection) = pipe.as_mut() else {
@@ -392,8 +542,9 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
                     "Discord pipe missing",
                 ));
             };
+            drain_inbound_events(connection, &shared)?;
             if revision != sent_revision {
-                send_activity(connection, activity.clone(), revision)?;
+                send_activity(connection, activity.clone(), revision, &shared)?;
                 sent_revision = revision;
             }
             Ok::<_, io::Error>(if activity.is_some() {
@@ -418,13 +569,13 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
     }
 }
 
-fn connect(id: &str) -> io::Result<File> {
+fn connect(id: &str, shared: &Arc<(Mutex<State>, Condvar)>) -> io::Result<File> {
     let mut last_err = None;
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
         if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) {
             match write_frame(&mut file, 0, &json!({"v": 1, "client_id": id}).to_string())
-                .and_then(|()| wait_for_reply(&mut file, |value| value["evt"] == "READY"))
+                .and_then(|()| wait_for_reply(&mut file, shared, |value| value["evt"] == "READY"))
             {
                 Ok(()) => return Ok(file),
                 Err(err) => {
@@ -439,7 +590,82 @@ fn connect(id: &str) -> io::Result<File> {
     }))
 }
 
-fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io::Result<()> {
+fn subscribe_activity_join(
+    pipe: &mut File,
+    shared: &Arc<(Mutex<State>, Condvar)>,
+) -> io::Result<()> {
+    let nonce = "nimbus-sub-join";
+    let payload = json!({
+        "cmd": "SUBSCRIBE",
+        "evt": "ACTIVITY_JOIN",
+        "args": {},
+        "nonce": nonce,
+    });
+    write_frame(pipe, 1, &payload.to_string())?;
+    let _ = wait_for_reply(pipe, shared, |value| {
+        value["cmd"] == "SUBSCRIBE" && value["nonce"] == nonce
+    });
+    Ok(())
+}
+
+fn drain_inbound_events(
+    file: &mut File,
+    shared: &Arc<(Mutex<State>, Condvar)>,
+) -> io::Result<()> {
+    for _ in 0..16 {
+        let mut available = 0u32;
+        if unsafe {
+            PeekNamedPipe(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if available < 8 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut header = [0u8; 8];
+        read_exact_with_deadline(file, &mut header, deadline)?;
+        let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        if length > 65_536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Discord IPC frame is too large",
+            ));
+        }
+        let mut data = vec![0u8; length as usize];
+        read_exact_with_deadline(file, &mut data, deadline)?;
+        if opcode == 3 {
+            write_frame(file, 4, std::str::from_utf8(&data).unwrap_or("{}"))?;
+            continue;
+        }
+        if opcode == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Discord closed the IPC pipe",
+            ));
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+            enqueue_join_if_event(shared, &value);
+        }
+    }
+    Ok(())
+}
+
+fn send_activity(
+    pipe: &mut File,
+    activity: Option<Value>,
+    revision: u64,
+    shared: &Arc<(Mutex<State>, Condvar)>,
+) -> io::Result<()> {
     let nonce = format!("nimbus-{revision}");
     let payload = json!({
         "cmd": "SET_ACTIVITY",
@@ -447,12 +673,16 @@ fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io:
         "nonce": nonce,
     });
     write_frame(pipe, 1, &payload.to_string())?;
-    wait_for_reply(pipe, |value| {
+    wait_for_reply(pipe, shared, |value| {
         value["cmd"] == "SET_ACTIVITY" && value["nonce"] == nonce
     })
 }
 
-fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Result<()> {
+fn wait_for_reply(
+    file: &mut File,
+    shared: &Arc<(Mutex<State>, Condvar)>,
+    expected: impl Fn(&Value) -> bool,
+) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let mut header = [0u8; 8];
@@ -478,6 +708,7 @@ fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Res
                 "Discord closed the IPC pipe",
             ));
         }
+        enqueue_join_if_event(shared, &value);
         if value["evt"] == "ERROR" {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -569,7 +800,7 @@ mod tests {
             hide_on_pause: true,
             status_display_type: DiscordStatusDisplay::Artist,
         };
-        let act = track_activity(&track, true, 60.0, 1.0, now_ms, cfg, None, None)
+        let act = track_activity(&track, true, 60.0, 1.0, now_ms, cfg, None, None, None)
             .expect("playing activity must be Some");
         assert_eq!(act["type"], 2);
         assert_eq!(act["status_display_type"], 1);
@@ -592,9 +823,21 @@ mod tests {
         );
 
         // 1.25x speed at 60s -> elapsed scaled = 48_000, remaining scaled = 120_000
-        let fast = track_activity(&track, true, 60.0, 1.25, now_ms, cfg, Some("Night Drive"), None)
-            .expect("fast playing activity");
+        let fast = track_activity(
+            &track,
+            true,
+            60.0,
+            1.25,
+            now_ms,
+            cfg,
+            Some("Night Drive"),
+            Some("Моя волна"),
+            None,
+        )
+        .expect("fast playing activity");
         assert_eq!(fast["assets"]["large_text"], "Night Drive");
+        assert_eq!(fast["assets"]["small_text"], "Моя волна");
+        assert!(fast["state"].as_str().unwrap().contains("Моя волна"));
         assert_eq!(
             fast["timestamps"],
             json!({ "start": now_ms - 48_000, "end": now_ms + 120_000 })
@@ -623,10 +866,11 @@ mod tests {
             DiscordRpcConfig::default(),
             None,
             None,
+            None,
         );
         assert!(hidden.is_none());
 
-        // hide_on_pause = false -> no timestamps, pure artist state, small_text = "На паузе"
+        // hide_on_pause = false -> no timestamps, paused state & small_text
         let shown = track_activity(
             &track,
             false,
@@ -638,17 +882,18 @@ mod tests {
                 status_display_type: DiscordStatusDisplay::App,
             },
             None,
+            Some("Листает Рилсы"),
             None,
         )
         .expect("paused activity when hide_on_pause is false");
         assert!(shown.get("timestamps").is_none());
-        assert_eq!(shown["state"], "Artist");
-        assert_eq!(shown["assets"]["large_text"], "Nimbus");
-        assert_eq!(shown["assets"]["small_text"], "На паузе");
+        assert_eq!(shown["state"], "Artist · На паузе · Листает Рилсы");
+        assert_eq!(shown["assets"]["large_text"], "Листает Рилсы");
+        assert_eq!(shown["assets"]["small_text"], "На паузе · Листает Рилсы");
     }
 
     #[test]
-    fn jam_room_context_and_application_id() {
+    fn jam_room_uses_native_party_and_join_secret_without_buttons() {
         assert_eq!(APPLICATION_ID, "1586871517193437390");
         let track = Track {
             title: "A".into(),
@@ -668,11 +913,25 @@ mod tests {
             500_000,
             DiscordRpcConfig::default(),
             None,
+            Some("Друзья"),
             Some(&jam),
         )
         .expect("jam playing activity");
-        assert!(act["details"].as_str().unwrap().chars().count() >= 2);
-        assert!(act["assets"]["small_text"].as_str().unwrap().contains("NMB-4K9"));
-        assert!(act["buttons"][0]["label"].as_str().unwrap().contains("NMB-4K9"));
+        assert_eq!(act["type"], 0, "Jam invites use type 0 so Discord enables the chat invite button");
+        assert!(act["details"].as_str().unwrap().contains(" - A"));
+        assert_eq!(act["state"], "Jam NMB-4K9 · Слушают вместе");
+        assert_eq!(act["assets"]["large_image"], NIMBUS_ICON_URL);
+        assert!(act["assets"].get("small_image").is_none());
+        assert!(act.get("buttons").is_none(), "Discord forbids mixing buttons and secrets");
+        assert_eq!(act["instance"], true);
+        assert_eq!(act["party"]["id"], "nimbus-jam-NMB-4K9");
+        assert_eq!(act["party"]["size"], json!([3, 5]));
+        assert_eq!(act["secrets"]["join"], "nimbus-jam:NMB-4K9");
+
+        assert_eq!(parse_join_secret("nimbus-jam:NMB-4K9"), Some("NMB-4K9".into()));
+        assert_eq!(parse_join_secret("nmb-4k9"), Some("NMB-4K9".into()));
+        assert_eq!(parse_join_secret("4k9"), Some("NMB-4K9".into()));
+        assert_eq!(parse_join_secret(""), None);
+        assert_eq!(parse_join_secret("bad secret!"), None);
     }
 }

@@ -4,12 +4,14 @@ use crate::prefs::{AppPrefs, FeedDurationFilter, LibraryTab, NavPage, TrackSortM
 use crate::{UiWakeFn, UiWakeSlot, wake_ui};
 use rc_audio::AudioEngine;
 use rc_core::{
-    ArtistPage, ContentBlocklist, FeedItem, FileOperationReport, FriendActivityItem,
-    FriendPresence, HiddenChannel, HomeShelf, JamClient, JamConnectionStatus, JamEventKind,
-    JamIncoming, JamRoomState, JamTrack, LocalPlaylist, MutationError, MutationErrorKind,
-    OfflineTrackEntry, Paged, Playlist, PlaylistImportReport, PresencePayload, ResolvedEntity,
-    SearchResults, SocialKind, SocialOverview, SoundCloudApi, Track, TrackComment, TrackLyrics,
-    UserProfile, classify_mutation_error, normalize_block_tag,
+    AppReleaseInfo, ArtistPage, CURRENT_VERSION, CloudSyncClient, ContentBlocklist, FeedItem,
+    FileOperationReport, FriendActivityItem, FriendPresence, HiddenChannel, HomeShelf, JamClient,
+    JamConnectionStatus, JamEventKind, JamIncoming, JamRoomState, JamTrack, LeaderboardEntry,
+    LeaderboardPeriod, LocalPlaylist, MutationError, MutationErrorKind, OfflineTrackEntry, Paged,
+    PlaySyncResponse, Playlist, PlaylistImportReport, PresencePayload, PublicServerConfig,
+    ResolvedEntity, SearchResults, ServerUpdateCheck, SocialKind, SocialOverview, SoundCloudApi,
+    Track, TrackComment, TrackLyrics, UserProfile, api_base_url_from_ws_url,
+    classify_mutation_error, is_newer_version, normalize_block_tag, open_release_url,
 };
 use rc_net::{DiagnosticReport, PersistedStrategyEntry, QuickSelftestResult};
 use std::collections::{HashMap, HashSet};
@@ -184,6 +186,12 @@ enum CoreMsg {
     },
     NetDraftProbeDone(Result<String, String>),
     MediaCacheCleared(FileOperationReport),
+    CloudPlaysSynced(Result<PlaySyncResponse, String>),
+    PublicConfigLoaded(PublicServerConfig),
+    ArtistNimbusStatusLoaded(u64, u64, Result<rc_core::UserNimbusStatus, String>),
+    LeaderboardLoaded(LeaderboardPeriod, Result<Vec<LeaderboardEntry>, String>),
+    PrivacySyncDone(Result<(), String>),
+    UpdateCheckDone(bool, Result<ServerUpdateCheck, String>),
     Toast(String),
 }
 
@@ -314,6 +322,28 @@ pub struct CoreHub {
     pub pending_play_request: Option<(Track, Option<f64>, bool)>,
     pub pending_jam_track: Option<(u64, Result<Track, String>)>,
     jam_identified_user_id: Option<u64>,
+    cloud_sync: CloudSyncClient,
+    pub leaderboard: Vec<LeaderboardEntry>,
+    pub leaderboard_period: LeaderboardPeriod,
+    pub leaderboard_loading: bool,
+    pub leaderboard_error: Option<String>,
+    pub yearly_recap_enabled: bool,
+    pub artist_nimbus_status: HashMap<u64, rc_core::UserNimbusStatus>,
+    pub cloud_sync_in_flight: bool,
+    pub cloud_last_synced_at: Option<Instant>,
+    next_cloud_sync_at: Option<Instant>,
+    pub available_update: Option<AppReleaseInfo>,
+    pub current_release_notes: Option<AppReleaseInfo>,
+    pub update_dismissed_version: Option<String>,
+    pub last_seen_app_version: Option<String>,
+    pending_launch_changelog: bool,
+    pub whats_new_modal: Option<AppReleaseInfo>,
+    pub whats_new_is_update_preview: bool,
+    pub update_check_in_flight: bool,
+    pub update_check_error: Option<String>,
+    pub update_checked_once: bool,
+    next_update_check_at: Option<Instant>,
+    update_notified_version: Option<String>,
     pub reels_tracks: Vec<Track>,
     pub reels_index: usize,
     pub waveforms: HashMap<u64, Vec<f32>>,
@@ -419,6 +449,27 @@ impl CoreHub {
         let mut prefs = prefs;
         let jam_url_init = prefs.effective_jam_server_url();
         let (jam_client, jam_rx) = JamClient::spawn(&rt, jam_url_init.clone());
+        let cloud_sync = CloudSyncClient::new(api.net());
+        let update_dismissed_version: Option<String> = api
+            .storage()
+            .get_json::<String>("update_dismissed_ver_v1")
+            .filter(|s| !s.trim().is_empty());
+        let stored_seen_ver: Option<String> = api
+            .storage()
+            .get_json::<String>("last_seen_app_version_v1")
+            .filter(|s| !s.trim().is_empty());
+        let (last_seen_app_version, pending_launch_changelog) = match stored_seen_ver {
+            None => {
+                let _ = api
+                    .storage()
+                    .set_json("last_seen_app_version_v1", &CURRENT_VERSION.to_string());
+                (Some(CURRENT_VERSION.to_string()), false)
+            }
+            Some(ref seen) if is_newer_version(seen, CURRENT_VERSION) => {
+                (Some(seen.clone()), true)
+            }
+            Some(seen) => (Some(seen), false),
+        };
         let mut hub = Self {
             rt,
             api,
@@ -531,6 +582,28 @@ impl CoreHub {
             pending_play_request: None,
             pending_jam_track: None,
             jam_identified_user_id: None,
+            cloud_sync,
+            leaderboard: Vec::new(),
+            leaderboard_period: LeaderboardPeriod::Days7,
+            leaderboard_loading: false,
+            leaderboard_error: None,
+            yearly_recap_enabled: false,
+            artist_nimbus_status: HashMap::new(),
+            cloud_sync_in_flight: false,
+            cloud_last_synced_at: None,
+            next_cloud_sync_at: Some(Instant::now() + Duration::from_secs(5)),
+            available_update: None,
+            current_release_notes: None,
+            update_dismissed_version,
+            last_seen_app_version,
+            pending_launch_changelog,
+            whats_new_modal: None,
+            whats_new_is_update_preview: false,
+            update_check_in_flight: false,
+            update_check_error: None,
+            update_checked_once: false,
+            next_update_check_at: Some(Instant::now() + Duration::from_secs(2)),
+            update_notified_version: None,
             reels_tracks: Vec::new(),
             reels_index: 0,
             waveforms: HashMap::new(),
@@ -823,6 +896,22 @@ impl CoreHub {
             }
         }
 
+        if let Some(due) = self.next_cloud_sync_at
+            && Instant::now() >= due
+            && matches!(self.auth, AuthPhase::Authenticated(_))
+            && !self.cloud_sync_in_flight
+        {
+            self.trigger_cloud_play_sync();
+        }
+
+        if let Some(due) = self.next_update_check_at
+            && Instant::now() >= due
+            && !self.update_check_in_flight
+        {
+            self.next_update_check_at = None;
+            self.check_for_server_updates(false);
+        }
+
         let mut more = false;
         while processed < MAX_MSGS && start.elapsed() < BUDGET {
             if let Ok(msg) = self.global_inbox_rx.try_recv() {
@@ -872,6 +961,7 @@ impl CoreHub {
                 self.auth = AuthPhase::Authenticated(prof);
                 self.refresh_account_ids();
                 self.sync_jam_identity();
+                self.trigger_cloud_play_sync();
                 if need_load {
                     self.refresh_initial_library();
                 }
@@ -932,6 +1022,7 @@ impl CoreHub {
                 self.auth = AuthPhase::Authenticated(prof);
                 self.refresh_account_ids();
                 self.sync_jam_identity();
+                self.trigger_cloud_play_sync();
                 self.refresh_initial_library();
             }
             CoreMsg::LoginResult(_, _, Err(e)) => {
@@ -1090,6 +1181,12 @@ impl CoreHub {
                     Err(e) => self.push_toast(format!("Не удалось открыть ссылку: {e}")),
                 }
             }
+            CoreMsg::ArtistNimbusStatusLoaded(epoch, user_id, Ok(status)) => {
+                if epoch == self.navigation_epoch || self.current_artist_id == Some(user_id) {
+                    self.artist_nimbus_status.insert(user_id, status);
+                }
+            }
+            CoreMsg::ArtistNimbusStatusLoaded(_, _, Err(_)) => {}
             CoreMsg::ArtistLoaded(epoch, res) => {
                 if self.page == NavPage::Artist && epoch == self.navigation_epoch {
                     self.loading_artist = false;
@@ -1349,8 +1446,8 @@ impl CoreHub {
                     self.push_toast_with_kind(
                         ToastKind::Success,
                         loc(
-                            "Verification completed — retrying…",
-                            "Проверка пройдена — повторяем действие…",
+                            "Verification completed - retrying…",
+                            "Проверка пройдена - повторяем действие…",
                         ),
                     );
                     self.retry_security_challenge_action();
@@ -1599,6 +1696,127 @@ impl CoreHub {
                     ));
                 }
             }
+            CoreMsg::CloudPlaysSynced(res) => {
+                self.cloud_sync_in_flight = false;
+                let mut next_delay_secs = 60u64;
+                match res {
+                    Ok(resp) => {
+                        if resp.accepted > 0 || resp.duplicates > 0 {
+                            self.cloud_last_synced_at = Some(Instant::now());
+                            tracing::info!(
+                                accepted = resp.accepted,
+                                duplicates = resp.duplicates,
+                                skipped = resp.skipped,
+                                "cloud play sync completed"
+                            );
+                        }
+                        if resp.accepted + resp.duplicates >= rc_core::SYNC_BATCH_SIZE {
+                            next_delay_secs = 2;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("cloud play sync skipped/failed: {err}");
+                    }
+                }
+                self.next_cloud_sync_at = Some(Instant::now() + Duration::from_secs(next_delay_secs));
+            }
+            CoreMsg::PublicConfigLoaded(cfg) => {
+                self.yearly_recap_enabled = cfg.yearly_recap_enabled;
+                if !cfg.yearly_recap_enabled && self.page == NavPage::Stats {
+                    self.page = NavPage::Home;
+                }
+            }
+            CoreMsg::LeaderboardLoaded(period, res) => {
+                if period != self.leaderboard_period {
+                    return;
+                }
+                self.leaderboard_loading = false;
+                match res {
+                    Ok(rows) => {
+                        self.leaderboard_error = None;
+                        self.leaderboard = rows;
+                    }
+                    Err(err) => {
+                        self.leaderboard_error = Some(err);
+                    }
+                }
+            }
+            CoreMsg::UpdateCheckDone(manual, res) => {
+                self.update_check_in_flight = false;
+                self.update_checked_once = true;
+                self.next_update_check_at = Some(Instant::now() + Duration::from_secs(6 * 3600));
+                match res {
+                    Ok(resp) => {
+                        self.update_check_error = None;
+                        self.current_release_notes = resp.current_release.clone();
+                        let next_update = resp
+                            .latest
+                            .filter(|r| is_newer_version(CURRENT_VERSION, &r.version));
+                        let newly_found = next_update
+                            .as_ref()
+                            .is_some_and(|r| {
+                                self.update_notified_version.as_deref() != Some(r.version.as_str())
+                                    && self.update_dismissed_version.as_deref()
+                                        != Some(r.version.as_str())
+                            });
+                        if newly_found && let Some(ref rel) = next_update {
+                            self.update_notified_version = Some(rel.version.clone());
+                            self.push_toast_with_kind(
+                                ToastKind::Info,
+                                format!(
+                                    "{} v{}",
+                                    loc("Nimbus update available:", "Доступно обновление Nimbus:"),
+                                    rel.version
+                                ),
+                            );
+                        }
+                        self.available_update = next_update;
+
+                        if self.pending_launch_changelog {
+                            self.pending_launch_changelog = false;
+                            if let Some(rel) = resp.current_release {
+                                self.whats_new_modal = Some(rel);
+                                self.whats_new_is_update_preview = false;
+                            } else {
+                                self.mark_current_version_seen();
+                            }
+                        } else if manual {
+                            if let Some(ref rel) = self.available_update {
+                                self.whats_new_modal = Some(rel.clone());
+                                self.whats_new_is_update_preview = true;
+                            } else {
+                                self.push_toast_with_kind(
+                                    ToastKind::Success,
+                                    loc(
+                                        "You have the latest version of Nimbus",
+                                        "У вас установлена последняя версия Nimbus",
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("update check failed: {err}");
+                        self.update_check_error = Some(err);
+                        if self.pending_launch_changelog {
+                            // Keep pending_launch_changelog=false for this launch so offline users
+                            // aren't spammed later mid-session; next restart will retry.
+                            self.pending_launch_changelog = false;
+                        }
+                        if manual {
+                            self.push_error_toast(loc(
+                                "Could not check for updates",
+                                "Не удалось проверить обновления",
+                            ));
+                        }
+                    }
+                }
+            }
+            CoreMsg::PrivacySyncDone(res) => {
+                if let Err(err) = res {
+                    tracing::debug!("privacy sync failed: {err}");
+                }
+            }
             CoreMsg::Toast(t) => self.push_toast(t),
         }
     }
@@ -1780,6 +1998,11 @@ impl CoreHub {
         self.live_friends.clear();
         self.clear_jam_local_state();
         self.jam_identified_user_id = None;
+        self.cloud_sync.clear_session();
+        self.leaderboard.clear();
+        self.leaderboard_error = None;
+        self.next_cloud_sync_at = None;
+        self.cloud_sync_in_flight = false;
         self.jam_client.leave_room();
         self.jam_client.clear_presence();
         self.reels_tracks.clear();
@@ -2109,6 +2332,17 @@ impl CoreHub {
             let res = api.get_artist_page(user_id).await.map_err(|e| e.to_string());
             inbox.send(CoreMsg::ArtistLoaded(epoch, res));
         });
+        if let Some(base_url) = self.cloud_api_base_url() {
+            let client = self.cloud_sync.clone();
+            let g_inbox = self.global_inbox.clone();
+            self.rt.spawn(async move {
+                let res = client
+                    .fetch_user_nimbus_status(&base_url, user_id)
+                    .await
+                    .map_err(|e| e.to_string());
+                g_inbox.send(CoreMsg::ArtistNimbusStatusLoaded(epoch, user_id, res));
+            });
+        }
     }
 
     pub fn open_artist(&mut self, user_id: u64) {
@@ -2483,6 +2717,7 @@ impl CoreHub {
         self.save_prefs();
         self.jam_client.set_server_url(next);
         self.sync_jam_identity();
+        self.next_update_check_at = Some(Instant::now() + Duration::from_millis(400));
         self.push_toast(loc(
             "Nimbus Server URL updated",
             "Адрес Nimbus Server обновлён",
@@ -2495,6 +2730,214 @@ impl CoreHub {
         self.jam_client.set_share_presence(share);
         if !share {
             self.jam_client.clear_presence();
+        }
+        self.push_privacy_to_cloud(Some(share), None);
+    }
+
+    pub fn set_show_in_leaderboard(&mut self, show: bool) {
+        self.prefs.show_in_leaderboard = show;
+        self.save_prefs();
+        self.push_privacy_to_cloud(None, Some(show));
+        let period = self.leaderboard_period;
+        self.refresh_leaderboard(period);
+    }
+
+    fn cloud_api_base_url(&self) -> Option<String> {
+        api_base_url_from_ws_url(&self.prefs.jam_server_url)
+    }
+
+    fn push_privacy_to_cloud(
+        &self,
+        share_presence: Option<bool>,
+        show_in_leaderboard: Option<bool>,
+    ) {
+        let Some(base_url) = self.cloud_api_base_url() else {
+            return;
+        };
+        let (Some(uid), Some(token)) = (self.current_user_id(), self.api.oauth_token_cloned())
+        else {
+            return;
+        };
+        let client = self.cloud_sync.clone();
+        let inbox = self.global_inbox.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .update_privacy(&base_url, &token, uid, share_presence, show_in_leaderboard)
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::PrivacySyncDone(res));
+        });
+    }
+
+    /// Uploads unsynced local `play_history` rows to the Nimbus Server DB (offline-first).
+    pub fn trigger_cloud_play_sync(&mut self) {
+        if self.cloud_sync_in_flight {
+            return;
+        }
+        let AuthPhase::Authenticated(ref prof) = self.auth else {
+            return;
+        };
+        let Some(base_url) = self.cloud_api_base_url() else {
+            self.next_cloud_sync_at = Some(Instant::now() + Duration::from_secs(60));
+            return;
+        };
+        let Some(token) = self.api.oauth_token_cloned() else {
+            self.next_cloud_sync_at = Some(Instant::now() + Duration::from_secs(60));
+            return;
+        };
+        self.cloud_sync_in_flight = true;
+        let client = self.cloud_sync.clone();
+        let storage = self.api.storage();
+        let uid = prof.id;
+        let username = prof.display_name().to_string();
+        let avatar_url = prof.avatar_hq();
+        let inbox = self.global_inbox.clone();
+        let cfg_client = client.clone();
+        let cfg_base = base_url.clone();
+        let cfg_inbox = inbox.clone();
+        self.rt.spawn(async move {
+            if let Ok(cfg) = cfg_client.fetch_public_config(&cfg_base).await {
+                cfg_inbox.send(CoreMsg::PublicConfigLoaded(cfg));
+            }
+        });
+        self.rt.spawn(async move {
+            let res = client
+                .flush_unsynced_plays(
+                    &base_url,
+                    &token,
+                    uid,
+                    &username,
+                    avatar_url.as_deref(),
+                    &storage,
+                )
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::CloudPlaysSynced(res));
+        });
+    }
+
+    /// Fetches the top listeners leaderboard from Nimbus Server.
+    pub fn refresh_leaderboard(&mut self, period: LeaderboardPeriod) {
+        self.leaderboard_period = period;
+        let Some(base_url) = self.cloud_api_base_url() else {
+            self.leaderboard_loading = false;
+            self.leaderboard_error = Some(
+                loc("Server URL is not configured", "Адрес сервера не настроен").to_string(),
+            );
+            return;
+        };
+        self.leaderboard_loading = true;
+        self.leaderboard_error = None;
+        let client = self.cloud_sync.clone();
+        let inbox = self.global_inbox.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .fetch_leaderboard(&base_url, period, 25)
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::LeaderboardLoaded(period, res));
+        });
+    }
+
+    /// Best-effort upload of content blocklist to Nimbus Server.
+    pub fn sync_blocklist_to_cloud(&self) {
+        let Some(base_url) = self.cloud_api_base_url() else {
+            return;
+        };
+        let Some(token) = self.api.oauth_token_cloned() else {
+            return;
+        };
+        let client = self.cloud_sync.clone();
+        let bl = self.blocklist.clone();
+        self.rt.spawn(async move {
+            let _ = client.push_blocklist(&base_url, &token, &bl).await;
+        });
+    }
+
+    pub fn has_unseen_update(&self) -> bool {
+        self.available_update.as_ref().is_some_and(|r| {
+            self.update_dismissed_version.as_deref() != Some(r.version.as_str())
+        })
+    }
+
+    pub fn check_for_server_updates(&mut self, manual: bool) {
+        if self.update_check_in_flight {
+            return;
+        }
+        let Some(base_url) = self.cloud_api_base_url() else {
+            if manual {
+                self.push_error_toast(loc(
+                    "Nimbus Server URL is not configured",
+                    "Адрес Nimbus Server не настроен",
+                ));
+            }
+            return;
+        };
+        self.update_check_in_flight = true;
+        if manual {
+            self.update_check_error = None;
+        }
+        let client = self.cloud_sync.clone();
+        let inbox = self.global_inbox.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .check_server_update(&base_url, CURRENT_VERSION)
+                .await
+                .map_err(|e| e.to_string());
+            inbox.send(CoreMsg::UpdateCheckDone(manual, res));
+        });
+    }
+
+    pub fn open_update_modal(&mut self) {
+        if let Some(ref rel) = self.available_update {
+            self.whats_new_modal = Some(rel.clone());
+            self.whats_new_is_update_preview = true;
+        }
+    }
+
+    pub fn open_current_changelog_modal(&mut self) {
+        if let Some(ref rel) = self.current_release_notes {
+            self.whats_new_modal = Some(rel.clone());
+            self.whats_new_is_update_preview = false;
+        } else if let Some(ref rel) = self.available_update {
+            self.whats_new_modal = Some(rel.clone());
+            self.whats_new_is_update_preview = true;
+        } else {
+            self.check_for_server_updates(true);
+        }
+    }
+
+    pub fn dismiss_update_banner(&mut self) {
+        if let Some(ref rel) = self.available_update {
+            let ver = rel.version.clone();
+            self.update_dismissed_version = Some(ver.clone());
+            let _ = self.api.storage().set_json("update_dismissed_ver_v1", &ver);
+        }
+        if self.whats_new_is_update_preview {
+            self.whats_new_modal = None;
+        }
+    }
+
+    pub fn close_whats_new_modal(&mut self) {
+        let was_preview = self.whats_new_is_update_preview;
+        self.whats_new_modal = None;
+        if !was_preview {
+            self.mark_current_version_seen();
+        }
+    }
+
+    fn mark_current_version_seen(&mut self) {
+        let cur = CURRENT_VERSION.to_string();
+        self.last_seen_app_version = Some(cur.clone());
+        let _ = self.api.storage().set_json("last_seen_app_version_v1", &cur);
+    }
+
+    pub fn open_release_download(&mut self, url: &str) {
+        if !open_release_url(url) {
+            self.push_error_toast(loc(
+                "Could not open the release link",
+                "Не удалось открыть ссылку на релиз",
+            ));
         }
     }
 
@@ -2540,11 +2983,23 @@ impl CoreHub {
         position_ms: u64,
         queue: Vec<JamTrack>,
     ) {
+        if self.jam_status != JamConnectionStatus::Connected {
+            self.push_error_toast(loc(
+                "No connection to Jam server - reconnecting...",
+                "Нет связи с сервером Jam - переподключаюсь...",
+            ));
+            self.jam_client.reconnect();
+            return;
+        }
         if self.jam_identified_user_id.is_none() {
             self.sync_jam_identity();
         }
         self.jam_client
             .create_room(track, is_playing, position_ms, queue, true);
+        self.push_toast_with_kind(
+            ToastKind::Info,
+            loc("Creating Jam room...", "Создаю комнату Jam..."),
+        );
     }
 
     pub fn jam_join_room(&mut self, raw_code: &str) {
@@ -2629,8 +3084,8 @@ impl CoreHub {
     ) {
         if self.jam_is_guest() {
             self.push_toast(loc(
-                "Playback is controlled by the host — leave Jam to play your own track",
-                "Воспроизведением управляет хост — выйдите из Jam, чтобы включить свой трек",
+                "Playback is controlled by the host - leave Jam to play your own track",
+                "Воспроизведением управляет хост - выйдите из Jam, чтобы включить свой трек",
             ));
             return;
         }
@@ -2781,7 +3236,7 @@ impl CoreHub {
                     let text = match reason.as_str() {
                         "host_ended" => loc("Host ended the Jam", "Хост завершил Jam").to_string(),
                         "host_disconnected" => {
-                            loc("Host disconnected — Jam ended", "Хост отключился — Jam завершён")
+                            loc("Host disconnected - Jam ended", "Хост отключился - Jam завершён")
                                 .to_string()
                         }
                         other => format!("Jam завершён: {other}"),
@@ -3293,8 +3748,8 @@ impl CoreHub {
             let url = prompt.open_url.clone();
             let _ = rc_core::auth::open_in_default_browser(&url);
             self.push_toast(loc(
-                "Opened SoundCloud in your browser — complete verification there and retry",
-                "Открыли SoundCloud в браузере — пройди проверку там и нажми «Повторить»",
+                "Opened SoundCloud in your browser - complete verification there and retry",
+                "Открыли SoundCloud в браузере - пройди проверку там и нажми «Повторить»",
             ));
             return;
         }
@@ -3522,8 +3977,8 @@ impl CoreHub {
     pub fn start_track_radio(&mut self, track: Track, audio: Arc<AudioEngine>) {
         if self.jam_is_guest() {
             self.push_toast(loc(
-                "Playback is controlled by the host — leave Jam to start radio",
-                "Воспроизведением управляет хост — выйдите из Jam, чтобы включить радио",
+                "Playback is controlled by the host - leave Jam to start radio",
+                "Воспроизведением управляет хост - выйдите из Jam, чтобы включить радио",
             ));
             return;
         }

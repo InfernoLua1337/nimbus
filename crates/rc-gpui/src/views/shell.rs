@@ -773,14 +773,16 @@ pub fn render_topbar(
     let chrome_vis = (1.0 - collapse_t).clamp(0.0, 1.0);
     let chrome_slide_y = -18.0 * collapse_t;
 
-    let nav_items = [
+    let mut nav_items = vec![
         (NavPage::Home, SharedString::from(loc("Home", "Главная"))),
         (NavPage::Feed, SharedString::from(loc("Feed", "Лента"))),
         (NavPage::Reels, SharedString::from(loc("Reels", "Рилсы"))),
         (NavPage::Friends, SharedString::from(loc("Friends", "Друзья"))),
         (NavPage::Library, SharedString::from(loc("Library", "Медиатека"))),
-        (NavPage::Stats, SharedString::from(loc("Stats", "Итоги"))),
     ];
+    if app.hub.yearly_recap_enabled {
+        nav_items.push((NavPage::Stats, SharedString::from(loc("Stats", "Итоги"))));
+    }
     let nav_labels: Vec<SharedString> = nav_items.iter().map(|(_, l)| l.clone()).collect();
     let active_idx = nav_items.iter().position(|(p, _)| *p == cur_page);
 
@@ -1202,6 +1204,9 @@ pub fn render_topbar(
 
     // Center Top Nav symmetrically relative to the full window axis (balanced with Bottom Player!)
     let jam_in_room = app.hub.jam_room.is_some();
+    let update_rel = app.hub.available_update.clone();
+    let update_unseen = app.hub.has_unseen_update();
+    let update_any = update_rel.is_some();
     let win_center_x = win_w * 0.5;
     let measured_nav_w = app
         .pill_layouts
@@ -1217,13 +1222,18 @@ pub fn render_topbar(
     } else {
         172.0 + search_w + 16.0
     };
-    let right_clear = if ultra_compact {
+    let update_extra_w = if update_unseen {
+        if compact { 44.0 } else { 88.0 }
+    } else {
+        0.0
+    };
+    let right_clear = (if ultra_compact {
         262.0
     } else if jam_in_room && !compact {
         336.0
     } else {
         304.0
-    };
+    }) + update_extra_w;
     let max_center_w = (win_w - left_clear - right_clear).max(0.0);
     let clamped_nav_w = measured_nav_w.min(max_center_w);
     let max_left = (win_w - right_clear - clamped_nav_w).max(left_clear);
@@ -1263,12 +1273,76 @@ pub fn render_topbar(
         "Jam".to_string()
     };
 
+    let upd_hkey = hover_key_str("tb_update");
+    let upd_ht = hover_progress(upd_hkey, 140.0, anim_on);
+    let update_pill: Option<AnyElement> = update_unseen
+        .then_some(update_rel.as_ref())
+        .flatten()
+        .map(|rel| {
+            let ver_short = format!("v{}", rel.version);
+            let bg = lerp_rgba(
+                pal.accent_soft,
+                rgba_u8(
+                    pal.accent_rgb[0],
+                    pal.accent_rgb[1],
+                    pal.accent_rgb[2],
+                    if pal.is_light { 58 } else { 72 },
+                ),
+                upd_ht,
+            );
+            let rim = rgba_u8(
+                pal.accent_rgb[0],
+                pal.accent_rgb[1],
+                pal.accent_rgb[2],
+                if pal.is_light { 86 } else { 98 },
+            );
+            let fg = if pal.is_light {
+                pal.text_primary
+            } else {
+                crate::views::readable_accent(pal)
+            };
+            glass_capsule(pal, 999.0)
+                .id("tb_update_pill")
+                .h(px(36.0))
+                .px(px(if compact { 10.0 } else { 11.0 }))
+                .bg(bg)
+                .border_color(rim)
+                .gap(px(5.0))
+                .cursor_pointer()
+                .active(|s| s.opacity(0.76))
+                .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                    set_hover_state(upd_hkey, *hovered);
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hub.open_update_modal();
+                    cx.notify();
+                }))
+                .child(
+                    icon_svg("icons/download.svg")
+                        .size(px(13.5))
+                        .flex_shrink_0()
+                        .text_color(fg),
+                )
+                .children((!compact).then(|| {
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .whitespace_nowrap()
+                        .child(ver_short)
+                }))
+                .into_any_element()
+        });
+
     let right = div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_end()
         .gap(px(8.0))
+        .children(update_pill)
         .child(
             glass_capsule(pal, 999.0)
                 .h(px(36.0))
@@ -1367,25 +1441,39 @@ pub fn render_topbar(
                     })),
                 )
                 .child(
-                    icon_btn_smooth(
-                        "tb_settings",
-                        "tb_settings",
-                        "icons/settings.svg",
-                        28.0,
-                        15.0,
-                        if settings_active { pal.text_primary } else { pal.text_secondary },
-                        pal.text_primary,
-                        if settings_active { pal.surface_hover } else { transp },
-                        pal.surface_hover,
-                        0.06,
-                        anim_on,
-                        cx,
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hub.navigate_to(NavPage::Settings);
-                        cx.notify();
-                    })),
+                    div()
+                        .relative()
+                        .child(
+                            icon_btn_smooth(
+                                "tb_settings",
+                                "tb_settings",
+                                "icons/settings.svg",
+                                28.0,
+                                15.0,
+                                if settings_active { pal.text_primary } else { pal.text_secondary },
+                                pal.text_primary,
+                                if settings_active { pal.surface_hover } else { transp },
+                                pal.surface_hover,
+                                0.06,
+                                anim_on,
+                                cx,
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hub.navigate_to(NavPage::Settings);
+                                cx.notify();
+                            })),
+                        )
+                        .children((update_any && !update_unseen).then(|| {
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(999.0))
+                                .bg(pal.accent)
+                        })),
                 )
                 .child(
                     icon_btn_smooth(
@@ -2902,22 +2990,54 @@ pub fn render_now_playing_panel(
                 let drag_from = app.queue_drag_from;
                 let drag_over = app.queue_drag_over;
 
+                let q_origin = if in_jam {
+                    None
+                } else {
+                    snap.queue_origin.clone()
+                };
                 let q_header = div()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_secondary)
-                            .child(if in_jam {
-                                format!("{} · {upcoming_total}", loc("Jam queue", "Очередь Jam"))
-                            } else {
-                                format!("{} · {upcoming_total}", loc("Up next", "Далее"))
-                            }),
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_secondary)
+                                    .child(if in_jam {
+                                        format!("{} · {upcoming_total}", loc("Jam queue", "Очередь Jam"))
+                                    } else {
+                                        format!("{} · {upcoming_total}", loc("Up next", "Далее"))
+                                    }),
+                            )
+                            .children(q_origin.clone().map(|orig| {
+                                div()
+                                    .min_w_0()
+                                    .max_w(px(140.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(999.0))
+                                    .bg(pal.surface)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .child(orig)
+                            })),
                     )
                     .children((upcoming_total > 0 && can_edit_q).then(|| {
                         let clr_hkey = hover_key_str("np_q_clear");
@@ -2982,7 +3102,12 @@ pub fn render_now_playing_panel(
                         let added_by = if in_jam {
                             jam_added_by.get(idx).and_then(|s| s.clone())
                         } else {
-                            None
+                            let base = q_origin.as_deref();
+                            snap.queue_sources
+                                .get(idx)
+                                .and_then(|s| s.as_deref())
+                                .filter(|src| Some(*src) != base)
+                                .map(str::to_owned)
                         };
                         let q_art = app
                             .images

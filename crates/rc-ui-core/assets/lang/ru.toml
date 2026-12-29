@@ -29,7 +29,7 @@ search.start_radio = "Радио"
 
 # Плеер и звук
 player.next_up = "ДАЛЕЕ · ОЧЕРЕДЬ"
-player.queue_empty = "Включи любой трек — здесь появится очередь."
+player.queue_empty = "Включи любой трек - здесь появится очередь."
 player.mini_tooltip = "Мини-плеер поверх окон (Ctrl+M)"
 player.dsp_tooltip = "Звук и DSP (EQ, Бас, Slowed+Reverb, Пространство)"
 player.auto_radio = "Авто-радио (похожие)"
@@ -114,7 +114,7 @@ stats.top_tracks = "Топ треков"
 stats.top_artists = "Топ артистов"
 stats.peak_time = "Пик активности"
 stats.export_png = "Сохранить карточку PNG"
-stats.empty = "Послушай треки от 30 секунд — здесь соберутся итоги за месяц и год."
+stats.empty = "Послушай треки от 30 секунд - здесь соберутся итоги за месяц и год."
 stats.recap_ready = "Готовы твои итоги за прошлый месяц!"
 stats.open_recap = "Открыть итоги"
 

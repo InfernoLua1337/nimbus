@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("NimbusWebView2SignInWindow");
-const WINDOW_TITLE: PCWSTR = w!("Вход в SoundCloud — Nimbus");
+const WINDOW_TITLE: PCWSTR = w!("Вход в SoundCloud - Nimbus");
 const SOUNDCLOUD_COOKIE_URI: PCWSTR = w!("https://soundcloud.com");
 
 const TIMER_POLL_ID: usize = 1;

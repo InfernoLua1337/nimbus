@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "dirs",
  "image",
@@ -3139,13 +3139,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "rc-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3170,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3199,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "rc-gpui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3221,7 +3222,7 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3246,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ui-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

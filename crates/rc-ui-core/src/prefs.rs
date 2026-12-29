@@ -173,6 +173,9 @@ pub struct AppPrefs {
     /// Share current listening track with online Nimbus friends.
     #[serde(default = "default_true_pref")]
     pub share_listening_with_friends: bool,
+    /// Appear in the public Nimbus top listeners leaderboard.
+    #[serde(default = "default_true_pref")]
+    pub show_in_leaderboard: bool,
 }
 
 fn default_true_pref() -> bool {
@@ -235,6 +238,7 @@ impl Default for AppPrefs {
             jam_server_url: default_jam_server_url(),
             jam_server_url_custom: false,
             share_listening_with_friends: true,
+            show_in_leaderboard: true,
         }
     }
 }

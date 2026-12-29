@@ -781,7 +781,7 @@ pub fn render_home(
                             this.notify_guest_wave_blocked();
                         } else {
                             this.player_next_track();
-                            this.hub.push_toast(loc("Skipped — tuning Wave", "Пропущено — подстраиваем волну"));
+                            this.hub.push_toast(loc("Skipped - tuning Wave", "Пропущено - подстраиваем волну"));
                         }
                         cx.notify();
                     }))

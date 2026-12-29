@@ -81,6 +81,8 @@ struct OverlayUiState {
     snippet_anim: f32,
     snippet_closing: Option<SnippetModalRequest>,
     jam_anim: f32,
+    whats_new_anim: f32,
+    whats_new_closing: Option<(rc_core::AppReleaseInfo, bool)>,
     // Async notifications produced by background quote card / video snippet jobs
     pending_toasts: Vec<(String, rc_ui_core::hub::ToastKind)>,
 }
@@ -148,6 +150,8 @@ impl Default for OverlayUiState {
             snippet_anim: 0.0,
             snippet_closing: None,
             jam_anim: 0.0,
+            whats_new_anim: 0.0,
+            whats_new_closing: None,
             pending_toasts: Vec::new(),
         }
     }
@@ -2683,7 +2687,7 @@ pub fn render_karaoke_view(
                             "karaoke_lyrics_manual",
                             ActiveTextField::LyricsManualQuery,
                             &app.lyrics_manual_query,
-                            loc("Artist — Track", "Артист — Трек"),
+                            loc("Artist - Track", "Артист - Трек"),
                             pal,
                             cx,
                         )
@@ -3217,8 +3221,8 @@ pub fn render_karaoke_view(
                     .text_color(pal.text_secondary)
                     .child(if sel_count == 0 {
                         loc(
-                            "Select 1–4 lines (Shift+click)",
-                            "Выбери 1–4 строки (Shift+клик)",
+                            "Select 1-4 lines (Shift+click)",
+                            "Выбери 1-4 строки (Shift+клик)",
                         )
                         .to_string()
                     } else if quote_busy {
@@ -3622,10 +3626,24 @@ pub fn render_queue_drawer(
     } else {
         Arc::clone(&snap.queue)
     };
+    let queue_origin = if in_jam {
+        None
+    } else {
+        snap.queue_origin.clone()
+    };
     let added_by_labels: Arc<Vec<Option<String>>> = if let Some(ref room) = jam_room_opt {
         Arc::new(room.queue.iter().map(|t| t.added_by_name.clone()).collect())
     } else {
-        Arc::new(Vec::new())
+        let base = queue_origin.as_deref();
+        Arc::new(
+            snap.queue_sources
+                .iter()
+                .map(|s| match s.as_deref() {
+                    Some(src) if Some(src) != base => Some(src.to_string()),
+                    _ => None,
+                })
+                .collect(),
+        )
     };
     let q_idx = if in_jam { usize::MAX } else { snap.queue_index };
     let count = queue.len();
@@ -3918,7 +3936,24 @@ pub fn render_queue_drawer(
                                 .text_xs()
                                 .text_color(pal.text_muted)
                                 .child(format!("{count}")),
-                        ),
+                        )
+                        .children(queue_origin.clone().map(|orig| {
+                            div()
+                                .max_w(px(148.0))
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(999.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_secondary)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .truncate()
+                                .child(orig)
+                        })),
                 )
                 .child(
                     div()
@@ -4003,6 +4038,7 @@ pub fn render_overlays(
     let wave_tune_open = app.wave_tune_open && !app.karaoke_mode;
     let snippet_open = app.snippet_modal.is_some();
     let jam_open = app.jam_popover_open && !app.karaoke_mode;
+    let whats_new_open = app.hub.whats_new_modal.is_some();
 
     let (
         atp_just_opened,
@@ -4018,6 +4054,8 @@ pub fn render_overlays(
         snippet_anim,
         snippet_snapshot,
         jam_anim,
+        whats_new_anim,
+        whats_new_snapshot,
         need_tick,
     ) = {
         let mut st = OVERLAY_UI.lock();
@@ -4036,6 +4074,9 @@ pub fn render_overlays(
         if let Some(ref req) = app.snippet_modal {
             st.snippet_closing = Some(req.clone());
         }
+        if let Some(ref rel) = app.hub.whats_new_modal {
+            st.whats_new_closing = Some((rel.clone(), app.hub.whats_new_is_update_preview));
+        }
 
         let mut active = false;
         active |= step_anim(&mut st.atp_anim, atp_open, dt_s, anim_on);
@@ -4047,6 +4088,7 @@ pub fn render_overlays(
         active |= step_anim(&mut st.wave_tune_anim, wave_tune_open, dt_s, anim_on);
         active |= step_anim(&mut st.snippet_anim, snippet_open, dt_s, anim_on);
         active |= step_anim(&mut st.jam_anim, jam_open, dt_s, anim_on);
+        active |= step_anim(&mut st.whats_new_anim, whats_new_open, dt_s, anim_on);
 
         if !atp_open && st.atp_anim <= 0.001 {
             st.atp_closing_track = None;
@@ -4056,6 +4098,9 @@ pub fn render_overlays(
         }
         if !snippet_open && st.snippet_anim <= 0.001 {
             st.snippet_closing = None;
+        }
+        if !whats_new_open && st.whats_new_anim <= 0.001 {
+            st.whats_new_closing = None;
         }
 
         (
@@ -4080,6 +4125,12 @@ pub fn render_overlays(
                 .clone()
                 .or_else(|| st.snippet_closing.clone()),
             st.jam_anim,
+            st.whats_new_anim,
+            app.hub
+                .whats_new_modal
+                .as_ref()
+                .map(|r| (r.clone(), app.hub.whats_new_is_update_preview))
+                .or_else(|| st.whats_new_closing.clone()),
             active,
         )
     };
@@ -4218,8 +4269,8 @@ pub fn render_overlays(
                         loc("No playlists yet", "Плейлистов пока нет")
                     } else {
                         loc(
-                            "No matches — click Create to start one",
-                            "Ничего не найдено — нажми «Создать»",
+                            "No matches - click Create to start one",
+                            "Ничего не найдено - нажми «Создать»",
                         )
                     }),
             );
@@ -5014,7 +5065,7 @@ pub fn render_overlays(
                 r.candidates
                     .iter()
                     .find(|c| c.id == sid)
-                    .map(|c| format!("✓ {} — {}", c.title, c.user.display_name()))
+                    .map(|c| format!("✓ {} - {}", c.title, c.user.display_name()))
                     .unwrap_or_else(|| "✓ Выбран".to_string())
             } else if r.candidates.is_empty() {
                 "Не найден".to_string()
@@ -5643,8 +5694,8 @@ pub fn render_overlays(
                             )
                             .child(div().text_size(px(10.5)).text_color(pal.text_muted).child(
                                 loc(
-                                    "Off — classic slowed / nightcore",
-                                    "Выкл — классический slowed / nightcore",
+                                    "Off - classic slowed / nightcore",
+                                    "Выкл - классический slowed / nightcore",
                                 ),
                             )),
                     )
@@ -6496,7 +6547,7 @@ pub fn render_overlays(
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.text_primary)
                                                     .child(format!(
-                                                        "{} – {} ({:.1}{})",
+                                                        "{} - {} ({:.1}{})",
                                                         format_time_ms(sreq.start_ms),
                                                         format_time_ms(sreq.end_ms),
                                                         dur_s,
@@ -6614,8 +6665,8 @@ pub fn render_overlays(
                                             .text_xs()
                                             .text_color(pal.text_secondary)
                                             .child(loc(
-                                                "FFmpeg not found — download it once automatically to export MP4.",
-                                                "FFmpeg не найден — скачай его один раз автоматически для экспорта MP4.",
+                                                "FFmpeg not found - download it once automatically to export MP4.",
+                                                "FFmpeg не найден - скачай его один раз автоматически для экспорта MP4.",
                                             )),
                                     )
                                     .child(
@@ -6728,8 +6779,8 @@ pub fn render_overlays(
                                                     Ok(()) => this.hub.push_toast_with_kind(
                                                         rc_ui_core::hub::ToastKind::Success,
                                                         loc(
-                                                            "MP4 copied — paste with Ctrl+V in Telegram/Discord",
-                                                            "MP4 скопирован — вставь по Ctrl+V в Telegram/Discord",
+                                                            "MP4 copied - paste with Ctrl+V in Telegram/Discord",
+                                                            "MP4 скопирован - вставь по Ctrl+V в Telegram/Discord",
                                                         ),
                                                     ),
                                                     Err(e) => this.hub.push_error_toast(format!("{}: {e}", loc("Error", "Ошибка"))),
@@ -6956,6 +7007,7 @@ pub fn render_overlays(
                 schedule_overlay_tick(cx, 120);
             }
             let code_for_copy = room.code.clone();
+            let invite_url = format!("https://allah-agency.lol/jam/{}", room.code);
 
             // Clean single horizontal room code strip (no nested card border)
             pop = pop.child(
@@ -7005,39 +7057,79 @@ pub fn render_overlays(
                             )
                         };
                         div()
-                            .id("jam_copy_code")
-                            .h(px(28.0))
-                            .px(px(11.0))
-                            .rounded(px(8.0))
-                            .bg(jcp_bg)
-                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if copied_recently {
-                                live_green
-                            } else {
-                                pal.text_primary
-                            })
-                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-                                crate::views::set_hover_state(jcp_hkey, *hovered);
-                                cx.notify();
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    code_for_copy.clone(),
-                                ));
-                                this.jam_copied_at = Some(Instant::now());
-                                cx.stop_propagation();
-                                cx.notify();
-                            }))
-                            .child(if copied_recently {
-                                loc("Copied", "Скопировано")
-                            } else {
-                                loc("Copy", "Скопировать")
-                            })
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("jam_copy_link")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(subtle_fill_hover)
+                                    .hover(|s| {
+                                        s.bg(if is_light {
+                                            rgba_u8(15, 23, 42, 34)
+                                        } else {
+                                            rgba_u8(255, 255, 255, 38)
+                                        })
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_secondary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            invite_url.clone(),
+                                        ));
+                                        this.hub.push_toast_with_kind(
+                                            rc_ui_core::hub::ToastKind::Success,
+                                            loc("Invite link copied", "Ссылка-приглашение скопирована"),
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
+                                    .child(loc("Link", "Ссылка")),
+                            )
+                            .child(
+                                div()
+                                    .id("jam_copy_code")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(jcp_bg)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if copied_recently {
+                                        live_green
+                                    } else {
+                                        pal.text_primary
+                                    })
+                                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                        crate::views::set_hover_state(jcp_hkey, *hovered);
+                                        cx.notify();
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            code_for_copy.clone(),
+                                        ));
+                                        this.jam_copied_at = Some(Instant::now());
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
+                                    .child(if copied_recently {
+                                        loc("Copied", "Скопировано")
+                                    } else {
+                                        loc("Copy", "Код")
+                                    }),
+                            )
                     }),
             );
 
@@ -7317,7 +7409,7 @@ pub fn render_overlays(
             let cur_queue: Vec<rc_core::JamTrack> = snap
                 .queue
                 .iter()
-                .take(40)
+                .take(20)
                 .map(rc_core::JamTrack::from_track)
                 .collect();
 
@@ -7374,6 +7466,9 @@ pub fn render_overlays(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.accent_fg)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.hub.jam_create_room(
                                 cur_track.clone(),
@@ -8813,6 +8908,461 @@ pub fn render_overlays(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.hub.dismiss_security_challenge();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        );
+    }
+
+    // 10. Neat Liquid Glass Changelog / Update Preview Modal
+    if whats_new_anim > 0.01
+        && let Some((rel, is_preview)) = whats_new_snapshot
+    {
+        let eased = ease_out_cubic(whats_new_anim);
+        let is_light = pal.is_light;
+        let is_ru = rc_ui_core::i18n::is_russian();
+        let acc = pal.accent_rgb;
+        let modal_rgb = if is_light {
+            rc_ui_core::theme::adaptive_tint_rgb(249, acc, 0.05, None)
+        } else {
+            rc_ui_core::theme::adaptive_tint_rgb(19, acc, 0.06, None)
+        };
+        let modal_bg = rgba_u8(
+            modal_rgb[0],
+            modal_rgb[1],
+            modal_rgb[2],
+            (if is_light { 248.0 } else { 246.0 } * eased).round() as u8,
+        );
+        let outer_border = if is_light {
+            rgba_u8(15, 23, 42, 22)
+        } else {
+            rgba_u8(255, 255, 255, 22)
+        };
+        let subtle_fill = if is_light {
+            rgba_u8(15, 23, 42, 11)
+        } else {
+            rgba_u8(255, 255, 255, 11)
+        };
+        let subtle_fill_hover = if is_light {
+            rgba_u8(15, 23, 42, 20)
+        } else {
+            rgba_u8(255, 255, 255, 20)
+        };
+        let divider_col = if is_light {
+            rgba_u8(15, 23, 42, 18)
+        } else {
+            rgba_u8(255, 255, 255, 16)
+        };
+        let backdrop_a = (if is_light { 76.0 } else { 118.0 } * eased) as u8;
+        let slide_y = (1.0 - eased) * 12.0;
+
+        let heading = if is_preview {
+            format!(
+                "{} {}",
+                loc("Nimbus update", "Обновление Nimbus"),
+                rel.version
+            )
+        } else {
+            format!(
+                "{} {}",
+                loc("What's new in", "Что нового в"),
+                rel.version
+            )
+        };
+        let date_label = chrono::DateTime::<chrono::Utc>::from_timestamp(rel.published_at, 0)
+            .filter(|_| rel.published_at > 0)
+            .map(|dt| dt.format("%d.%m.%Y").to_string())
+            .unwrap_or_default();
+        let subtitle_text = rel.localized_title(is_ru).to_string();
+        let notes = rel.localized_notes(is_ru).to_vec();
+        let download_url = if rel.download_url.trim().is_empty() {
+            rc_core::DEFAULT_RELEASES_URL.to_string()
+        } else {
+            rel.download_url.clone()
+        };
+        let host_label = download_url
+            .strip_prefix("https://")
+            .and_then(|s| s.split('/').next())
+            .unwrap_or("github.com")
+            .to_string();
+        let scroll_h = app.smooth_scroll.handle("whats_new_scroll");
+
+        let mut notes_list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .pr(px(4.0))
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                let dy = f32::from(ev.delta.pixel_delta(px(44.0)).y);
+                this.smooth_scroll.push_wheel_y("whats_new_scroll", dy, None);
+                cx.stop_propagation();
+                cx.notify();
+            }));
+
+        if notes.is_empty() {
+            notes_list = notes_list.child(
+                div()
+                    .py(px(14.0))
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .child(loc(
+                        "Bug fixes and performance improvements.",
+                        "Улучшения стабильности и производительности.",
+                    )),
+            );
+        } else {
+            for item in notes {
+                notes_list = notes_list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .mt(px(6.5))
+                                .w(px(5.5))
+                                .h(px(5.5))
+                                .flex_shrink_0()
+                                .rounded(px(999.0))
+                                .bg(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(pal.text_primary)
+                                .child(item),
+                        ),
+                );
+            }
+        }
+
+        let dl_url_primary = download_url.clone();
+        let dl_url_secondary = download_url;
+
+        let card = div()
+            .id("whats_new_card")
+            .w(px(448.0))
+            .max_w(px(448.0))
+            .rounded(px(18.0))
+            .mt(px(slide_y))
+            .bg(modal_bg)
+            .border_1()
+            .border_color(outer_border)
+            .shadow(vec![gpui::BoxShadow {
+                color: rgba_u8(0, 0, 0, (if is_light { 38.0 } else { 110.0 } * eased) as u8)
+                    .into(),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(44.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .opacity(eased)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .w_full()
+                    .px(px(20.0))
+                    .pt(px(18.0))
+                    .pb(px(14.0))
+                    .border_b_1()
+                    .border_color(divider_col)
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(12.0))
+                                    .bg(rgba_u8(acc[0], acc[1], acc[2], if is_light { 30 } else { 38 }))
+                                    .border_1()
+                                    .border_color(rgba_u8(acc[0], acc[1], acc[2], 70))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon_svg("icons/nimbus.svg")
+                                            .w(px(24.0))
+                                            .h(px(16.0))
+                                            .text_color(pal.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgba_u8(acc[0], acc[1], acc[2], 32))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(crate::views::readable_accent(pal))
+                                                    .child(format!("v{}", rel.version)),
+                                            )
+                                            .children((!date_label.is_empty()).then(|| {
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(pal.text_muted)
+                                                    .child(date_label)
+                                            }))
+                                            .children(rel.is_mandatory.then(|| {
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgba_u8(245, 158, 11, 34))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.warn_amber)
+                                                    .child(loc("Recommended", "Важное"))
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("whats_new_close_x")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .bg(subtle_fill)
+                            .hover(|st| st.bg(subtle_fill_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.hub.close_whats_new_modal();
+                                cx.notify();
+                            }))
+                            .child(
+                                icon_svg("icons/close.svg")
+                                    .size(px(13.0))
+                                    .text_color(pal.text_secondary),
+                            ),
+                    ),
+            )
+            // Body
+            .child(
+                div()
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .children((!subtitle_text.is_empty()).then(|| {
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(subtitle_text)
+                    }))
+                    .child(
+                        div()
+                            .id("whats_new_scroll")
+                            .track_scroll(&scroll_h)
+                            .w_full()
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .child(notes_list),
+                    ),
+            )
+            // Footer
+            .child(
+                div()
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(divider_col)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(if is_preview {
+                                format!(
+                                    "{} {} · {}",
+                                    loc("Now:", "Сейчас:"),
+                                    rc_core::CURRENT_VERSION,
+                                    host_label
+                                )
+                            } else {
+                                format!("Nimbus v{}", rc_core::CURRENT_VERSION)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(if is_preview {
+                                vec![
+                                    div()
+                                        .id("whats_new_later")
+                                        .h(px(34.0))
+                                        .px(px(13.0))
+                                        .rounded(px(10.0))
+                                        .bg(subtle_fill)
+                                        .hover(|st| st.bg(subtle_fill_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(loc("Later", "Позже"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hub.dismiss_update_banner();
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                    div()
+                                        .id("whats_new_download")
+                                        .h(px(34.0))
+                                        .px(px(15.0))
+                                        .rounded(px(10.0))
+                                        .bg(act_bg)
+                                        .hover(|st| st.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(act_fg)
+                                        .child(
+                                            icon_svg("icons/download.svg")
+                                                .size(px(13.0))
+                                                .text_color(act_fg),
+                                        )
+                                        .child(loc("Download", "Скачать"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hub.open_release_download(&dl_url_primary);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                vec![
+                                    div()
+                                        .id("whats_new_open_page")
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .rounded(px(10.0))
+                                        .bg(subtle_fill)
+                                        .hover(|st| st.bg(subtle_fill_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(
+                                            icon_svg("icons/link.svg")
+                                                .size(px(12.5))
+                                                .text_color(pal.text_secondary),
+                                        )
+                                        .child(loc("Release", "Релиз"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hub.open_release_download(&dl_url_secondary);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                    div()
+                                        .id("whats_new_ok")
+                                        .h(px(34.0))
+                                        .px(px(18.0))
+                                        .rounded(px(10.0))
+                                        .bg(act_bg)
+                                        .hover(|st| st.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(act_fg)
+                                        .child(loc("Got it", "Отлично"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hub.close_whats_new_modal();
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                ]
+                            }),
+                    ),
+            );
+
+        layers.push(
+            div()
+                .id("whats_new_backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba_u8(0, 0, 0, backdrop_a))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.hub.close_whats_new_modal();
                         cx.stop_propagation();
                         cx.notify();
                     }),

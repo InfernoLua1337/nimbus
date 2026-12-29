@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod crash;
+mod taskbar_thumbbar;
 mod tray_menu;
 
 use parking_lot::Mutex;
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, new_wake_slot, wake_ui};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // High-resolution master logo (preserves exact aspect ratio when rendered to icons & taskbar)
@@ -119,22 +120,17 @@ fn main() {
     let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe");
     let stage = if warp_mode { "WARP" } else if safe_mode { "safe" } else { "normal" };
     startup_log(stage, "Starting UI");
-    let urls: Vec<String> = args
+    let events: Vec<rc_core::ipc::IpcLinkEvent> = args
         .iter()
-        .filter_map(|arg| extract_soundcloud_url(arg))
+        .filter_map(|arg| extract_inbox_event(arg))
         .collect();
-    let url_refs: Vec<&String> = urls.iter().collect();
 
-    let _instance_guard = match acquire_single_instance(&url_refs) {
+    let _instance_guard = match acquire_single_instance(&events) {
         Some(guard) => guard,
         None => return,
     };
     if !args.iter().any(|arg| arg == "--startup-retry") {
-        for url in &urls {
-            if rc_core::ipc::queue_soundcloud_url(url).is_err() {
-                show_startup_error("Не удалось передать ссылку SoundCloud.");
-            }
-        }
+        queue_inbox_events(&events);
     }
 
     #[cfg(feature = "gpui-ui")]
@@ -160,8 +156,9 @@ fn main() {
     let wake_slot = new_wake_slot();
     let tray_snapshot: Arc<Mutex<TrayMenuSnapshot>> =
         Arc::new(Mutex::new(TrayMenuSnapshot::default()));
-    let (_tray_guard, tray_rx) = setup_system_tray(wake_slot.clone(), tray_snapshot.clone());
-    spawn_window_icon_setter();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    let _tray_guard = setup_system_tray(tray_tx.clone(), wake_slot.clone(), tray_snapshot.clone());
+    spawn_window_icon_setter(tray_tx, wake_slot.clone(), tray_snapshot.clone());
 
     #[cfg(feature = "gpui-ui")]
     let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
@@ -169,7 +166,7 @@ fn main() {
             start_minimized: start_minimized && _tray_guard.is_some(),
             safe_mode,
             warp_mode,
-            tray_rx,
+            tray_rx: Some(tray_rx),
             tray_snapshot: tray_snapshot.clone(),
             wake_slot: wake_slot.clone(),
         };
@@ -308,31 +305,63 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Accepts direct `https://soundcloud.com/...` URLs as well as `nimbus://open?url=...` protocol links.
-fn extract_soundcloud_url(raw: &str) -> Option<String> {
+/// Accepts direct `https://soundcloud.com/...` URLs, `nimbus://open?url=...`,
+/// and `nimbus://jam?code=NMB-XXX` (or `nimbus://jam/NMB-XXX`) room invite links.
+fn extract_inbox_event(raw: &str) -> Option<rc_core::ipc::IpcLinkEvent> {
     let trimmed = raw.trim();
     if rc_core::ipc::is_soundcloud_url(trimmed) {
-        return Some(trimmed.to_string());
+        return Some(rc_core::ipc::IpcLinkEvent::SoundCloudUrl(
+            trimmed.to_string(),
+        ));
     }
     let rest = trimmed
         .strip_prefix("nimbus://")
         .or_else(|| trimmed.strip_prefix("NIMBUS://"))?;
-    let query = rest.split_once('?').map(|(_, q)| q)?;
+    let (route, rest_after_route) = match rest.split_once('?') {
+        Some((r, q)) => (r.trim_end_matches('/').to_ascii_lowercase(), Some(q)),
+        None => (rest.to_ascii_lowercase(), None),
+    };
+    if route == "jam" || route.starts_with("jam/") {
+        let candidate = if let Some(q) = rest_after_route {
+            q.split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "code").map(|(_, v)| v))
+                .map(percent_decode)?
+        } else {
+            rest.split_once('/')?.1.to_string()
+        };
+        return rc_core::ipc::normalize_jam_code(&candidate)
+            .map(rc_core::ipc::IpcLinkEvent::JamJoin);
+    }
+    let query = rest_after_route?;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == "url"
         {
             let decoded = percent_decode(v);
             if rc_core::ipc::is_soundcloud_url(&decoded) {
-                return Some(decoded);
+                return Some(rc_core::ipc::IpcLinkEvent::SoundCloudUrl(decoded));
             }
         }
     }
     None
 }
 
+fn queue_inbox_events(events: &[rc_core::ipc::IpcLinkEvent]) {
+    for ev in events {
+        let res = match ev {
+            rc_core::ipc::IpcLinkEvent::SoundCloudUrl(url) => {
+                rc_core::ipc::queue_soundcloud_url(url)
+            }
+            rc_core::ipc::IpcLinkEvent::JamJoin(code) => rc_core::ipc::queue_jam_code(code),
+        };
+        if res.is_err() {
+            show_startup_error("Не удалось передать ссылку в Nimbus.");
+        }
+    }
+}
+
 /// Ensures only one Nimbus instance runs at a time; focuses the existing window and forwards URLs if already open.
-fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
+fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -351,11 +380,7 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
             return None;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            for url in urls {
-                if rc_core::ipc::queue_soundcloud_url(url).is_err() {
-                    show_startup_error("Не удалось передать ссылку SoundCloud.");
-                }
-            }
+            queue_inbox_events(events);
             let title_nimbus: Vec<u16> = "Nimbus\0".encode_utf16().collect();
             let hwnd = FindWindowW(std::ptr::null(), title_nimbus.as_ptr());
             if !hwnd.is_null() {
@@ -447,7 +472,11 @@ unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> *mut std::ffi::
 
 /// Applies the full-color multi-size Nimbus icon to the main window (`ICON_SMALL` + `ICON_BIG`)
 /// via `WM_SETICON` once the GPUI window is registered, ensuring crisp titlebar, taskbar, and Alt+Tab icons.
-fn spawn_window_icon_setter() {
+fn spawn_window_icon_setter(
+    tray_tx: mpsc::Sender<TrayCommand>,
+    wake_slot: UiWakeSlot,
+    tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+) {
     let _ = std::thread::Builder::new()
         .name("rc-window-icon".to_string())
         .spawn(|| {
@@ -497,27 +526,27 @@ fn spawn_window_icon_setter() {
                     }
                 }
             }
+            taskbar_thumbbar::install(target_hwnd as usize, tray_tx, wake_slot, tray_snapshot);
         });
 }
 
 fn setup_system_tray(
+    tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
-) -> (Option<TrayIcon>, Option<Receiver<TrayCommand>>) {
+) -> Option<TrayIcon> {
     let icon = render_crisp_badge_rgba(64).and_then(|rgba| Icon::from_rgba(rgba, 64, 64).ok());
     let Some(icon) = icon else {
-        return (None, None);
+        return None;
     };
 
     let Ok(tray) = TrayIconBuilder::new()
-        .with_tooltip("Nimbus — Native SoundCloud Client")
+        .with_tooltip("Nimbus")
         .with_icon(icon)
         .build()
     else {
-        return (None, None);
+        return None;
     };
-
-    let (tx, rx) = mpsc::channel();
 
     // Event-driven TrayIconEvent listener:
     // - Left click / double click: open Nimbus window
@@ -542,15 +571,14 @@ fn setup_system_tray(
                         button_state: MouseButtonState::Up,
                         ..
                     } => {
-                        let snap = tray_snapshot.lock().clone();
-                        tray_menu::show_dark_tray_menu(&tx, &wake_slot, snap);
+                        tray_menu::show_dark_tray_menu(&tx, &wake_slot, tray_snapshot.clone());
                     }
                     _ => {}
                 }
             }
         });
 
-    (Some(tray), Some(rx))
+    Some(tray)
 }
 
 #[cfg(test)]

@@ -45,10 +45,7 @@ fn main() {
         res.set_icon("assets/logo.ico");
         res.set_manifest(WINDOWS_MANIFEST);
         res.set("ProductName", "Nimbus");
-        res.set(
-            "FileDescription",
-            "Nimbus — Native SoundCloud Desktop Client",
-        );
+        res.set("FileDescription", "Nimbus");
         res.set("CompanyName", "Nimbus");
         res.set(
             "LegalCopyright",

@@ -506,7 +506,7 @@ fn hour_caption(hour: u32) -> &'static str {
         0..=4 => "Когда весь город спит, у тебя самый пик",
         5..=10 => "Утро начинается не с кофе, а с треков",
         11..=16 => "Дневной драйв без единой паузы",
-        17..=20 => "Закат — лучшее время врубить погромче",
+        17..=20 => "Закат - лучшее время врубить погромче",
         _ => "Вечер переходит в ночь прямо в наушниках",
     }
 }
@@ -525,7 +525,7 @@ fn runtime_comparison(total_minutes: u64) -> String {
     } else if total_minutes >= 35 {
         "Целый вечер только под свои треки".to_string()
     } else {
-        "Только разгон — впереди больше!".to_string()
+        "Только разгон - впереди больше!".to_string()
     }
 }
 
@@ -808,7 +808,7 @@ fn build_slide_export_request(
             s.top_genres
                 .iter()
                 .take(3)
-                .map(|(g, c)| format!("{g} — {c}×"))
+                .map(|(g, c)| format!("{g} - {c}×"))
                 .collect(),
         ),
         5 => (
@@ -879,7 +879,7 @@ fn build_slide_export_request(
                 .iter()
                 .take(5)
                 .enumerate()
-                .map(|(i, a)| format!("{}. {} — {}×", i + 1, a.artist, a.plays))
+                .map(|(i, a)| format!("{}. {} - {}×", i + 1, a.artist, a.plays))
                 .collect(),
         ),
         13 => {
@@ -900,7 +900,7 @@ fn build_slide_export_request(
                 .iter()
                 .take(5)
                 .enumerate()
-                .map(|(i, t)| format!("{}. {} — {} ({}×)", i + 1, t.title, t.artist, t.plays))
+                .map(|(i, t)| format!("{}. {} - {} ({}×)", i + 1, t.title, t.artist, t.plays))
                 .collect(),
         ),
         _ => {
@@ -1543,7 +1543,7 @@ pub fn render_stats(
                         div().relative().size_full().p(px(32.0)).flex().flex_col().items_center().justify_center().gap(px(14.0))
                             .child(icon_svg("icons/nimbus.svg").w(px(44.0)).h(px(30.0)).text_color(chalk))
                             .child(div().font_family(DISPLAY_FONT).text_xl().font_weight(FontWeight::BOLD).text_center().text_color(chalk).child(format!("Пока тихо за {film_year}")))
-                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child("Послушай несколько треков — и история соберётся сама.")),
+                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child("Послушай несколько треков - и история соберётся сама.")),
                     ),
             )
             .into_any_element();
@@ -1736,7 +1736,7 @@ pub fn render_stats(
                         )
                         .child(
                             div().opacity(t1).font_family(BODY_FONT).text_sm().text_center().text_color(soft_white)
-                                .child("15 глав — от первого трека до главного голоса"),
+                                .child("15 глав - от первого трека до главного голоса"),
                         ),
                 )
                 .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_0", "Погнали", th.accent, 1, cx)))
@@ -2023,7 +2023,7 @@ pub fn render_stats(
                         .child(trio_el)
                         .child(
                             div().flex().flex_col().items_center().gap(px(4.0))
-                                .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk).child(format!("{era_pct}% треков · пик релизов — {}", summary.peak_release_year)))
+                                .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk).child(format!("{era_pct}% треков · пик релизов - {}", summary.peak_release_year)))
                                 .child(div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white).child(format!("Музыкальный возраст: {} лет · {}", summary.listening_age, summary.listening_age_label))),
                         ),
                 )
@@ -2107,7 +2107,7 @@ pub fn render_stats(
             let rep_pct = ((rep as f32 / tot) * 100.0).round() as u32;
             let new_pct = 100u32.saturating_sub(rep_pct);
             let verdict = if rep_pct >= 55 {
-                "Если трек зашёл — ты гоняешь его до дыр."
+                "Если трек зашёл - ты гоняешь его до дыр."
             } else if new_pct >= 68 {
                 "Настоящий охотник за свежей музыкой."
             } else {
@@ -2384,7 +2384,7 @@ pub fn render_stats(
                         )
                         .child(
                             div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk)
-                                .child(format!("Это твой трек года — ты включил его {} раз", top.plays)),
+                                .child(format!("Это твой трек года - ты включил его {} раз", top.plays)),
                         )
                         .children((!runners.is_empty()).then(|| {
                             div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white)

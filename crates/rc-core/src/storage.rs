@@ -429,6 +429,13 @@ impl Storage {
             "CREATE INDEX IF NOT EXISTS idx_play_history_track_time ON play_history(track_id, started_at)",
             [],
         );
+        // Idempotent migration: offline-first outbox marker for uploading play_history to Nimbus Server DB.
+        let _ = conn.execute("ALTER TABLE play_history ADD COLUMN synced_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE play_history ADD COLUMN genre TEXT", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_play_history_unsynced ON play_history(id) WHERE synced_at IS NULL",
+            [],
+        );
 
         Ok(Arc::new(Self {
             paths,
@@ -1246,8 +1253,8 @@ impl Storage {
         let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, genre)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 track.id as i64,
                 track.title,
@@ -1255,6 +1262,7 @@ impl Storage {
                 track.best_artwork_url(),
                 now,
                 listened_ms as i64,
+                track.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             ],
         )?;
         Ok(())
@@ -1302,11 +1310,76 @@ impl Storage {
         Ok(inserted)
     }
 
+    /// Returns up to `limit` local play history rows that have not yet been uploaded to Nimbus Server DB.
+    /// Rows are ordered oldest-first so resumable batch sync drains chronologically.
+    pub fn list_unsynced_play_records(
+        &self,
+        limit: usize,
+    ) -> Vec<(i64, crate::stats::SyncPlayRecord)> {
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT id, track_id, title, artist, artwork_url, started_at, listened_ms, source, genre
+             FROM play_history
+             WHERE synced_at IS NULL
+             ORDER BY id ASC
+             LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![cap], |r| {
+            let src_s: String = r.get(7).unwrap_or_else(|_| "nimbus".to_string());
+            let source = if src_s == "soundcloud" {
+                crate::stats::PlaySource::SoundCloud
+            } else {
+                crate::stats::PlaySource::Nimbus
+            };
+            Ok((
+                r.get::<_, i64>(0)?,
+                crate::stats::SyncPlayRecord {
+                    track_id: r.get::<_, i64>(1)? as u64,
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    artwork_url: r.get(4)?,
+                    genre: r.get(8).ok().flatten(),
+                    started_at: r.get(5)?,
+                    listened_ms: r.get::<_, i64>(6)? as u64,
+                    source,
+                },
+            ))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    /// Marks the given local `play_history` row IDs as successfully synced to Nimbus Server DB.
+    pub fn mark_play_records_synced(&self, row_ids: &[i64]) -> Result<usize> {
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE play_history SET synced_at = ?2 WHERE id = ?1 AND synced_at IS NULL",
+            )?;
+            for &id in row_ids {
+                updated += stmt.execute(params![id, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Exports all stored plays in canonical `SyncPlayRecord` format ready to upload to a Nimbus server DB.
     pub fn list_sync_play_records(&self) -> Vec<crate::stats::SyncPlayRecord> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms, source
+            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms, source, genre
              FROM play_history ORDER BY started_at DESC",
         ) {
             Ok(s) => s,
@@ -1324,6 +1397,7 @@ impl Storage {
                 title: r.get(1)?,
                 artist: r.get(2)?,
                 artwork_url: r.get(3)?,
+                genre: r.get(7).ok().flatten(),
                 started_at: r.get(4)?,
                 listened_ms: r.get::<_, i64>(5)? as u64,
                 source,
@@ -1970,6 +2044,33 @@ mod tests {
         let bl2 = storage.load_blocklist();
         assert!(bl2.hidden_channels.is_empty());
         assert_eq!(bl2.blocked_tags, vec!["sped up".to_string()]);
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn play_history_sync_outbox_tracks_and_marks_uploaded_rows() {
+        let paths = test_paths("play-outbox");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+
+        let mut tr = Track::default();
+        tr.id = 777;
+        tr.title = "Sync Me".into();
+        tr.user.username = "Artist".into();
+        storage.record_play(&tr, 45_000).unwrap();
+
+        let pending = storage.list_unsynced_play_records(50);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.track_id, 777);
+        assert_eq!(pending[0].1.listened_ms, 45_000);
+        assert_eq!(pending[0].1.source, crate::stats::PlaySource::Nimbus);
+
+        let ids: Vec<i64> = pending.iter().map(|(id, _)| *id).collect();
+        assert_eq!(storage.mark_play_records_synced(&ids).unwrap(), 1);
+        assert!(storage.list_unsynced_play_records(50).is_empty());
+        // History stays available locally for offline stats/UI even after syncing.
+        assert_eq!(storage.list_play_history().len(), 1);
 
         drop(storage);
         let _ = std::fs::remove_dir_all(paths.root);

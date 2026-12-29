@@ -54,6 +54,12 @@ pub fn default_jam_ws_url() -> String {
 
 /// Derives the corresponding HTTP(S) `/health` URL from a Nimbus Server WebSocket URL.
 pub fn health_url_from_ws_url(ws_url: &str) -> Option<String> {
+    let base = api_base_url_from_ws_url(ws_url)?;
+    Some(format!("{base}/health"))
+}
+
+/// Derives the corresponding HTTP(S) API base URL (without trailing slash) from a WebSocket URL.
+pub fn api_base_url_from_ws_url(ws_url: &str) -> Option<String> {
     let norm = normalize_ws_url(ws_url)?;
     let mut parsed = url::Url::parse(&norm).ok()?;
     let http_scheme = match parsed.scheme() {
@@ -62,10 +68,10 @@ pub fn health_url_from_ws_url(ws_url: &str) -> Option<String> {
         _ => return None,
     };
     parsed.set_scheme(http_scheme).ok()?;
-    parsed.set_path("/health");
+    parsed.set_path("");
     parsed.set_query(None);
     parsed.set_fragment(None);
-    Some(parsed.to_string())
+    Some(parsed.to_string().trim_end_matches('/').to_string())
 }
 
 fn default_true() -> bool {
@@ -218,6 +224,8 @@ pub enum ClientMsg {
         friend_ids: Vec<u64>,
         #[serde(default = "default_true")]
         share_presence: bool,
+        #[serde(default)]
+        app_version: Option<String>,
     },
     UpdateFriends {
         friend_ids: Vec<u64>,
@@ -925,6 +933,7 @@ async fn worker_loop(
                 avatar_url: id.avatar_url.clone(),
                 friend_ids: clamp_friend_ids(id.friend_ids.clone()),
                 share_presence: id.share_presence,
+                app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             };
             if send_json(&mut sink, &hello).await.is_err() {
                 handshake_ok = false;
@@ -1017,6 +1026,7 @@ async fn worker_loop(
                                     avatar_url,
                                     friend_ids,
                                     share_presence,
+                                    app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                                 };
                                 if send_json(&mut sink, &msg).await.is_err() {
                                     break;
@@ -1189,7 +1199,26 @@ async fn send_json<S>(sink: &mut S, msg: &ClientMsg) -> Result<(), ()>
 where
     S: SinkExt<Message> + Unpin,
 {
-    let text = serde_json::to_string(msg).map_err(|_| ())?;
+    let mut text = serde_json::to_string(msg).map_err(|_| ())?;
+    if text.len() > MAX_OUTBOUND_FRAME_BYTES
+        && let ClientMsg::JamCreate {
+            track,
+            is_playing,
+            position_ms,
+            guests_can_add_to_queue,
+            ..
+        } = msg
+    {
+        // Never silently drop room creation because of a large initial queue.
+        let compact = ClientMsg::JamCreate {
+            track: track.clone(),
+            is_playing: *is_playing,
+            position_ms: *position_ms,
+            queue: Vec::new(),
+            guests_can_add_to_queue: *guests_can_add_to_queue,
+        };
+        text = serde_json::to_string(&compact).map_err(|_| ())?;
+    }
     if text.len() > MAX_OUTBOUND_FRAME_BYTES {
         tracing::warn!(
             bytes = text.len(),
@@ -1327,6 +1356,7 @@ mod tests {
             avatar_url: None,
             friend_ids: clamped,
             share_presence: true,
+            app_version: Some("1.0.0".into()),
         };
         let encoded = serde_json::to_string(&msg).expect("serialize hello");
         assert!(encoded.len() < MAX_OUTBOUND_FRAME_BYTES);
