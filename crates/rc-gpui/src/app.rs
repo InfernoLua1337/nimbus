@@ -2901,14 +2901,19 @@ impl NimbusGpuiApp {
             .unwrap_or_default();
 
         // Update background sync cache for decoupled Dynamic Island updates (lyrics + likes + flags)
-        let active_lyric_line =
-            if self.hub.prefs.island_show_lyrics && snap.state.is_active() && cur_tid != 0 {
-                self.hub
-                    .current_lyric_line(cur_tid, snap.position_secs as f32)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+        let obs_lyric_line = if snap.state.is_active() && cur_tid != 0 {
+            self.hub
+                .current_lyric_line(cur_tid, snap.position_secs as f32)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let active_lyric_line = if self.hub.prefs.island_show_lyrics {
+            obs_lyric_line.clone()
+        } else {
+            String::new()
+        };
+        self.audio.set_obs_lyric_line(cur_tid, obs_lyric_line);
         {
             let mut c = self.island_sync_cache.lock();
             c.enabled = self.island_enabled;

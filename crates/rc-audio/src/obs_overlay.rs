@@ -69,6 +69,8 @@ pub struct ObsNowPlaying {
     pub repeat: String,
     pub eq_preset: String,
     pub loudness_lufs: Option<f32>,
+    #[serde(default)]
+    pub lyric_line: String,
 }
 
 #[derive(Debug, Clone)]
@@ -104,8 +106,21 @@ impl ObsOverlayServer {
         }
     }
 
-    pub fn update_state(&self, now: ObsNowPlaying) {
-        *self.state.write() = now;
+    pub fn update_state(&self, mut now: ObsNowPlaying) {
+        let mut st = self.state.write();
+        if now.lyric_line.is_empty() && st.track_id == now.track_id {
+            now.lyric_line = std::mem::take(&mut st.lyric_line);
+        }
+        *st = now;
+    }
+
+    pub fn set_lyric_line(&self, track_id: u64, line: String) {
+        let mut st = self.state.write();
+        if st.track_id == track_id {
+            st.lyric_line = line;
+        } else if line.is_empty() {
+            st.lyric_line.clear();
+        }
     }
 
     pub fn drain_commands(&self) -> Vec<ObsControlCommand> {

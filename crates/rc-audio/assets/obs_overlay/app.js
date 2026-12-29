@@ -12,10 +12,10 @@
   ];
 
   const PEEK_HINTS = {
-    smart: 'Новый трек → открывается с футером Nimbus, потом сворачивается в мини-пилюлю с кольцом прогресса. На 50% и в финале (-12 с) мягко напоминает о себе.',
-    flash: 'Между треками полностью исчезает (0% помех). Выезжает на старт нового трека, при желании на 50% и в финале.',
-    always: 'Карточка и футер Nimbus всегда открыты. Удобно для Just Chatting и музыкальных стримов.',
-    mini: 'Всегда компактная пилюля 40 px с кольцом прогресса вокруг обложки и редким упоминанием Nimbus.',
+    smart: 'При смене трека карточка мягко раскрывается, потом сворачивается в пилюлю с кольцом прогресса. Если есть текст песни — строчки сами выезжают по ходу трека.',
+    flash: 'Между треками полностью скрыт. Выезжает на смену трека или на пару секунд, когда вступает текст.',
+    always: 'Карточка и футер Nimbus всегда открыты; строчки текста плавно появляются в нижней полосе.',
+    mini: 'Компактная пилюля 40 px: трек плавно чередуется со строчками из текста и тихим упоминанием Nimbus.',
   };
 
   // Base OBS Browser Source dimensions (1×). Multiplied by dpr (default 2×!) for razor-sharp rendering!
@@ -115,7 +115,7 @@
     pauseHide: parseBool(params.get('pauseHide'), true),
     winter: parseBool(params.get('winter'), false),
     dpr: pickEnum(params.get('dpr'), ['1', '2'], '2') === '1' ? 1 : 2,
-    midPeek: parseBool(params.get('midPeek'), true),
+    lyrics: parseBool(params.get('lyrics'), true),
     tag: (params.get('tag') || 't.me/nimbusclient').slice(0, 28),
     port: Math.round(
       clampNum(
@@ -148,12 +148,12 @@
   const progFill = nw.querySelector('.nw-progress-fill');
   const miniFill = nw.querySelector('.nw-mini-fill');
   const miniRingFg = nw.querySelector('.nw-ring-fg');
-  const kickerLabel = nw.querySelector('.nw-kicker-label');
-  const audioBadge = nw.querySelector('.nw-audio-badge');
   const footLine = nw.querySelector('.nw-foot-line');
+  const footLyric = nw.querySelector('.nw-foot-lyric');
   const footPill = nw.querySelector('.nw-foot-pill');
   const rbTag = nw.querySelector('.nw-rb-tag');
   const miniSong = nw.querySelector('.nw-mini-song');
+  const miniLyric = nw.querySelector('.nw-mini-lyric');
   const miniWhisper = nw.querySelector('.nw-mini-whisper');
   const miniTag = nw.querySelector('.nw-mini-tag');
   const peekStateChip = document.getElementById('peek-state-chip');
@@ -191,12 +191,18 @@
   let peekExpandedUntil = 0;
   let pauseHidden = false;
   let pauseTimer = null;
-  let outroPeekFiredFor = '';
-  let midPeekFiredFor = '';
-  let activeMoment = 'live';
-  let momentUntil = 0;
+  let lastLyricLine = '';
+  let demoLyricOverride = '';
+  let demoLyricIdx = 0;
   let footIdx = 0;
   let miniWhisperOn = false;
+
+  const DEMO_LYRICS = [
+    'огни пролетают мимо стекла...',
+    'город не спит, пока играет бас',
+    'нам не нужны чужие правила',
+    'ещё один трек до рассвета',
+  ];
   let lastVisualState = '';
   let lastHiddenState = null;
 
@@ -355,10 +361,8 @@
     nw.classList.add('is-pulse');
   }
 
-  function triggerPeek(seconds = cfg.hold, moment = 'new') {
+  function triggerPeek(seconds = cfg.hold) {
     peekExpandedUntil = performance.now() + seconds * 1000;
-    activeMoment = moment;
-    momentUntil = performance.now() + (moment === 'new' ? 3600 : seconds * 1000);
     pauseHidden = false;
     if (pauseTimer) { clearTimeout(pauseTimer); pauseTimer = null; }
     triggerPulse();
@@ -421,35 +425,33 @@
     nw.classList.toggle('is-paused', !playing);
     nw.classList.toggle('is-muted', muted);
 
-    // Determine live kicker label & moment styling
-    const curMoment = now < momentUntil ? activeMoment : 'live';
-    nw.dataset.moment = curMoment;
-    if (kickerLabel) {
-      let label = 'СЕЙЧАС ИГРАЕТ';
-      if (!playing) label = 'ПАУЗА';
-      else if (muted) label = 'БЕЗ ЗВУКА';
-      else if (curMoment === 'new') label = 'НОВЫЙ ТРЕК';
-      else if (curMoment === 'mid') label = 'В ЭФИРЕ';
-      else if (curMoment === 'outro') {
-        const rem = Math.max(0, Math.ceil(smoothedDur - smoothedPos));
-        label = rem > 0 ? `ФИНАЛ · -${rem}с` : 'ФИНАЛ ТРЕКА';
-      }
-      if (kickerLabel.textContent !== label) kickerLabel.textContent = label;
-    }
+    // Live synced lyric line from Nimbus /now.json (or demo preview button)
+    const rawLyric = cfg.lyrics && playing && !muted
+      ? String((isLiveConnected && cfg.source !== 'demo' ? tr.lyric_line : demoLyricOverride) || '').trim()
+      : '';
+    const hasLyric = rawLyric.length > 0;
+    nw.classList.toggle('has-lyric', hasLyric);
 
-    // Live audio micro-badge from Nimbus /now.json (non-flat EQ preset or repeat-one)
-    if (audioBadge) {
-      const eq = String(tr.eq_preset || '').trim();
-      const hasEq = eq && !/^(flat|default|по умолчанию|ровный|none|off)$/i.test(eq);
-      const repOne = tr.repeat === 'one';
-      let badgeTxt = '';
-      if (hasEq) badgeTxt = eq;
-      else if (repOne) badgeTxt = '↻1';
-      if (badgeTxt) {
-        audioBadge.textContent = badgeTxt;
-        audioBadge.hidden = false;
+    if (rawLyric !== lastLyricLine) {
+      lastLyricLine = rawLyric;
+      if (hasLyric) {
+        if (footLyric) {
+          footLyric.style.animation = 'none';
+          void footLyric.offsetWidth;
+          footLyric.textContent = rawLyric;
+          footLyric.style.animation = '';
+        }
+        if (miniLyric) miniLyric.textContent = rawLyric;
+        if (miniSong) miniSong.classList.remove('is-active');
+        if (miniWhisper) miniWhisper.classList.remove('is-active');
+        if (miniLyric) miniLyric.classList.add('is-active');
+        // In flash mode, briefly glide in on a fresh line when a verse hits
+        if (cfg.peek === 'flash' && now > peekExpandedUntil + 12000) {
+          peekExpandedUntil = now + 4500;
+        }
       } else {
-        audioBadge.hidden = true;
+        if (miniLyric) miniLyric.classList.remove('is-active');
+        if (!miniWhisperOn && miniSong) miniSong.classList.add('is-active');
       }
     }
 
@@ -519,10 +521,7 @@
         peekExpandedUntil = performance.now() + cfg.hold * 1000;
       }
       if (isNewTrack) {
-        outroPeekFiredFor = '';
-        midPeekFiredFor = '';
-        activeMoment = 'new';
-        momentUntil = performance.now() + 3600;
+        demoLyricOverride = '';
         triggerPulse();
       }
     }
@@ -590,41 +589,6 @@
     posEl.textContent = formatTime(smoothedPos);
     durEl.textContent = formatTime(smoothedDur);
 
-    // Mid-track gentle reminder peek (~50%) for newly joined TikTok / Twitch viewers
-    if (
-      cfg.midPeek &&
-      (cfg.peek === 'smart' || cfg.peek === 'flash') &&
-      smoothedPlaying &&
-      smoothedDur > 60 &&
-      pct >= 49 &&
-      pct <= 54 &&
-      midPeekFiredFor !== currentTrackKey &&
-      now > peekExpandedUntil
-    ) {
-      midPeekFiredFor = currentTrackKey;
-      peekExpandedUntil = now + 4500;
-      activeMoment = 'mid';
-      momentUntil = now + 4500;
-      triggerPulse();
-    }
-
-    // Outro peek (last 12 seconds of track in smart/flash mode)
-    if (
-      (cfg.peek === 'smart' || cfg.peek === 'flash') &&
-      smoothedPlaying &&
-      smoothedDur > 30 &&
-      smoothedDur - smoothedPos <= 12 &&
-      smoothedDur - smoothedPos > 1.5 &&
-      outroPeekFiredFor !== currentTrackKey
-    ) {
-      outroPeekFiredFor = currentTrackKey;
-      const dur = Math.min(cfg.hold, 10) * 1000;
-      peekExpandedUntil = now + dur;
-      activeMoment = 'outro';
-      momentUntil = now + dur;
-      triggerPulse();
-    }
-
     syncVisualState();
     requestAnimationFrame(tickFrame);
   }
@@ -690,12 +654,12 @@
     }, 340);
   }
 
-  // Alternate mini pill between song name and subtle Nimbus whisper
+  // Alternate mini pill between song name and subtle Nimbus whisper (when no lyric line is active)
   function rotateMiniWhisper() {
-    if (!cfg.footer || nw.dataset.state !== 'mini') {
+    if (!cfg.footer || nw.dataset.state !== 'mini' || lastLyricLine) {
       if (miniWhisperOn) {
         miniWhisperOn = false;
-        miniSong.classList.add('is-active');
+        if (!lastLyricLine) miniSong.classList.add('is-active');
         miniWhisper.classList.remove('is-active');
       }
       return;
@@ -705,7 +669,7 @@
     miniWhisper.classList.add('is-active');
     setTimeout(() => {
       miniWhisperOn = false;
-      miniSong.classList.add('is-active');
+      if (!lastLyricLine) miniSong.classList.add('is-active');
       miniWhisper.classList.remove('is-active');
     }, 3600);
   }
@@ -727,7 +691,7 @@
     if (cfg.hold !== 8) q.set('hold', String(cfg.hold));
     if (cfg.opacity !== 0.92) q.set('opacity', cfg.opacity.toFixed(2));
     if (cfg.dpr !== 1) q.set('dpr', String(cfg.dpr));
-    if (!cfg.midPeek) q.set('midPeek', '0');
+    if (!cfg.lyrics) q.set('lyrics', '0');
     if (!cfg.footer) q.set('footer', '0');
     if (!cfg.pauseHide) q.set('pauseHide', '0');
     if (cfg.winter) q.set('winter', '1');
@@ -770,7 +734,7 @@
     document.getElementById('val-opacity').textContent = `${Math.round(cfg.opacity * 100)}%`;
 
     document.getElementById('ctrl-dpr').checked = cfg.dpr === 2;
-    document.getElementById('ctrl-mid-peek').checked = cfg.midPeek;
+    document.getElementById('ctrl-lyrics').checked = cfg.lyrics;
     document.getElementById('ctrl-footer').checked = cfg.footer;
     document.getElementById('ctrl-pause-hide').checked = cfg.pauseHide;
     document.getElementById('ctrl-winter').checked = cfg.winter;
@@ -852,8 +816,10 @@
       cfg.dpr = e.target.checked ? 2 : 1;
       syncStudioUI();
     });
-    document.getElementById('ctrl-mid-peek').addEventListener('change', (e) => {
-      cfg.midPeek = e.target.checked;
+    document.getElementById('ctrl-lyrics').addEventListener('change', (e) => {
+      cfg.lyrics = e.target.checked;
+      if (!cfg.lyrics) demoLyricOverride = '';
+      syncVisualState();
       syncStudioUI();
     });
     document.getElementById('ctrl-footer').addEventListener('change', (e) => {
@@ -904,33 +870,21 @@
         cfg.peek = 'smart';
         syncStudioUI();
       }
-      triggerPeek(cfg.hold, 'new');
+      triggerPeek(cfg.hold);
     });
-    document.getElementById('btn-mid').addEventListener('click', () => {
-      if (cfg.peek === 'mini') {
-        cfg.peek = 'smart';
+    document.getElementById('btn-lyric').addEventListener('click', () => {
+      if (!cfg.lyrics) {
+        cfg.lyrics = true;
         syncStudioUI();
       }
-      const cur = DEMO_TRACKS[demoIdx % DEMO_TRACKS.length];
-      demoPos = Math.round(cur.duration_secs * 0.5);
-      demoPlaying = true;
-      midPeekFiredFor = currentTrackKey;
-      triggerPeek(4.5, 'mid');
-    });
-    document.getElementById('btn-outro').addEventListener('click', () => {
-      if (cfg.peek === 'mini') {
-        cfg.peek = 'smart';
-        syncStudioUI();
+      if (demoLyricOverride) {
+        demoLyricIdx = (demoLyricIdx + 1) % DEMO_LYRICS.length;
       }
-      const cur = DEMO_TRACKS[demoIdx % DEMO_TRACKS.length];
-      demoPos = Math.max(0, cur.duration_secs - 12);
-      demoPlaying = true;
-      outroPeekFiredFor = currentTrackKey;
-      triggerPeek(9, 'outro');
+      demoLyricOverride = DEMO_LYRICS[demoLyricIdx];
+      syncVisualState();
     });
     document.getElementById('btn-collapse').addEventListener('click', () => {
       peekExpandedUntil = 0;
-      momentUntil = 0;
       syncVisualState();
     });
     document.getElementById('btn-source-mode').addEventListener('click', () => {

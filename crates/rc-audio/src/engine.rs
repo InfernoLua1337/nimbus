@@ -1046,6 +1046,12 @@ impl AudioEngine {
         self.obs_overlay.lock().sync_config(&self.rt, &cfg);
     }
 
+    pub fn set_obs_lyric_line(&self, track_id: u64, line: String) {
+        if self.meta.read().obs_cfg.enabled {
+            self.obs_overlay.lock().set_lyric_line(track_id, line);
+        }
+    }
+
     pub fn current_track_lufs(&self) -> Option<f32> {
         self.atomics.track_lufs()
     }
@@ -1596,6 +1602,7 @@ impl AudioEngine {
                     repeat: rep_str.to_string(),
                     eq_preset: eq_preset_title,
                     loudness_lufs: self.atomics.track_lufs(),
+                    lyric_line: String::new(),
                 });
             }
             if m.volume_changed_at

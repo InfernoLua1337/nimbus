@@ -165,36 +165,49 @@ html.is-overlay .nw[data-theme="frosted"] {
     border-color 0.45s ease;
 }
 
-.nw[data-moment="outro"] {
-  border-color: rgba(255, 204, 112, 0.38);
-  box-shadow: var(--nw-shadow), 0 0 26px rgba(255, 190, 90, 0.16), inset 0 1px 0 var(--nw-rim-inner);
-}
-.nw[data-moment="outro"] .nw-kicker { color: #ffd27a; }
-.nw[data-moment="outro"] .nw-kicker-dot { background: #ffd27a; box-shadow: 0 0 9px rgba(255, 210, 122, 0.8); }
-.nw[data-moment="new"] .nw-cover.is-visible {
-  animation: nwCoverSettle 0.72s var(--ease-spring) forwards;
-}
-@keyframes nwCoverSettle {
-  from { transform: scale(1.09); }
-  to { transform: scale(1); }
-}
 .nw.is-muted .nw-eq i { animation: none !important; height: 3px !important; opacity: 0.28; }
-.nw.is-muted .nw-kicker { color: var(--nw-fg-3); }
-.nw.is-muted .nw-kicker-dot { background: #ff6b7d; box-shadow: none; animation: none; }
 
-.nw-audio-badge {
-  padding: 1.5px 6px;
-  border-radius: 999px;
-  font-size: 8.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  background: rgba(var(--nw-accent), 0.16);
-  border: 1px solid rgba(var(--nw-accent), 0.28);
-  color: rgb(var(--nw-accent));
-  line-height: 1.25;
-  white-space: nowrap;
+.nw-artist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
+.nw-artist-row .nw-artist-box { flex: 1; min-width: 0; }
+.nw-time {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--nw-fg-3);
+  letter-spacing: 0.01em;
+}
+.nw-foot-lyric {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-style: italic;
+  font-weight: 500;
+  color: var(--nw-fg);
+  opacity: 0.92;
+  animation: nwLyricRise 0.36s var(--ease-spring);
+}
+.nw.has-lyric .nw-foot-brand { display: none; }
+.nw.has-lyric .nw-foot-lyric { display: block; }
+@keyframes nwLyricRise {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 0.92; transform: translateY(0); }
+}
+.nw-mini-lyric {
+  font-style: italic;
+  font-weight: 500;
+  color: var(--nw-fg);
+  opacity: 0;
+}
+.nw-mini-lyric.is-active { opacity: 0.95; }
 
 /* Circular progress ring around the collapsed mini-pill cover */
 .nw-mini-art {
@@ -249,10 +262,16 @@ html.is-overlay .nw[data-theme="frosted"] {
   inset: -40%;
   pointer-events: none;
   background:
-    radial-gradient(circle at 18% 36%, rgba(var(--nw-accent), 0.24), transparent 46%),
-    radial-gradient(circle at 86% 85%, rgba(var(--nw-accent), 0.11), transparent 48%);
-  transition: background 0.8s ease;
+    radial-gradient(circle at 18% 36%, rgba(var(--nw-accent), 0.25), transparent 46%),
+    radial-gradient(circle at 86% 85%, rgba(var(--nw-accent), 0.12), transparent 48%);
+  transition: background 0.9s ease;
+  animation: nwBreathe 7.5s ease-in-out infinite alternate;
   z-index: 0;
+}
+.nw.is-paused .nw-glow { animation-play-state: paused; opacity: 0.55; }
+@keyframes nwBreathe {
+  0% { transform: translate(0, 0) scale(1); opacity: 0.85; }
+  100% { transform: translate(3%, -2%) scale(1.06); opacity: 1; }
 }
 .nw[data-theme="frosted"] .nw-glow {
   background:
