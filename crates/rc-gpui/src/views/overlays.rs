@@ -9046,6 +9046,9 @@ pub fn render_overlays(
 
         let dl_url_primary = download_url.clone();
         let dl_url_secondary = download_url;
+        let auto_upd = rc_core::updater::updates_configured();
+        let upd_busy = app.hub.auto_update_in_flight;
+        let upd_prog = app.hub.auto_update_progress;
 
         let card = div()
             .id("whats_new_card")
@@ -9243,11 +9246,25 @@ pub fn render_overlays(
                             .items_center()
                             .gap(px(8.0))
                             .children(if is_preview {
+                                let upd_label = if upd_busy {
+                                    if let Some((done, total)) = upd_prog
+                                        && total > 0
+                                    {
+                                        let pct = (done.saturating_mul(100) / total).min(100);
+                                        format!("{} {pct}%", loc("Downloading…", "Скачивание…"))
+                                    } else {
+                                        loc("Checking…", "Проверка…").to_string()
+                                    }
+                                } else if auto_upd {
+                                    loc("Update now", "Обновить").to_string()
+                                } else {
+                                    loc("Download", "Скачать").to_string()
+                                };
                                 vec![
                                     div()
                                         .id("whats_new_later")
                                         .h(px(34.0))
-                                        .px(px(13.0))
+                                        .px(px(14.0))
                                         .rounded(px(10.0))
                                         .bg(subtle_fill)
                                         .hover(|st| st.bg(subtle_fill_hover))
@@ -9266,12 +9283,35 @@ pub fn render_overlays(
                                         }))
                                         .into_any_element(),
                                     div()
+                                        .id("whats_new_open_manual")
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .rounded(px(10.0))
+                                        .bg(subtle_fill)
+                                        .hover(|st| st.bg(subtle_fill_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(loc("Release", "Вручную"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hub.open_release_download(&dl_url_secondary);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                    div()
                                         .id("whats_new_download")
                                         .h(px(34.0))
                                         .px(px(15.0))
                                         .rounded(px(10.0))
                                         .bg(act_bg)
-                                        .hover(|st| st.opacity(0.9))
+                                        .opacity(if upd_busy { 0.72 } else { 1.0 })
+                                        .hover(|st| st.opacity(if upd_busy { 0.72 } else { 0.9 }))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
@@ -9285,10 +9325,14 @@ pub fn render_overlays(
                                                 .size(px(13.0))
                                                 .text_color(act_fg),
                                         )
-                                        .child(loc("Download", "Скачать"))
+                                        .child(upd_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.hub.open_release_download(&dl_url_primary);
+                                            if auto_upd {
+                                                this.hub.install_signed_update();
+                                            } else {
+                                                this.hub.open_release_download(&dl_url_primary);
+                                            }
                                             cx.notify();
                                         }))
                                         .into_any_element(),

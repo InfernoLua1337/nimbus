@@ -27,6 +27,7 @@ pub enum IslandCommand {
     Next,
     ToggleLike,
     OpenMain,
+    OpenUpdate,
     RetryLike,
 }
 
@@ -84,6 +85,7 @@ pub struct IslandState {
     pub notif_is_error: bool,
     pub notif_kind: IslandNotifKind,
     pub notif_can_retry_like: bool,
+    pub notif_is_update: bool,
     pub pending_open_main: bool,
     pub pending_toggle_like: bool,
     pub pending_retry_like: bool,
@@ -102,7 +104,7 @@ impl IslandState {
     pub fn push_command(&mut self, cmd: IslandCommand) {
         self.pending_commands.push_back(cmd);
         match cmd {
-            IslandCommand::OpenMain => self.pending_open_main = true,
+            IslandCommand::OpenMain | IslandCommand::OpenUpdate => self.pending_open_main = true,
             IslandCommand::ToggleLike => self.pending_toggle_like = true,
             IslandCommand::RetryLike => self.pending_retry_like = true,
             IslandCommand::Prev | IslandCommand::TogglePlayPause | IslandCommand::Next => {}
@@ -2434,6 +2436,7 @@ mod win_impl {
             let mut latched_notif_is_error = false;
             let mut latched_notif_kind = IslandNotifKind::Track;
             let mut latched_notif_can_retry = false;
+            let mut latched_notif_is_update = false;
             let mut compact_fade = LyricCrossfade::new();
             let mut sub_fade = LyricCrossfade::new();
             let mut visible = false;
@@ -2491,14 +2494,20 @@ mod win_impl {
                                 state.lock().push_command(IslandCommand::ToggleLike);
                             }
                             IslandHit::OpenMain => {
+                                let open_update = notif_until.is_some() && latched_notif_is_update;
                                 notif_until = None;
                                 track_popup_until = None;
                                 notif_hover_extended = false;
+                                latched_notif_is_update = false;
                                 let hwnd_main = MAIN_HWND.load(Ordering::Acquire);
                                 if hwnd_main != 0 {
                                     rc_ui_core::win_sys::restore_and_focus_window(hwnd_main);
                                 }
-                                state.lock().push_command(IslandCommand::OpenMain);
+                                state.lock().push_command(if open_update {
+                                    IslandCommand::OpenUpdate
+                                } else {
+                                    IslandCommand::OpenMain
+                                });
                             }
                             IslandHit::RetryLike => {
                                 notif_until = None;
@@ -2619,6 +2628,7 @@ mod win_impl {
                         st.notif_kind
                     };
                     latched_notif_can_retry = st.notif_can_retry_like;
+                    latched_notif_is_update = st.notif_is_update;
                     needs_redraw = true;
                 }
                 if st.track_id != last_track_id {
@@ -2766,6 +2776,7 @@ mod win_impl {
                     latched_notif_is_error = st.notif_is_error;
                     latched_notif_kind = notif_kind;
                     latched_notif_can_retry = st.notif_can_retry_like;
+                    latched_notif_is_update = st.notif_is_update;
                 }
 
                 let lyric_trimmed = st.lyric_line.trim();

@@ -192,6 +192,8 @@ enum CoreMsg {
     LeaderboardLoaded(LeaderboardPeriod, Result<Vec<LeaderboardEntry>, String>),
     PrivacySyncDone(Result<(), String>),
     UpdateCheckDone(bool, Result<ServerUpdateCheck, String>),
+    AutoUpdateProgress(u64, u64),
+    AutoUpdateDone(Result<String, String>),
     Toast(String),
 }
 
@@ -342,6 +344,9 @@ pub struct CoreHub {
     pub update_check_in_flight: bool,
     pub update_check_error: Option<String>,
     pub update_checked_once: bool,
+    pub auto_update_in_flight: bool,
+    pub auto_update_progress: Option<(u64, u64)>,
+    pub should_quit_for_update: bool,
     next_update_check_at: Option<Instant>,
     update_notified_version: Option<String>,
     pub reels_tracks: Vec<Track>,
@@ -454,21 +459,32 @@ impl CoreHub {
             .storage()
             .get_json::<String>("update_dismissed_ver_v1")
             .filter(|s| !s.trim().is_empty());
+        let pending_changelog_ver: Option<String> = api
+            .storage()
+            .get_json::<String>("pending_changelog_version_v1")
+            .filter(|s| !s.trim().is_empty());
         let stored_seen_ver: Option<String> = api
             .storage()
             .get_json::<String>("last_seen_app_version_v1")
             .filter(|s| !s.trim().is_empty());
-        let (last_seen_app_version, pending_launch_changelog) = match stored_seen_ver {
-            None => {
-                let _ = api
-                    .storage()
-                    .set_json("last_seen_app_version_v1", &CURRENT_VERSION.to_string());
-                (Some(CURRENT_VERSION.to_string()), false)
+        let force_changelog_after_update = pending_changelog_ver
+            .as_deref()
+            .is_some_and(|v| v.trim_start_matches('v') == CURRENT_VERSION.trim_start_matches('v'));
+        let (last_seen_app_version, pending_launch_changelog) = if force_changelog_after_update {
+            (stored_seen_ver, true)
+        } else {
+            match stored_seen_ver {
+                None => {
+                    let _ = api
+                        .storage()
+                        .set_json("last_seen_app_version_v1", &CURRENT_VERSION.to_string());
+                    (Some(CURRENT_VERSION.to_string()), false)
+                }
+                Some(ref seen) if is_newer_version(seen, CURRENT_VERSION) => {
+                    (Some(seen.clone()), true)
+                }
+                Some(seen) => (Some(seen), false),
             }
-            Some(ref seen) if is_newer_version(seen, CURRENT_VERSION) => {
-                (Some(seen.clone()), true)
-            }
-            Some(seen) => (Some(seen), false),
         };
         let mut hub = Self {
             rt,
@@ -602,7 +618,13 @@ impl CoreHub {
             update_check_in_flight: false,
             update_check_error: None,
             update_checked_once: false,
-            next_update_check_at: Some(Instant::now() + Duration::from_secs(2)),
+            auto_update_in_flight: false,
+            auto_update_progress: None,
+            should_quit_for_update: false,
+            next_update_check_at: Some(
+                Instant::now()
+                    + Duration::from_millis(if pending_launch_changelog { 350 } else { 2000 }),
+            ),
             update_notified_version: None,
             reels_tracks: Vec::new(),
             reels_index: 0,
@@ -1817,6 +1839,26 @@ impl CoreHub {
                     tracing::debug!("privacy sync failed: {err}");
                 }
             }
+            CoreMsg::AutoUpdateProgress(done, total) => {
+                self.auto_update_progress = Some((done, total));
+            }
+            CoreMsg::AutoUpdateDone(res) => {
+                self.auto_update_in_flight = false;
+                self.auto_update_progress = None;
+                match res {
+                    Ok(target_ver) => {
+                        let _ = self
+                            .api
+                            .storage()
+                            .set_json("pending_changelog_version_v1", &target_ver);
+                        self.whats_new_modal = None;
+                        self.should_quit_for_update = true;
+                    }
+                    Err(err) => {
+                        self.push_error_toast(err);
+                    }
+                }
+            }
             CoreMsg::Toast(t) => self.push_toast(t),
         }
     }
@@ -2930,6 +2972,10 @@ impl CoreHub {
         let cur = CURRENT_VERSION.to_string();
         self.last_seen_app_version = Some(cur.clone());
         let _ = self.api.storage().set_json("last_seen_app_version_v1", &cur);
+        let _ = self
+            .api
+            .storage()
+            .set_json("pending_changelog_version_v1", &String::new());
     }
 
     pub fn open_release_download(&mut self, url: &str) {
@@ -2939,6 +2985,56 @@ impl CoreHub {
                 "Не удалось открыть ссылку на релиз",
             ));
         }
+    }
+
+    pub fn install_signed_update(&mut self) {
+        if self.auto_update_in_flight {
+            return;
+        }
+        if !rc_core::updater::updates_configured() {
+            let url = self
+                .available_update
+                .as_ref()
+                .map(|r| r.download_url.clone())
+                .unwrap_or_else(|| rc_core::DEFAULT_RELEASES_URL.to_string());
+            self.open_release_download(&url);
+            return;
+        }
+        self.auto_update_in_flight = true;
+        self.auto_update_progress = Some((0, 0));
+        let net = self.api.net();
+        let inbox = self.global_inbox.clone();
+        self.rt.spawn(async move {
+            let res: Result<String, String> = async {
+                let manifest = rc_core::updater::check_for_update(&net)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| {
+                        loc(
+                            "Signed update manifest is not newer than this version",
+                            "Подписанное обновление на GitHub ещё не новее текущей версии",
+                        )
+                        .to_string()
+                    })?;
+                let target_ver = manifest.version().to_string();
+                let progress_tx = inbox.clone();
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                rc_core::updater::download_and_launch_update(&net, manifest, move |done, total| {
+                    let now = Instant::now();
+                    if now.duration_since(last_emit) >= Duration::from_millis(120)
+                        || (total > 0 && done >= total)
+                    {
+                        last_emit = now;
+                        progress_tx.send(CoreMsg::AutoUpdateProgress(done, total));
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(target_ver)
+            }
+            .await;
+            inbox.send(CoreMsg::AutoUpdateDone(res));
+        });
     }
 
     pub fn jam_is_host(&self) -> bool {

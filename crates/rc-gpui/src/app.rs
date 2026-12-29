@@ -2567,6 +2567,13 @@ impl NimbusGpuiApp {
                     window.activate_window();
                     cx.activate(true);
                 }
+                IslandCommand::OpenUpdate => {
+                    rc_ui_core::win_sys::restore_and_focus_window(Self::window_hwnd(window));
+                    window.activate_window();
+                    cx.activate(true);
+                    self.hub.open_update_modal();
+                    cx.notify();
+                }
                 IslandCommand::RetryLike => {
                     self.hub.retry_last_failed_like();
                 }
@@ -2619,6 +2626,7 @@ impl NimbusGpuiApp {
                 st.notif_is_error = is_error;
                 st.notif_kind = island_kind;
                 st.notif_can_retry_like = can_retry;
+                st.notif_is_update = false;
                 st.notif_title = match island_kind {
                     crate::island::IslandNotifKind::Error => loc("Error", "Ошибка").into(),
                     _ => "Nimbus".into(),
@@ -2641,6 +2649,7 @@ impl NimbusGpuiApp {
                     st.notif_is_error = false;
                     st.notif_kind = crate::island::IslandNotifKind::Info;
                     st.notif_can_retry_like = false;
+                    st.notif_is_update = true;
                     st.notif_title = format!("Nimbus v{ver}");
                     st.notif_sub = loc(
                         "Update available - click to view",
@@ -2650,6 +2659,11 @@ impl NimbusGpuiApp {
                 }
                 crate::island::wake_island_thread();
             }
+        }
+        if self.hub.should_quit_for_update {
+            self.hub.should_quit_for_update = false;
+            cx.quit();
+            return;
         }
 
         let cur = snap.current_track.as_ref();

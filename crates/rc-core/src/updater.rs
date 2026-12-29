@@ -240,6 +240,10 @@ pub async fn download_and_launch_update(
         .parent()
         .context("Папка приложения не найдена")?
         .to_path_buf();
+    ensure!(
+        !install_dir.join("portable.flag").is_file(),
+        "Portable-версия обновляется заменой архива Nimbus-Portable.zip"
+    );
     let mut nonce = [0u8; 16];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -266,9 +270,10 @@ pub async fn download_and_launch_update(
             file_hash(&file)?.eq_ignore_ascii_case(&payload.sha256),
             "SHA-256 установщика не совпадает"
         );
-        let dir_arg = format!("--dir={}", install_dir.display());
+        let dir_arg = format!("/DIR={}", install_dir.display());
         std::process::Command::new(&dest)
-            .arg("--update-existing")
+            .arg("/SP-")
+            .arg("/CLOSEAPPLICATIONS")
             .arg(dir_arg)
             .spawn()
             .context("Не удалось запустить проверенный Setup")?;
