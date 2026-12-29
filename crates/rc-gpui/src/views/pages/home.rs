@@ -428,7 +428,13 @@ pub fn render_home(
         }));
 
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();
-    let halo_size = (76.0 + calm_energy * 8.0).round();
+    // Smooth subpixel beat envelope (no `.round()` stepping, no hard translucent box popping on/off).
+    let beat_mix = if anim_on && snap.personal_wave {
+        app.lava_play_mix.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let beat_pulse = (app.cover_bass.clamp(0.0, 1.0) * 0.65 + calm_energy * 0.35) * beat_mix;
     let lang_lbl = match wf.language {
         WaveLanguage::All => loc("All", "Все"),
         WaveLanguage::Russian => "RU",
@@ -448,9 +454,9 @@ pub fn render_home(
     let wave_play_hkey = hover_key_str("home_wave_play");
     let wave_play_ht = hover_progress(wave_play_hkey, 140.0, anim_on);
     let (wp_dip, wp_flash) = crate::views::btn_press_envelope(wave_play_hkey, anim_on);
-    let wave_play_w = (76.0 + wave_play_ht * 4.0 + wp_dip * 6.0).clamp(66.0, 84.0);
-    let wave_play_h = (66.0 + wave_play_ht * 3.0 + wp_dip * 5.0).clamp(58.0, 74.0);
-    let wave_play_r = (22.0 + wp_dip * 2.5).clamp(18.0, 26.0);
+    let wave_play_w = (76.0 + wave_play_ht * 4.0 + beat_pulse * 4.5 + wp_dip * 6.0).clamp(66.0, 88.0);
+    let wave_play_h = (66.0 + wave_play_ht * 3.0 + beat_pulse * 3.8 + wp_dip * 5.0).clamp(58.0, 78.0);
+    let wave_play_r = (22.0 + beat_pulse * 1.6 + wp_dip * 2.5).clamp(18.0, 27.0);
     let wave_acc = pal.accent_rgb;
     let wave_play_bg: gpui::Background = if pal.is_light {
         let top_c = rc_ui_core::theme::adaptive_tint_rgb(38, wave_acc, 0.24, None);
@@ -500,24 +506,12 @@ pub fn render_home(
     // Dead-center sculptural glass squircle Play/Pause button isolated on its own row
     let wave_play_slot = div()
         .relative()
-        .w(px(104.0))
-        .h(px(96.0))
+        .w(px(108.0))
+        .h(px(98.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .children(if wave_playing {
-            Some(
-                div()
-                    .absolute()
-                    .w(px(halo_size + 14.0))
-                    .h(px(halo_size + 4.0))
-                    .rounded(px(28.0))
-                    .bg(rgba_u8(255, 255, 255, (22.0 + calm_energy * 16.0) as u8)),
-            )
-        } else {
-            None
-        })
         .child(
             div()
                 .id("home_wave_play")
@@ -531,18 +525,29 @@ pub fn render_home(
                 .shadow(vec![
                     gpui::BoxShadow {
                         color: rgba_u8(
+                            255,
+                            255,
+                            255,
+                            ((beat_mix * 18.0 + beat_pulse * 44.0).clamp(0.0, 96.0)) as u8,
+                        )
+                        .into(),
+                        offset: gpui::point(px(0.0), px(0.0)),
+                        blur_radius: px(16.0 + beat_pulse * 22.0),
+                        spread_radius: px(beat_pulse * 5.5),
+                        inset: false,
+                    },
+                    gpui::BoxShadow {
+                        color: rgba_u8(
                             wave_acc[0],
                             wave_acc[1],
                             wave_acc[2],
-                            (if wave_playing { 62.0 } else { 36.0 }
-                                + wave_play_ht * 56.0
-                                + wp_flash * 92.0)
+                            (36.0 + beat_mix * 28.0 + beat_pulse * 58.0 + wave_play_ht * 50.0 + wp_flash * 84.0)
                                 .min(220.0) as u8,
                         )
                         .into(),
                         offset: gpui::point(px(0.0), px(8.0)),
-                        blur_radius: px(28.0 + wave_play_ht * 12.0 + wp_flash * 12.0),
-                        spread_radius: px(wp_flash * 3.0),
+                        blur_radius: px(28.0 + beat_pulse * 18.0 + wave_play_ht * 12.0 + wp_flash * 12.0),
+                        spread_radius: px(beat_pulse * 3.0 + wp_flash * 3.0),
                         inset: false,
                     },
                     gpui::BoxShadow {

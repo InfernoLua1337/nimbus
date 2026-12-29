@@ -16,6 +16,7 @@ struct SavedMainForReels {
     queue_index: usize,
     position_secs: f64,
     volume: f32,
+    personal_wave: bool,
 }
 
 #[derive(Default)]
@@ -46,8 +47,12 @@ pub fn on_leave_reels(app: &mut NimbusGpuiApp) {
         app.audio.set_volume(main.volume);
         if !main.queue.is_empty() && !app.hub.jam_is_guest() {
             let idx = main.queue_index.min(main.queue.len() - 1);
-            app.audio
-                .restore_paused_queue(main.queue, idx, main.position_secs.max(0.0));
+            app.audio.restore_paused_queue(
+                main.queue,
+                idx,
+                main.position_secs.max(0.0),
+                main.personal_wave,
+            );
         } else {
             app.audio.pause();
         }
@@ -71,6 +76,7 @@ pub fn render_reels(
                     queue_index: snap.queue_index,
                     position_secs: snap.position_secs,
                     volume: snap.volume.clamp(0.05, 1.0),
+                    personal_wave: snap.personal_wave,
                 });
             }
             if snap.state.is_active() && !app.hub.jam_is_guest() {

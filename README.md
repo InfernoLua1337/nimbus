@@ -74,23 +74,28 @@ SoundCloud в браузере спокойно съедает под гигаб
 ## Скриншоты
 
 <p align="center">
-  <img src="docs/images/feed.png" alt="Nimbus - Лента" width="100%">
+  <img src="docs/images/wave-active.jpg" alt="Nimbus - Активная Моя волна" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/images/reels.png" alt="Nimbus - Рилсы" width="100%">
+  <img src="docs/images/library.jpg" alt="Nimbus - Медиатека" width="100%">
 </p>
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/wave.png" alt="Моя волна"><br><sub>Моя волна с лава-лампой под бит</sub></td>
-    <td width="50%"><img src="docs/images/wave-settings.png" alt="Настройка волны и Анти-мусор"><br><sub>Настройка волны и фильтр «Анти-мусор»</sub></td>
+    <td width="50%"><img src="docs/images/jam.jpg" alt="Комната Jam"><br><sub>Совместное прослушивание в комнате Jam</sub></td>
+    <td width="50%"><img src="docs/images/friends.png" alt="Друзья и сообщество"><br><sub>Друзья, подписки и лента репостов</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/images/search.png" alt="Поиск"><br><sub>Поиск по трекам, артистам и плейлистам</sub></td>
-    <td width="50%"><img src="docs/images/karaoke.png" alt="Полноэкранное караоке F11"><br><sub>Караоке (<code>F11</code>) с цитатами и экспортом видео</sub></td>
+    <td width="50%"><img src="docs/images/reels.png" alt="Рилсы и открытия"><br><sub>Рилсы с живым спектром и стартом с дропа</sub></td>
+    <td width="50%"><img src="docs/images/karaoke.png" alt="Полноэкранное караоке F11"><br><sub>Караоке (<code>F11</code>) с эдлибами и тайм-комментариями</sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/images/quote-card.png" alt="Карточка цитаты PNG из Nimbus" width="420"><br>
+  <sub>Готовая PNG-карточка цитаты (<code>1080px</code>) в буфер обмена</sub>
+</p>
 
 ## Вход в аккаунт
 

@@ -2350,6 +2350,7 @@ impl AudioEngine {
         queue: Vec<Track>,
         start_index: usize,
         offset_secs: f64,
+        personal_wave: bool,
     ) {
         if self.is_jam_guest_locked() || queue.is_empty() {
             return;
@@ -2359,7 +2360,7 @@ impl AudioEngine {
         let clamped_off = offset_secs.max(0.0);
         let load_gen = {
             let mut m = self.meta.write();
-            m.personal_wave = false;
+            m.personal_wave = personal_wave;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);

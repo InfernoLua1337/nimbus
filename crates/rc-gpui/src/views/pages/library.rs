@@ -146,7 +146,6 @@ pub fn render_library(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .overflow_hidden()
                         .child(tabs_seg),
                 ),
         );
