@@ -41,6 +41,7 @@ SoundCloud в браузере спокойно съедает под гигаб
 - **Установщик:** `Nimbus-Setup.exe` (ставит приложение, регистрирует `nimbus://` и создаёт ярлыки; без прав администратора).
 - **Portable:** `Nimbus-Portable.zip` (внутри `nimbus.exe` и пустой `portable.flag`, настройки и кэш хранятся рядом в этой же папке).
 - **Контрольные суммы:** `SHA256SUMS.txt`.
+- **Подпись кода:** бесплатная подпись Windows-сборок предоставляется [SignPath.io](https://about.signpath.io), сертификат - [SignPath Foundation](https://signpath.org/) (см. [Code signing policy](#code-signing-policy)).
 
 ## Сколько жрёт
 
@@ -58,13 +59,13 @@ SoundCloud в браузере спокойно съедает под гигаб
 
 ## Что есть внутри
 
-- **Моя волна** с живым фоном под бит, настройкой настроения, характера и языка. Есть фильтр «Анти-мусор» — выкидывает `sped up`, `type beat`, `8d`, `remix`, `nightcore`, `bass boosted` и любые свои слова.
-- **Лента, Рилсы, Медиатека и Итоги.** В рилсах треки включаются сразу с дропа (~32%) и показывают живой спектр. В медиатеке — лайки (карточками или списком), плейлисты, история, локальные файлы и офлайн-кэш. В итогах — радар вкусов и экспорт `Wrapped` в PNG и CSV.
+- **Моя волна** с живым фоном под бит, настройкой настроения, характера и языка. Есть фильтр «Анти-мусор» - выкидывает `sped up`, `type beat`, `8d`, `remix`, `nightcore`, `bass boosted` и любые свои слова.
+- **Лента, Рилсы, Медиатека и Итоги.** В рилсах треки включаются сразу с дропа (~32%) и показывают живой спектр. В медиатеке - лайки (карточками или списком), плейлисты, история, локальные файлы и офлайн-кэш. В итогах - радар вкусов и экспорт `Wrapped` в PNG и CSV.
 - **Друзья и Jam.** Видно, кто онлайн и что слушает, плюс можно слушать треки синхронно в одной комнате (адрес своего WebSocket-сервера задаётся через `NIMBUS_JAM_SERVER_URL`).
 - **Караоке (`F11`).** Полноэкранный режим с синхронными текстами и поддержкой эдлибов.
 - **Цитаты и видео-сниппеты.** Из текста прямо в плеере можно собрать PNG-карточку (`1080px`) в буфер обмена для Telegram или Discord, либо отрендерить короткий ролик в MP4 `60 fps` (`9:16` или `1:1`, нужен установленный `ffmpeg`).
 - **Звук и сеть.** Эквалайзер на 10, 15 или 31 полосу, DSP-пресеты, кнопки Windows (SMTC), статус в Discord и встроенный обход блокировок (DoH, TLS SNI Desync, CloudFront Edge) без сторонних утилит. Локальный HTTP-бэкенд оверлея для стримов (`obs_overlay.rs`) оставлен в коде под будущий виджет.
-- **Dynamic Island.** Маленькая пилюля поверх окон с текущим треком и уведомлениями — клики не уводят фокус из игры или редактора.
+- **Dynamic Island.** Маленькая пилюля поверх окон с текущим треком и уведомлениями - клики не уводят фокус из игры или редактора.
 - **Portable-режим.** Положите пустой файл `portable.flag` рядом с `nimbus.exe`, и настройки с кэшем будут лежать в той же папке.
 
 <p align="center">
@@ -99,12 +100,12 @@ SoundCloud в браузере спокойно съедает под гигаб
 
 ## Вход в аккаунт
 
-Аккаунт никуда не отправляется — всё хранится локально на вашем ПК:
+Аккаунт никуда не отправляется - всё хранится локально на вашем ПК:
 - по кнопке подхватывает `oauth_token` из браузера (без нажатия ничего не сканирует);
 - открывает обычный вход SoundCloud в отдельном окне WebView2 через встроенную сеть;
 - либо можно просто вставить `oauth_token` / `Cookie` руками.
 
-Токен шифруется через **Windows DPAPI** и лежит в локальной SQLite. Подробнее про безопасность и контрибьют — в [SECURITY.md](SECURITY.md) и [CONTRIBUTING.md](CONTRIBUTING.md).
+Токен шифруется через **Windows DPAPI** и лежит в локальной SQLite. Подробнее про безопасность и контрибьют - в [SECURITY.md](SECURITY.md) и [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Как собрать
 
@@ -155,9 +156,10 @@ Lightweight native SoundCloud desktop client for Windows 10 and 11, built with *
 
 Grab the latest Windows 10/11 x64 build from the [website](https://allah-agency.lol) or [GitHub Releases](https://github.com/NimbusMusic/nimbus/releases/latest).
 
-- **Installer:** `Nimbus-Setup.exe` — per-user Inno Setup installer (no admin required), creates shortcuts and registers `nimbus://`.
-- **Portable:** `Nimbus-Portable.zip` — contains `nimbus.exe` and an empty `portable.flag` so settings, DB, and cache stay in the same folder.
+- **Installer:** `Nimbus-Setup.exe` - per-user Inno Setup installer (no admin required), creates shortcuts and registers `nimbus://`.
+- **Portable:** `Nimbus-Portable.zip` - contains `nimbus.exe` and an empty `portable.flag` so settings, DB, and cache stay in the same folder.
 - **Checksums:** `SHA256SUMS.txt`.
+- **Code signing:** free code signing for Windows builds is provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org/) (see [Code signing policy](#code-signing-policy)).
 
 ### Memory & CPU
 
@@ -210,6 +212,15 @@ Output: `target/release/nimbus.exe`. Run `BUILD.cmd` (or `scripts/build_inno.ps1
 | `crates/rc-net` | DoH, TLS SNI Desync, CloudFront Edge, and local bridge |
 | `installer/nimbus.iss` | Windows installer (Inno Setup 6) |
 | `vendor/gpui_renderer_d3d11` | GPUI D3D11 renderer and shaders |
+
+### Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [NimbusMusic](https://github.com/NimbusMusic)
+- Approvers: [NimbusMusic](https://github.com/NimbusMusic)
+
+Windows builds (installer and portable) are built transparently from this repository via GitHub Actions (`.github/workflows/release-windows.yml`). Every signing request is approved manually. See [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md) for details and Ed25519 update manifest verification.
 
 ### License
 

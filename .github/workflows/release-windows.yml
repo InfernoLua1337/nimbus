@@ -1,0 +1,90 @@
+name: Release Windows (Signed Manifest + SignPath Ready)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      NIMBUS_RELEASE_REPO: ${{ github.repository }}
+      NIMBUS_UPDATE_PUBLIC_KEY: ${{ secrets.NIMBUS_UPDATE_PUBLIC_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Nimbus (release)
+        shell: pwsh
+        run: cargo build --release -p rc-app --locked
+
+      - name: Build installer (Nimbus-Setup.exe)
+        shell: pwsh
+        run: ./scripts/build_inno.ps1
+
+      - name: Build Portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/portable | Out-Null
+          Copy-Item target/release/nimbus.exe dist/portable/nimbus.exe
+          New-Item -ItemType File -Force dist/portable/portable.flag | Out-Null
+          Compress-Archive -Path dist/portable/* -DestinationPath dist/Nimbus-Portable.zip -Force
+          $sums = Get-FileHash dist/Nimbus-Setup.exe, dist/Nimbus-Portable.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
+          $sums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+
+      # Enable after SignPath Foundation approves the repository (see docs/CODE_SIGNING.md):
+      # - name: Sign Windows binaries via SignPath
+      #   uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+      #     project-slug: 'nimbus'
+      #     signing-policy-slug: 'release-signing'
+      #     github-artifact-id: ...
+      #     wait-for-completion: true
+      #     output-artifact-directory: 'dist/signed'
+
+      - name: Sign Ed25519 update manifest (latest.json)
+        if: ${{ env.NIMBUS_UPDATE_PUBLIC_KEY != '' }}
+        shell: pwsh
+        env:
+          KEY_B64: ${{ secrets.NIMBUS_RELEASE_PRIVATE_KEY_B64 }}
+        run: |
+          if (-not $env:KEY_B64) { Write-Host "No private key secret; skipping latest.json"; exit 0 }
+          $keyPath = Join-Path $env:RUNNER_TEMP "nimbus-release.pk8"
+          [IO.File]::WriteAllBytes($keyPath, [Convert]::FromBase64String($env:KEY_B64))
+          $notesPath = Join-Path $env:RUNNER_TEMP "notes.txt"
+          "Nimbus $($env:GITHUB_REF_NAME)" | Set-Content -Encoding utf8 $notesPath
+          cargo run --release -p rc-core --bin release-sign -- sign `
+            $keyPath `
+            $env:NIMBUS_RELEASE_REPO `
+            $env:NIMBUS_UPDATE_PUBLIC_KEY `
+            dist/Nimbus-Setup.exe `
+            dist/latest.json `
+            $notesPath
+          Remove-Item -Force $keyPath, $notesPath
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimbus-windows
+          path: |
+            dist/Nimbus-Setup.exe
+            dist/Nimbus-Portable.zip
+            dist/SHA256SUMS.txt
+            dist/latest.json
+          if-no-files-found: warn
