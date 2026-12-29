@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://allah-agency.lol">Сайт</a>
+  &nbsp;&nbsp;&nbsp;
   <a href="https://github.com/InfernoLua1337/nimbus/releases/latest">Скачать</a>
   &nbsp;&nbsp;&nbsp;
   <a href="https://t.me/nimbusclient">Telegram</a>
@@ -34,7 +36,7 @@ SoundCloud в браузере спокойно съедает под гигаб
 
 ## Скачать
 
-Актуальные сборки для Windows 10 и 11 (x64) лежат в [GitHub Releases](https://github.com/InfernoLua1337/nimbus/releases/latest):
+Скачать можно с [официального сайта](https://allah-agency.lol) или напрямую из [GitHub Releases](https://github.com/InfernoLua1337/nimbus/releases/latest) (Windows 10 и 11 x64). Новости и свежие сборки публикуются в [Telegram-канале](https://t.me/nimbusclient).
 
 - **Установщик:** `Nimbus-Setup.exe` (ставит приложение и создаёт ярлыки).
 - **Portable:** `Nimbus-Portable.zip` (внутри `nimbus.exe` и пустой `portable.flag`, настройки и кэш хранятся рядом в этой же папке).
@@ -136,4 +138,4 @@ cargo build --release -p rc-app --locked
 
 Lightweight SoundCloud desktop client for Windows 10 and 11, built with Rust and GPUI. Runs at **126-185 MB** RAM and **~0.6%** idle CPU (vs 350 MB - 1.5 GB in a browser). Includes My Wave with anti-spam filters, Reels, Library, Stats/Wrapped, Jam rooms, Dynamic Island, `F11` karaoke, quote cards, `60 fps` MP4 snippet export (FFmpeg), EQ/DSP, Discord RPC, built-in network bypass, DPAPI-encrypted local login, and portable mode (`portable.flag`).
 
-Build: `cargo build --release -p rc-app --locked` (`BUILD.cmd` for thin-LTO + installer). Telegram: [t.me/nimbusclient](https://t.me/nimbusclient). Licensed under **[GPL-3.0-only](LICENSE)** (based on [Rustsound](https://github.com/xqeiks1337/rustsound)). Not affiliated with SoundCloud.
+Build: `cargo build --release -p rc-app --locked` (`BUILD.cmd` for thin-LTO + installer). Website: [allah-agency.lol](https://allah-agency.lol). Telegram: [t.me/nimbusclient](https://t.me/nimbusclient). Licensed under **[GPL-3.0-only](LICENSE)** (based on [Rustsound](https://github.com/xqeiks1337/rustsound)). Not affiliated with SoundCloud.
