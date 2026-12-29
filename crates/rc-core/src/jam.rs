@@ -22,10 +22,13 @@ pub const DEFAULT_JAM_HEALTH_URL: &str = "https://nimbus.allah-agency.lol/health
 pub const JAM_SERVER_URL_ENV: &str = "NIMBUS_JAM_SERVER_URL";
 
 /// Maximum allowable playback drift before issuing a corrective `seek` in Jam mode.
-pub const JAM_SEEK_DRIFT_THRESHOLD_MS: u64 = 700;
+pub const JAM_SEEK_DRIFT_THRESHOLD_MS: u64 = 500;
+
+/// Tighter drift threshold used right after load, unpause, reconnect, or explicit host seek.
+pub const JAM_SEEK_HARD_THRESHOLD_MS: u64 = 180;
 
 /// Interval for periodic drift checks while playing in Jam mode (ms).
-pub const JAM_DRIFT_CHECK_INTERVAL_MS: u64 = 1_500;
+pub const JAM_DRIFT_CHECK_INTERVAL_MS: u64 = 1_000;
 
 /// Maximum friend IDs sent in a single `Hello` / `UpdateFriends` payload so JSON stays well under 64 KiB.
 const MAX_FRIEND_IDS: usize = 4_000;
@@ -37,7 +40,7 @@ const MAX_OUTBOUND_FRAME_BYTES: usize = 60 * 1024;
 const STABLE_SESSION_RESET_SECS: u64 = 10;
 
 /// Ping interval while actively inside a Jam room (keeps clock offset tight).
-const PING_INTERVAL_IN_JAM_SECS: u64 = 5;
+const PING_INTERVAL_IN_JAM_SECS: u64 = 4;
 
 /// Ping interval while idle (keeps Cloudflare's idle WebSocket proxy timeout alive).
 const PING_INTERVAL_IDLE_SECS: u64 = 15;
@@ -435,6 +438,10 @@ enum WorkerCmd {
     SendMsg(ClientMsg),
 }
 
+/// Callback invoked whenever the background worker enqueues a [`JamIncoming`] event
+/// so the host UI wakes up immediately instead of waiting for the next idle timer tick.
+pub type JamWakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Handle to the resilient background Nimbus Server WebSocket worker.
 #[derive(Clone)]
 pub struct JamClient {
@@ -447,9 +454,18 @@ impl JamClient {
         rt: &tokio::runtime::Handle,
         initial_url: String,
     ) -> (Self, mpsc::UnboundedReceiver<JamIncoming>) {
+        Self::spawn_with_wake(rt, initial_url, None)
+    }
+
+    /// Spawns the background WebSocket worker on `rt` with an optional UI wake callback.
+    pub fn spawn_with_wake(
+        rt: &tokio::runtime::Handle,
+        initial_url: String,
+        on_event: Option<JamWakeFn>,
+    ) -> (Self, mpsc::UnboundedReceiver<JamIncoming>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel();
-        rt.spawn(worker_loop(initial_url, cmd_rx, evt_tx));
+        rt.spawn(worker_loop(initial_url, cmd_rx, evt_tx, on_event));
         (Self { tx: cmd_tx }, evt_rx)
     }
 
@@ -700,6 +716,45 @@ impl ClockEstimator {
     }
 }
 
+/// Computes the expected synchronized playback position (in ms) for a Jam room using
+/// the server-side timestamp delta (`server_now_ms - updated_at_ms`) plus local monotonic
+/// `elapsed_since_recv_ms` and one-way transit delay (`rtt_ms / 2`).
+///
+/// This completely eliminates local system clock skew as long as the server provides `server_now_ms`.
+/// When `server_now_ms == 0` (older servers), falls back to NTP `server_offset_ms`.
+pub fn compute_jam_sync_position_from_instant_ms(
+    room: &JamRoomState,
+    elapsed_since_recv_ms: u64,
+    local_now_ms: u64,
+    rtt_ms: u64,
+    server_offset_ms: i64,
+) -> u64 {
+    let base = room.position_ms;
+    if !room.is_playing {
+        return base;
+    }
+    let elapsed_ms = if room.server_now_ms > 0 && room.updated_at_ms > 0 {
+        let server_age_ms = room.server_now_ms.saturating_sub(room.updated_at_ms);
+        let one_way_ms = rtt_ms.min(2_000) / 2;
+        server_age_ms
+            .saturating_add(one_way_ms)
+            .saturating_add(elapsed_since_recv_ms)
+    } else if room.updated_at_ms > 0 {
+        let est_server_now = (local_now_ms as i128 + server_offset_ms as i128).max(0) as u64;
+        est_server_now.saturating_sub(room.updated_at_ms)
+    } else {
+        elapsed_since_recv_ms
+    };
+    let projected = base.saturating_add(elapsed_ms);
+    if let Some(ref tr) = room.current_track
+        && tr.duration_ms > 0
+    {
+        projected.min(tr.duration_ms)
+    } else {
+        projected
+    }
+}
+
 /// Computes the expected synchronized playback position (in ms) for a Jam room:
 /// - if playing: `position_ms + max(0, server_now - updated_at_ms)` clamped to `duration_ms`
 /// - if paused:  `position_ms`
@@ -732,7 +787,7 @@ pub fn compute_jam_sync_position_ms(
     }
 }
 
-/// Returns `true` only if drift exceeds `JAM_SEEK_DRIFT_THRESHOLD_MS` (`> 700 ms`)
+/// Returns `true` only if drift exceeds `JAM_SEEK_DRIFT_THRESHOLD_MS` (`> 500 ms`)
 /// so micro-jitter never causes audible seek stutters.
 #[inline]
 pub fn should_seek_jam(local_pos_ms: u64, target_pos_ms: u64) -> bool {
@@ -788,10 +843,24 @@ struct SavedIdentity {
     share_presence: bool,
 }
 
+#[inline]
+fn emit_event(
+    evt_tx: &mpsc::UnboundedSender<JamIncoming>,
+    on_event: Option<&JamWakeFn>,
+    event: JamIncoming,
+) {
+    if evt_tx.send(event).is_ok()
+        && let Some(wake) = on_event
+    {
+        wake();
+    }
+}
+
 async fn worker_loop(
     initial_url: String,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     evt_tx: mpsc::UnboundedSender<JamIncoming>,
+    on_event: Option<JamWakeFn>,
 ) {
     // Ensure rustls ring crypto provider is installed for wss:// connections.
     #[expect(
@@ -804,18 +873,34 @@ async fn worker_loop(
     let mut identity: Option<SavedIdentity> = None;
     let mut last_presence: Option<PresencePayload> = None;
     let mut active_room_code: Option<String> = None;
+    let mut pending_room_cmd: Option<ClientMsg> = None;
+    // Set to `true` when joining/creating/reconnecting to a room; cleared on leave/end/close
+    // so an in-flight `ServerMsg::JamState` arriving right after `JamLeave` never resurrects the room.
+    let mut expecting_room_state = false;
     let mut clock_est = ClockEstimator::default();
     let mut backoff_attempt: u32 = 0;
 
     loop {
         let Some(ws_url) = normalize_ws_url(&raw_url) else {
-            let _ = evt_tx.send(JamIncoming::StatusChanged {
-                status: JamConnectionStatus::Disconnected,
-                error: None,
-            });
+            emit_event(
+                &evt_tx,
+                on_event.as_ref(),
+                JamIncoming::StatusChanged {
+                    status: JamConnectionStatus::Disconnected,
+                    error: None,
+                },
+            );
             match cmd_rx.recv().await {
                 Some(cmd) => {
-                    apply_cached_cmd(cmd, &mut raw_url, &mut identity, &mut last_presence);
+                    apply_cached_cmd(
+                        cmd,
+                        &mut raw_url,
+                        &mut identity,
+                        &mut last_presence,
+                        &mut active_room_code,
+                        &mut pending_room_cmd,
+                        &mut expecting_room_state,
+                    );
                     backoff_attempt = 0;
                     continue;
                 }
@@ -828,7 +913,15 @@ async fn worker_loop(
         if identity.is_none() {
             match cmd_rx.recv().await {
                 Some(cmd) => {
-                    apply_cached_cmd(cmd, &mut raw_url, &mut identity, &mut last_presence);
+                    apply_cached_cmd(
+                        cmd,
+                        &mut raw_url,
+                        &mut identity,
+                        &mut last_presence,
+                        &mut active_room_code,
+                        &mut pending_room_cmd,
+                        &mut expecting_room_state,
+                    );
                     backoff_attempt = 0;
                     continue;
                 }
@@ -836,18 +929,26 @@ async fn worker_loop(
             }
         }
 
-        let _ = evt_tx.send(JamIncoming::StatusChanged {
-            status: JamConnectionStatus::Connecting,
-            error: None,
-        });
+        emit_event(
+            &evt_tx,
+            on_event.as_ref(),
+            JamIncoming::StatusChanged {
+                status: JamConnectionStatus::Connecting,
+                error: None,
+            },
+        );
 
         let ws_req = match build_ws_request(&ws_url) {
             Ok(req) => req,
             Err(err) => {
-                let _ = evt_tx.send(JamIncoming::StatusChanged {
-                    status: JamConnectionStatus::Disconnected,
-                    error: Some(err),
-                });
+                emit_event(
+                    &evt_tx,
+                    on_event.as_ref(),
+                    JamIncoming::StatusChanged {
+                        status: JamConnectionStatus::Disconnected,
+                        error: Some(err),
+                    },
+                );
                 let delay = compute_backoff_delay(backoff_attempt, now_unix_ms());
                 if !wait_backoff_or_cmd(
                     delay,
@@ -855,6 +956,9 @@ async fn worker_loop(
                     &mut raw_url,
                     &mut identity,
                     &mut last_presence,
+                    &mut active_room_code,
+                    &mut pending_room_cmd,
+                    &mut expecting_room_state,
                 )
                 .await
                 {
@@ -870,10 +974,14 @@ async fn worker_loop(
         let ws_stream = match connect_res {
             Ok(Ok((stream, _))) => stream,
             Ok(Err(err)) => {
-                let _ = evt_tx.send(JamIncoming::StatusChanged {
-                    status: JamConnectionStatus::Disconnected,
-                    error: Some(err.to_string()),
-                });
+                emit_event(
+                    &evt_tx,
+                    on_event.as_ref(),
+                    JamIncoming::StatusChanged {
+                        status: JamConnectionStatus::Disconnected,
+                        error: Some(err.to_string()),
+                    },
+                );
                 let delay = compute_backoff_delay(backoff_attempt, now_unix_ms());
                 if !wait_backoff_or_cmd(
                     delay,
@@ -881,6 +989,9 @@ async fn worker_loop(
                     &mut raw_url,
                     &mut identity,
                     &mut last_presence,
+                    &mut active_room_code,
+                    &mut pending_room_cmd,
+                    &mut expecting_room_state,
                 )
                 .await
                 {
@@ -890,10 +1001,14 @@ async fn worker_loop(
                 continue;
             }
             Err(_) => {
-                let _ = evt_tx.send(JamIncoming::StatusChanged {
-                    status: JamConnectionStatus::Disconnected,
-                    error: Some("Connection timed out".to_string()),
-                });
+                emit_event(
+                    &evt_tx,
+                    on_event.as_ref(),
+                    JamIncoming::StatusChanged {
+                        status: JamConnectionStatus::Disconnected,
+                        error: Some("Connection timed out".to_string()),
+                    },
+                );
                 let delay = compute_backoff_delay(backoff_attempt, now_unix_ms());
                 if !wait_backoff_or_cmd(
                     delay,
@@ -901,6 +1016,9 @@ async fn worker_loop(
                     &mut raw_url,
                     &mut identity,
                     &mut last_presence,
+                    &mut active_room_code,
+                    &mut pending_room_cmd,
+                    &mut expecting_room_state,
                 )
                 .await
                 {
@@ -917,14 +1035,18 @@ async fn worker_loop(
         let mut fast_pings_remaining: u8 = 3;
         clock_est.reset();
 
-        let _ = evt_tx.send(JamIncoming::StatusChanged {
-            status: JamConnectionStatus::Connected,
-            error: None,
-        });
+        emit_event(
+            &evt_tx,
+            on_event.as_ref(),
+            JamIncoming::StatusChanged {
+                status: JamConnectionStatus::Connected,
+                error: None,
+            },
+        );
 
         let (mut sink, mut stream) = ws_stream.split();
 
-        // Immediately send Hello + Ping + cached presence (+ auto-rejoin room if reconnecting).
+        // Immediately send Hello + Ping + cached presence (+ pending room cmd or auto-rejoin).
         let mut handshake_ok = true;
         if let Some(ref id) = identity {
             let hello = ClientMsg::Hello {
@@ -944,12 +1066,23 @@ async fn worker_loop(
                     let msg = presence_to_msg(p);
                     let _ = send_json(&mut sink, &msg).await;
                 }
-                if let Some(ref code) = active_room_code {
-                    let _ = send_json(
+                if let Some(pending) = pending_room_cmd.take() {
+                    expecting_room_state = true;
+                    if send_json(&mut sink, &pending).await.is_err() {
+                        pending_room_cmd = Some(pending);
+                        handshake_ok = false;
+                    }
+                } else if let Some(ref code) = active_room_code {
+                    expecting_room_state = true;
+                    if send_json(
                         &mut sink,
                         &ClientMsg::JamJoin { code: code.clone() },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        handshake_ok = false;
+                    }
                 }
             }
         }
@@ -963,7 +1096,7 @@ async fn worker_loop(
             .await;
         }
 
-        let mut tick_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut tick_interval = tokio::time::interval(Duration::from_millis(500));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping_sent = Instant::now();
         let mut last_pong = Instant::now();
@@ -974,14 +1107,15 @@ async fn worker_loop(
                 tokio::select! {
                     _ = tick_interval.tick() => {
                         let desired_cadence = if fast_pings_remaining > 0 {
-                            Duration::from_secs(1)
+                            Duration::from_millis(500)
                         } else if in_jam_room {
                             Duration::from_secs(PING_INTERVAL_IN_JAM_SECS)
                         } else {
                             Duration::from_secs(PING_INTERVAL_IDLE_SECS)
                         };
-                        let pong_timeout = Duration::from_secs(35);
+                        let pong_timeout = Duration::from_secs(30);
                         if last_pong.elapsed() > pong_timeout {
+                            tracing::warn!("nimbus jam websocket pong timeout; reconnecting");
                             break;
                         }
                         if last_ping_sent.elapsed() >= desired_cadence {
@@ -1069,11 +1203,24 @@ async fn worker_loop(
                                 }
                             }
                             WorkerCmd::SendMsg(msg) => {
-                                if matches!(msg, ClientMsg::JamLeave | ClientMsg::JamEnd) {
-                                    active_room_code = None;
-                                    in_jam_room = false;
+                                match msg {
+                                    ClientMsg::JamLeave | ClientMsg::JamEnd => {
+                                        active_room_code = None;
+                                        in_jam_room = false;
+                                        pending_room_cmd = None;
+                                        expecting_room_state = false;
+                                    }
+                                    ClientMsg::JamJoin { .. }
+                                    | ClientMsg::JamCreate { .. }
+                                    | ClientMsg::JamRequestSnapshot => {
+                                        expecting_room_state = true;
+                                    }
+                                    _ => {}
                                 }
                                 if send_json(&mut sink, &msg).await.is_err() {
+                                    if matches!(msg, ClientMsg::JamJoin { .. } | ClientMsg::JamCreate { .. }) {
+                                        pending_room_cmd = Some(msg);
+                                    }
                                     break;
                                 }
                             }
@@ -1094,45 +1241,100 @@ async fn worker_loop(
                                                 compute_rtt_and_offset(client_ts_ms, recv_ms, server_ts_ms);
                                             let (ping_ms, server_offset_ms) =
                                                 clock_est.record(raw_rtt, raw_offset);
-                                            let _ = evt_tx.send(JamIncoming::PingUpdated {
-                                                ping_ms,
-                                                server_offset_ms,
-                                            });
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::PingUpdated {
+                                                    ping_ms,
+                                                    server_offset_ms,
+                                                },
+                                            );
                                         }
                                         ServerMsg::FriendsSnapshot { presences } => {
-                                            let _ = evt_tx.send(JamIncoming::FriendsSnapshot(presences));
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::FriendsSnapshot(presences),
+                                            );
                                         }
                                         ServerMsg::FriendPresenceChanged { presence } => {
-                                            let _ = evt_tx.send(JamIncoming::FriendPresenceChanged(presence));
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::FriendPresenceChanged(presence),
+                                            );
                                         }
                                         ServerMsg::FriendPresenceRemoved { sc_user_id } => {
-                                            let _ = evt_tx.send(JamIncoming::FriendPresenceRemoved(sc_user_id));
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::FriendPresenceRemoved(sc_user_id),
+                                            );
                                         }
                                         ServerMsg::JamState { room } => {
+                                            if !expecting_room_state && !in_jam_room {
+                                                // Drop stale in-flight snapshot arriving after JamLeave/JamEnd.
+                                                continue;
+                                            }
                                             in_jam_room = true;
+                                            expecting_room_state = true;
                                             active_room_code = Some(room.code.clone());
-                                            let _ = evt_tx.send(JamIncoming::RoomState(room));
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::RoomState(room),
+                                            );
                                         }
                                         ServerMsg::JamEvent { code, kind, username, detail } => {
-                                            let _ = evt_tx.send(JamIncoming::RoomEvent {
-                                                code,
-                                                kind,
-                                                username,
-                                                detail,
-                                            });
+                                            if !in_jam_room && !expecting_room_state {
+                                                continue;
+                                            }
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::RoomEvent {
+                                                    code,
+                                                    kind,
+                                                    username,
+                                                    detail,
+                                                },
+                                            );
                                         }
                                         ServerMsg::JamLeft { reason } => {
                                             in_jam_room = false;
                                             active_room_code = None;
-                                            let _ = evt_tx.send(JamIncoming::RoomLeft { reason });
+                                            expecting_room_state = false;
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::RoomLeft { reason },
+                                            );
                                         }
                                         ServerMsg::RoomClosed { code, reason } => {
                                             in_jam_room = false;
                                             active_room_code = None;
-                                            let _ = evt_tx.send(JamIncoming::RoomClosed { code, reason });
+                                            expecting_room_state = false;
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::RoomClosed { code, reason },
+                                            );
                                         }
                                         ServerMsg::Error { message } => {
-                                            let _ = evt_tx.send(JamIncoming::ServerError(message));
+                                            let lower = message.to_ascii_lowercase();
+                                            if lower.contains("jam room not found")
+                                                || lower.contains("invalid room code")
+                                                || lower.contains("not in a jam room")
+                                            {
+                                                in_jam_room = false;
+                                                active_room_code = None;
+                                                expecting_room_state = false;
+                                            }
+                                            emit_event(
+                                                &evt_tx,
+                                                on_event.as_ref(),
+                                                JamIncoming::ServerError(message),
+                                            );
                                         }
                                     }
                                 }
@@ -1155,10 +1357,14 @@ async fn worker_loop(
         }
 
         let _ = sink.close().await;
-        let _ = evt_tx.send(JamIncoming::StatusChanged {
-            status: JamConnectionStatus::Disconnected,
-            error: None,
-        });
+        emit_event(
+            &evt_tx,
+            on_event.as_ref(),
+            JamIncoming::StatusChanged {
+                status: JamConnectionStatus::Disconnected,
+                error: None,
+            },
+        );
         if received_welcome && connected_at.elapsed() >= Duration::from_secs(STABLE_SESSION_RESET_SECS) {
             backoff_attempt = 0;
         }
@@ -1170,6 +1376,9 @@ async fn worker_loop(
                 &mut raw_url,
                 &mut identity,
                 &mut last_presence,
+                &mut active_room_code,
+                &mut pending_room_cmd,
+                &mut expecting_room_state,
             )
             .await
             {
@@ -1235,6 +1444,9 @@ fn apply_cached_cmd(
     raw_url: &mut String,
     identity: &mut Option<SavedIdentity>,
     last_presence: &mut Option<PresencePayload>,
+    active_room_code: &mut Option<String>,
+    pending_room_cmd: &mut Option<ClientMsg>,
+    expecting_room_state: &mut bool,
 ) -> bool {
     match cmd {
         WorkerCmd::SetUrl(u) => {
@@ -1278,16 +1490,33 @@ fn apply_cached_cmd(
             *last_presence = None;
             false
         }
-        WorkerCmd::SendMsg(_) => false,
+        WorkerCmd::SendMsg(msg) => match msg {
+            ClientMsg::JamLeave | ClientMsg::JamEnd => {
+                *active_room_code = None;
+                *pending_room_cmd = None;
+                *expecting_room_state = false;
+                false
+            }
+            ClientMsg::JamJoin { .. } | ClientMsg::JamCreate { .. } => {
+                *pending_room_cmd = Some(msg);
+                *expecting_room_state = true;
+                true
+            }
+            _ => false,
+        },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_backoff_or_cmd(
     delay: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCmd>,
     raw_url: &mut String,
     identity: &mut Option<SavedIdentity>,
     last_presence: &mut Option<PresencePayload>,
+    active_room_code: &mut Option<String>,
+    pending_room_cmd: &mut Option<ClientMsg>,
+    expecting_room_state: &mut bool,
 ) -> bool {
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -1298,7 +1527,15 @@ async fn wait_backoff_or_cmd(
                 let Some(cmd) = maybe_cmd else {
                     return false;
                 };
-                if apply_cached_cmd(cmd, raw_url, identity, last_presence) {
+                if apply_cached_cmd(
+                    cmd,
+                    raw_url,
+                    identity,
+                    last_presence,
+                    active_room_code,
+                    pending_room_cmd,
+                    expecting_room_state,
+                ) {
                     return true;
                 }
             }
@@ -1406,10 +1643,25 @@ mod tests {
         let expected = compute_jam_sync_position_ms(&room, 1_500, rtt, offset);
         assert_eq!(expected, 10_500);
 
-        // Drift <= 700ms must NOT seek
-        assert!(!should_seek_jam(10_500, 11_200));
-        assert!(!should_seek_jam(10_500, 9_800));
-        // Drift > 700ms MUST seek
-        assert!(should_seek_jam(10_000, 10_701));
+        // Zero-skew monotonic projection using server_now_ms (immune to wildly wrong local clock!).
+        let skewed_room = JamRoomState {
+            updated_at_ms: 50_000,
+            server_now_ms: 50_400, // 400ms old on server
+            ..room.clone()
+        };
+        let proj = compute_jam_sync_position_from_instant_ms(
+            &skewed_room,
+            250,       // 250ms elapsed since arrival (monotonic)
+            9_999_999, // completely bogus local wall clock
+            60,        // rtt=60 -> one-way=30ms
+            -999_999,  // completely bogus offset
+        );
+        assert_eq!(proj, 10_000 + 400 + 30 + 250);
+
+        // Drift <= 500ms must NOT seek
+        assert!(!should_seek_jam(10_500, 11_000));
+        assert!(!should_seek_jam(10_500, 10_000));
+        // Drift > 500ms MUST seek
+        assert!(should_seek_jam(10_000, 10_501));
     }
 }

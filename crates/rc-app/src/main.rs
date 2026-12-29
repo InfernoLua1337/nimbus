@@ -33,11 +33,15 @@ fn is_graphics_related_error(text: &str) -> bool {
         "window initialization",
         "open_window",
         "windowsplatform",
+        "linuxplatform",
         "d3d11",
         "d3d_",
         "dxgi",
         "directx",
         "directcomposition",
+        "wgpu",
+        "vulkan",
+        "wayland",
         "swapchain",
         "swap chain",
         "shader",
@@ -58,12 +62,15 @@ fn is_graphics_panic_location(loc: &str) -> bool {
     let lower = loc.to_ascii_lowercase();
     [
         "gpui_renderer_d3d11",
+        "gpui_renderer_wgpu",
         "gpui_platform_windows",
+        "gpui_platform_linux",
         "directx_renderer",
         "directx_devices",
         "directx_atlas",
         "d3d11",
         "dxgi",
+        "wgpu",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -79,8 +86,8 @@ fn install_nimbus_crash_log_hook() {
         LAST_PANIC_LOC.with(|slot| {
             *slot.borrow_mut() = Some(loc.clone());
         });
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let dir = std::path::PathBuf::from(appdata).join("Nimbus");
+        if let Some(config_dir) = dirs::config_dir() {
+            let dir = config_dir.join("Nimbus");
             let _ = std::fs::create_dir_all(&dir);
             let log_path = dir.join("crash.log");
             if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -133,7 +140,7 @@ fn main() {
         queue_inbox_events(&events);
     }
 
-    #[cfg(feature = "gpui-ui")]
+    #[cfg(all(feature = "gpui-ui", target_os = "windows"))]
     {
         // Configure GPUI graphics flags BEFORE spawning the system tray worker thread so
         // `std::env::set_var` executes strictly while the process is single-threaded.
@@ -254,21 +261,30 @@ fn startup_log(stage: &str, message: &str) {
 }
 
 fn show_startup_error(message: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-    let title: Vec<u16> = "Nimbus".encode_utf16().chain([0]).collect();
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "Nimbus".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        eprintln!("Nimbus error: {message}");
     }
 }
 
+#[cfg(target_os = "windows")]
 struct SingleInstanceGuard(isize);
 
+#[cfg(target_os = "windows")]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
@@ -276,6 +292,18 @@ impl Drop for SingleInstanceGuard {
                 let _ =
                     windows_sys::Win32::Foundation::CloseHandle(self.0 as *mut std::ffi::c_void);
             }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct SingleInstanceGuard(Option<std::path::PathBuf>);
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -361,6 +389,7 @@ fn queue_inbox_events(events: &[rc_core::ipc::IpcLinkEvent]) {
 }
 
 /// Ensures only one Nimbus instance runs at a time; focuses the existing window and forwards URLs if already open.
+#[cfg(target_os = "windows")]
 fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -395,6 +424,41 @@ fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<Sing
     }
 }
 
+#[cfg(unix)]
+fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<SingleInstanceGuard> {
+    use std::io::Write;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let sock_path = base.join("nimbus-single-instance.sock");
+
+    if sock_path.exists() {
+        if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+            queue_inbox_events(events);
+            let _ = stream.write_all(b"W");
+            return None;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    match UnixListener::bind(&sock_path) {
+        Ok(listener) => {
+            let _ = std::thread::Builder::new()
+                .name("rc-single-instance".to_string())
+                .spawn(move || {
+                    for _ in listener.incoming().flatten() {
+                        // Inbox events are drained automatically by the UI loop.
+                    }
+                });
+            Some(SingleInstanceGuard(Some(sock_path)))
+        }
+        Err(_) => Some(SingleInstanceGuard(None)),
+    }
+}
+
 /// Resizes the full-color high-resolution Nimbus squircle app icon (`LOGO_HD_PNG`) cleanly for tray/taskbar icons.
 fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
     let img = image::load_from_memory(LOGO_HD_PNG).ok()?;
@@ -405,6 +469,7 @@ fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
 }
 
 /// Converts RGBA pixels into a 32-bit alpha Windows `HICON`.
+#[cfg(target_os = "windows")]
 unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> *mut std::ffi::c_void {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -472,6 +537,7 @@ unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> *mut std::ffi::
 
 /// Applies the full-color multi-size Nimbus icon to the main window (`ICON_SMALL` + `ICON_BIG`)
 /// via `WM_SETICON` once the GPUI window is registered, ensuring crisp titlebar, taskbar, and Alt+Tab icons.
+#[cfg(target_os = "windows")]
 fn spawn_window_icon_setter(
     tray_tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
@@ -530,6 +596,15 @@ fn spawn_window_icon_setter(
         });
 }
 
+#[cfg(not(target_os = "windows"))]
+fn spawn_window_icon_setter(
+    _tray_tx: mpsc::Sender<TrayCommand>,
+    _wake_slot: UiWakeSlot,
+    _tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+) {
+}
+
+#[cfg(target_os = "windows")]
 fn setup_system_tray(
     tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
@@ -574,6 +649,106 @@ fn setup_system_tray(
                         tray_menu::show_dark_tray_menu(&tx, &wake_slot, tray_snapshot.clone());
                     }
                     _ => {}
+                }
+            }
+        });
+
+    Some(tray)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn setup_system_tray(
+    tx: mpsc::Sender<TrayCommand>,
+    wake_slot: UiWakeSlot,
+    tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+) -> Option<TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+
+    let icon = render_crisp_badge_rgba(64).and_then(|rgba| Icon::from_rgba(rgba, 64, 64).ok())?;
+    let ru = tray_snapshot.lock().is_russian;
+    let menu = Menu::new();
+    let item_open = MenuItem::new(if ru { "Открыть Nimbus" } else { "Open Nimbus" }, true, None);
+    let item_play = MenuItem::new(
+        if ru { "Воспроизвести / Пауза" } else { "Play / Pause" },
+        true,
+        None,
+    );
+    let item_prev = MenuItem::new(if ru { "Предыдущий" } else { "Previous" }, true, None);
+    let item_next = MenuItem::new(if ru { "Следующий" } else { "Next" }, true, None);
+    let item_like = MenuItem::new(if ru { "Нравится" } else { "Like" }, true, None);
+    let item_quit = MenuItem::new(if ru { "Выход" } else { "Quit" }, true, None);
+    let sep1 = PredefinedMenuItem::separator();
+    let sep2 = PredefinedMenuItem::separator();
+    let _ = menu.append_items(&[
+        &item_open,
+        &sep1,
+        &item_play,
+        &item_prev,
+        &item_next,
+        &item_like,
+        &sep2,
+        &item_quit,
+    ]);
+
+    let id_open = item_open.id().clone();
+    let id_play = item_play.id().clone();
+    let id_prev = item_prev.id().clone();
+    let id_next = item_next.id().clone();
+    let id_like = item_like.id().clone();
+    let id_quit = item_quit.id().clone();
+
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("Nimbus")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .build()
+        .ok()?;
+
+    let tx_click = tx.clone();
+    let wake_click = wake_slot.clone();
+    let _ = std::thread::Builder::new()
+        .name("rc-tray-click".to_string())
+        .spawn(move || {
+            let tray_ev_rx = TrayIconEvent::receiver();
+            while let Ok(ev) = tray_ev_rx.recv() {
+                if matches!(
+                    ev,
+                    TrayIconEvent::DoubleClick { .. }
+                        | TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                ) {
+                    let _ = tx_click.send(TrayCommand::ShowWindow);
+                    wake_ui(&wake_click);
+                }
+            }
+        });
+
+    let _ = std::thread::Builder::new()
+        .name("rc-tray-menu".to_string())
+        .spawn(move || {
+            let menu_rx = MenuEvent::receiver();
+            while let Ok(ev) = menu_rx.recv() {
+                let cmd = if ev.id == id_open {
+                    Some(TrayCommand::ShowWindow)
+                } else if ev.id == id_play {
+                    Some(TrayCommand::TogglePlayPause)
+                } else if ev.id == id_prev {
+                    Some(TrayCommand::PrevTrack)
+                } else if ev.id == id_next {
+                    Some(TrayCommand::NextTrack)
+                } else if ev.id == id_like {
+                    Some(TrayCommand::LikeCurrentTrack)
+                } else if ev.id == id_quit {
+                    Some(TrayCommand::Quit)
+                } else {
+                    None
+                };
+                if let Some(cmd) = cmd {
+                    let _ = tx.send(cmd);
+                    wake_ui(&wake_slot);
                 }
             }
         });

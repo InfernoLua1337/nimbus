@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nimbus
+GenericName=SoundCloud Music Player
+Comment=Native GPU-accelerated SoundCloud client with EQ, lyrics, Jam rooms, and Discord Rich Presence
+Exec=nimbus %u
+Icon=nimbus
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+MimeType=x-scheme-handler/nimbus;
+StartupWMClass=Nimbus
+Keywords=soundcloud;music;audio;player;nimbus;

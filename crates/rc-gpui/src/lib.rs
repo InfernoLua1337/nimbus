@@ -2,8 +2,11 @@ mod app;
 pub mod assets;
 mod images;
 mod island;
+#[cfg(target_os = "linux")]
+mod island_linux;
 mod quote_card;
 mod season;
+mod shader_bridge;
 mod smooth_scroll;
 mod text_input;
 mod theme;
@@ -15,6 +18,7 @@ use crate::theme::backdrop_appearance;
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
+#[cfg(target_os = "windows")]
 use gpui_platform_windows::WindowsPlatform;
 use parking_lot::Mutex;
 use rc_audio::{AudioEngine, DspConfig};
@@ -26,6 +30,7 @@ use rc_ui_core::perf::PerfTelemetry;
 use rc_ui_core::prefs::AppPrefs;
 use rc_ui_core::theme::UiThemeState;
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot};
+#[cfg(target_os = "windows")]
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -106,10 +111,13 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
         tray_snapshot,
     )));
 
+    #[cfg(target_os = "windows")]
     let platform = Rc::new(
         WindowsPlatform::new(false)
             .map_err(|e| anyhow::anyhow!("GPUI WindowsPlatform initialization failed: {e:#}"))?,
     );
+    #[cfg(target_os = "linux")]
+    let platform = gpui_platform_linux::current_platform(false);
     Application::with_platform(platform)
         .with_assets(assets::NimbusAssets)
         .run(move |cx: &mut App| {
@@ -148,7 +156,13 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
             let gpu_info = window
                 .gpu_specs()
                 .map(|s| format!("{} ({})", s.device_name, s.driver_name))
-                .unwrap_or_else(|| "D3D11 Hardware".to_string());
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "windows") {
+                        "D3D11 Hardware".to_string()
+                    } else {
+                        "WGPU Hardware".to_string()
+                    }
+                });
             let (hub, audio, images, theme, language, perf, tray_rx, tray_snapshot) = init_bundle
                 .lock()
                 .take()
@@ -192,6 +206,29 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                     }));
                     if !start_minimized {
                         cx.update(|cx| cx.activate(true));
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let island_bundle = cx.update(|cx| {
+                            handle
+                                .update(cx, |app, _, _| {
+                                    (app.island_state.clone(), app.audio.clone())
+                                })
+                                .ok()
+                        });
+                        if let Some((island_state, island_audio)) = island_bundle {
+                            let mw: gpui::AnyWindowHandle = handle.into();
+                            let w = wake_for_window.clone();
+                            cx.update(|cx| {
+                                island_linux::spawn_linux_island_driver(
+                                    island_state,
+                                    island_audio,
+                                    mw,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }
                     }
                     loop {
                         wake_notify.notified().await;

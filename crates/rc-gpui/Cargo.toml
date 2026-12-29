@@ -12,8 +12,6 @@ rc-core.workspace = true
 rc-audio.workspace = true
 rc-ui-core.workspace = true
 gpui.workspace = true
-gpui_platform_windows.workspace = true
-gpui_renderer_d3d11 = "=0.3.0"
 image.workspace = true
 chrono.workspace = true
 tokio.workspace = true
@@ -22,4 +20,12 @@ rfd.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 raw-window-handle.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows.workspace = true
+gpui_renderer_d3d11 = "=0.3.0"
 windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["wayland"] }
+gpui_platform_linux.workspace = true

@@ -244,7 +244,17 @@ pub fn open_in_default_browser(url: &str) -> bool {
         };
         rc > 32
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = url;
         false
@@ -337,13 +347,13 @@ pub(crate) fn format_direct_proxy_server_arg(raw_proxy_url: &str) -> Result<Opti
     Ok(Some(format!("--proxy-server={scheme}://{host}:{port}")))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 struct BrowserProxyPlan {
     args: Vec<String>,
     _bridge: Option<rc_net::LocalBridgeHandle>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn prepare_browser_proxy(net: &Arc<NetClient>) -> Result<BrowserProxyPlan> {
     let cfg = net.config();
     match cfg.mode {
@@ -407,10 +417,35 @@ where
     Fut: std::future::Future<Output = Result<T>>,
     S: FnMut(BrowserLoginStage),
 {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (net, &mut on_stage, confirm);
-        anyhow::bail!("Встроенный вход поддерживается только на Windows");
+        anyhow::bail!("Встроенный вход не поддерживается на этой платформе");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        on_stage(BrowserLoginStage::LaunchingBrowser);
+        if !crate::linux_login::is_chromium_available() {
+            anyhow::bail!(
+                "Для автоматического входа на Linux установи Chromium-браузер (chromium, google-chrome, brave, microsoft-edge или vivaldi) либо войди по токену."
+            );
+        }
+        let proxy_plan = prepare_browser_proxy(&net).await?;
+        let res = crate::linux_login::login_via_chromium(
+            proxy_plan.args.clone(),
+            &mut on_stage,
+            &mut confirm,
+        )
+        .await;
+        drop(proxy_plan);
+        match res {
+            Ok(profile) => Ok(profile),
+            Err(crate::linux_login::LinuxLoginError::Aborted(err)) => Err(err),
+            Err(crate::linux_login::LinuxLoginError::RuntimeUnavailable(err)) => Err(anyhow!(
+                "Не удалось открыть окно входа Chromium ({err:#}). Установи chromium / google-chrome / brave или войди по токену."
+            )),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -439,13 +474,17 @@ where
     }
 }
 
-/// Проверяет доступность встроенного Microsoft Edge WebView2 Runtime.
+/// Проверяет доступность встроенного окна входа (WebView2 на Windows, Chromium CDP на Linux).
 pub fn has_supported_login_browser() -> bool {
     #[cfg(target_os = "windows")]
     {
         crate::webview2_login::is_webview2_available()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_login::is_chromium_available()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }

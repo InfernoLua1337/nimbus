@@ -160,7 +160,7 @@ pub fn pause_ambient_canvas() {
     kst.hovered = false;
     kst.target_sheen_x = 0.0;
     kst.target_sheen_y = 0.0;
-    gpui_renderer_d3d11::set_nimbus_cover_uv_state(Default::default());
+    crate::shader_bridge::set_nimbus_cover_uv_state(Default::default());
 }
 
 /// Shared silky Ambient Canvas cover renderer for fullscreen Karaoke mode.
@@ -312,8 +312,8 @@ pub fn render_karaoke_ambient_cover(
                         let bh = f32::from(bounds.size.height).max(1.0);
                         ab_probe.set((ox, oy, bw, bh));
                         let sf = window.scale_factor();
-                        gpui_renderer_d3d11::set_nimbus_cover_uv_state(
-                            gpui_renderer_d3d11::NimbusCoverUvState {
+                        crate::shader_bridge::set_nimbus_cover_uv_state(
+                            crate::shader_bridge::NimbusCoverUvState {
                                 enabled: ambient_animate,
                                 rect_px: [ox * sf, oy * sf, bw * sf, bh * sf],
                                 scale: uv_scale,
@@ -2012,7 +2012,8 @@ pub fn render_now_playing_panel(
         .flex_col()
         .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
             let dy = f32::from(ev.delta.pixel_delta(px(52.0)).y);
-            this.smooth_scroll.push_wheel_y("np_panel_scroll", dy, None);
+            this.smooth_scroll
+                .push_scroll_y("np_panel_scroll", dy, ev.delta.precise(), None);
             cx.stop_propagation();
             cx.notify();
         }));
@@ -2306,8 +2307,8 @@ pub fn render_now_playing_panel(
                                 let clip_ok = px_w >= 120.0 && px_h >= 120.0;
                                 // Never overwrite Karaoke's cover UV shader state while Karaoke is active.
                                 if !karaoke_is_open {
-                                    gpui_renderer_d3d11::set_nimbus_cover_uv_state(
-                                        gpui_renderer_d3d11::NimbusCoverUvState {
+                                    crate::shader_bridge::set_nimbus_cover_uv_state(
+                                        crate::shader_bridge::NimbusCoverUvState {
                                             enabled: ambient_animate,
                                             rect_px: [ox * sf, oy * sf, bw * sf, bh * sf],
                                             scale: uv_scale,
@@ -3802,6 +3803,7 @@ pub fn render_bottom_player(
         snap.buffered_fraction.clamp(0.0, 1.0)
     };
     let jam_guest_locked = app.hub.jam_is_guest();
+    let jam_local_paused = jam_guest_locked && app.hub.jam_local_paused;
 
     let win_w = app.viewport_size[0];
     let compact = win_w < 980.0;
@@ -4045,13 +4047,13 @@ pub fn render_bottom_player(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(if compact { 5.0 } else { 8.0 }))
-        .opacity(if jam_guest_locked { 0.45 } else { 1.0 });
+        .gap(px(if compact { 5.0 } else { 8.0 }));
 
     if show_timestamps {
         center = center.child(
             div()
                 .pr(px(4.0))
+                .opacity(if jam_guest_locked && !jam_local_paused { 0.72 } else { 1.0 })
                 .child(crate::views::render_tabular_time(
                     format_time_secs(display_pos),
                     34.0,
@@ -4077,6 +4079,7 @@ pub fn render_bottom_player(
                 anim_on,
                 cx,
             )
+            .opacity(if jam_guest_locked { 0.38 } else { 1.0 })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.player_toggle_shuffle();
@@ -4099,6 +4102,7 @@ pub fn render_bottom_player(
                 anim_on,
                 cx,
             )
+            .opacity(if jam_guest_locked { 0.38 } else { 1.0 })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.player_prev_track();
@@ -4107,11 +4111,17 @@ pub fn render_bottom_player(
             })),
         )
         // Sculptural translucent glass Play key (46×40 squircle — tactile press bounce & optical glow)
+        // Kept at full opacity for Jam guests so local pause / resume-and-sync is always reachable.
         .child({
             let icon_sz = (18.0 + toggle_ht * 1.4 + play_dip * 3.8).clamp(13.0, 22.0);
             let btn_w = (46.0 + play_dip * 4.5).clamp(40.0, 50.0);
             let btn_h = (40.0 + play_dip * 3.5).clamp(35.0, 44.0);
             let mx_comp = 2.0 + (46.0 - btn_w) * 0.5;
+            let effective_rim = if jam_local_paused {
+                pal.warn_amber
+            } else {
+                play_rim
+            };
             div()
                 .id("pl_toggle")
                 .w(px(btn_w))
@@ -4121,15 +4131,19 @@ pub fn render_bottom_player(
                 .rounded(px(14.0 + play_dip * 1.8))
                 .bg(play_bg)
                 .border_1()
-                .border_color(play_rim)
+                .border_color(effective_rim)
                 .shadow(vec![gpui::BoxShadow {
-                    color: rgba_u8(
-                        acc[0],
-                        acc[1],
-                        acc[2],
-                        (if pal.is_light { 26.0 } else { 32.0 } + toggle_ht * 42.0 + play_flash * 92.0).min(220.0) as u8,
-                    )
-                    .into(),
+                    color: if jam_local_paused {
+                        rgba_u8(245, 158, 11, 72).into()
+                    } else {
+                        rgba_u8(
+                            acc[0],
+                            acc[1],
+                            acc[2],
+                            (if pal.is_light { 26.0 } else { 32.0 } + toggle_ht * 42.0 + play_flash * 92.0).min(220.0) as u8,
+                        )
+                        .into()
+                    },
                     offset: gpui::point(px(0.0), px(3.0)),
                     blur_radius: px(14.0 + toggle_ht * 8.0 + play_flash * 14.0),
                     spread_radius: px(play_flash * 2.5),
@@ -4175,6 +4189,7 @@ pub fn render_bottom_player(
                 anim_on,
                 cx,
             )
+            .opacity(if jam_guest_locked { 0.38 } else { 1.0 })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.player_next_track();
@@ -4201,6 +4216,7 @@ pub fn render_bottom_player(
                 anim_on,
                 cx,
             )
+            .opacity(if jam_guest_locked { 0.38 } else { 1.0 })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.player_cycle_repeat();
@@ -4508,8 +4524,11 @@ pub fn render_bottom_player(
     // Compact Jam role status pill directly above the floating deck (above top rail tooltip lane)
     let jam_strip = app.hub.jam_room.as_ref().map(|room| {
         let is_host = app.hub.jam_is_host();
+        let is_local_paused = !is_host && app.hub.jam_local_paused;
         let listeners = room.members.len().saturating_sub(1);
-        let dot_col = if is_host {
+        let dot_col = if is_local_paused {
+            pal.warn_amber
+        } else if is_host {
             if pal.is_light {
                 rgba_u8(22, 163, 74, 255)
             } else {
@@ -4524,6 +4543,12 @@ pub fn render_bottom_player(
             } else {
                 format!("Jam · Вы управляете · {listeners} слушают · {}", room.code)
             }
+        } else if is_local_paused {
+            loc(
+                "Jam · Locally paused · press Play to sync",
+                "Jam · На паузе у вас · нажмите Play для синхронизации",
+            )
+            .to_string()
         } else {
             let host_name = app.hub.jam_host_name();
             if room.guests_can_add_to_queue {

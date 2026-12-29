@@ -310,6 +310,9 @@ pub struct CoreHub {
     pub jam_last_error: Option<String>,
     pub jam_ping_ms: Option<u64>,
     pub jam_server_offset_ms: i64,
+    pub jam_room_received_at: Option<Instant>,
+    pub jam_local_paused: bool,
+    pub jam_needs_clock_refinement: bool,
     pub live_friends: HashMap<u64, FriendPresence>,
     pub jam_room: Option<JamRoomState>,
     pub jam_code_input: String,
@@ -453,7 +456,12 @@ impl CoreHub {
 
         let mut prefs = prefs;
         let jam_url_init = prefs.effective_jam_server_url();
-        let (jam_client, jam_rx) = JamClient::spawn(&rt, jam_url_init.clone());
+        let jam_wake_slot = wake_slot.clone();
+        let jam_wake_fn: rc_core::JamWakeFn = Arc::new(move || {
+            wake_ui(&jam_wake_slot);
+        });
+        let (jam_client, jam_rx) =
+            JamClient::spawn_with_wake(&rt, jam_url_init.clone(), Some(jam_wake_fn));
         let cloud_sync = CloudSyncClient::new(api.net());
         let update_dismissed_version: Option<String> = api
             .storage()
@@ -584,6 +592,9 @@ impl CoreHub {
             jam_last_error: None,
             jam_ping_ms: None,
             jam_server_offset_ms: 0,
+            jam_room_received_at: None,
+            jam_local_paused: false,
+            jam_needs_clock_refinement: false,
             live_friends: HashMap::new(),
             jam_room: None,
             jam_code_input: String::new(),
@@ -3061,8 +3072,25 @@ impl CoreHub {
             .unwrap_or_else(|| loc("Host", "Хост").to_string())
     }
 
+    pub fn jam_compute_target_pos_ms(&self, room: &JamRoomState) -> u64 {
+        let elapsed_ms = self
+            .jam_room_received_at
+            .map(|at| at.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        rc_core::compute_jam_sync_position_from_instant_ms(
+            room,
+            elapsed_ms,
+            rc_core::now_unix_ms(),
+            self.jam_ping_ms.unwrap_or(0),
+            self.jam_server_offset_ms,
+        )
+    }
+
     fn clear_jam_local_state(&mut self) {
         self.jam_room = None;
+        self.jam_room_received_at = None;
+        self.jam_local_paused = false;
+        self.jam_needs_clock_refinement = false;
         self.jam_pending_remote_sync = None;
         self.jam_pending_hard_seek = false;
         self.jam_pending_host_queue_sync = false;
@@ -3090,6 +3118,7 @@ impl CoreHub {
         if self.jam_identified_user_id.is_none() {
             self.sync_jam_identity();
         }
+        self.jam_local_paused = false;
         self.jam_client
             .create_room(track, is_playing, position_ms, queue, true);
         self.push_toast_with_kind(
@@ -3106,6 +3135,18 @@ impl CoreHub {
         }
         if self.jam_identified_user_id.is_none() {
             self.sync_jam_identity();
+        }
+        self.jam_local_paused = false;
+        if self.jam_status != JamConnectionStatus::Connected {
+            self.push_toast_with_kind(
+                ToastKind::Info,
+                loc(
+                    "Connecting to Jam server...",
+                    "Подключаюсь к серверу Jam...",
+                ),
+            );
+            self.jam_client.join_room(code);
+            return;
         }
         self.jam_client.join_room(code);
     }
@@ -3268,15 +3309,21 @@ impl CoreHub {
                     self.jam_last_room_code = Some(room.code.clone());
                     self.jam_last_seen_revision = room.revision;
                     self.jam_last_playback_epoch = room.playback_epoch;
+                    self.jam_room_received_at = Some(Instant::now());
 
                     let is_host = self.current_user_id() == Some(room.host_user_id);
                     if !is_host {
                         if major_playback_change {
                             self.jam_pending_hard_seek = true;
                         }
-                        self.jam_pending_remote_sync = Some(room.clone());
-                    } else if queue_changed || !same_room {
-                        self.jam_pending_host_queue_sync = true;
+                        if !self.jam_local_paused {
+                            self.jam_pending_remote_sync = Some(room.clone());
+                        }
+                    } else {
+                        self.jam_local_paused = false;
+                        if queue_changed || !same_room {
+                            self.jam_pending_host_queue_sync = true;
+                        }
                     }
                     self.jam_room = Some(room);
                 }
@@ -3343,8 +3390,16 @@ impl CoreHub {
                     ping_ms,
                     server_offset_ms,
                 } => {
+                    let prev_offset = self.jam_server_offset_ms;
+                    let had_ping = self.jam_ping_ms.is_some();
                     self.jam_ping_ms = Some(ping_ms);
                     self.jam_server_offset_ms = server_offset_ms;
+                    if self.jam_is_guest()
+                        && !self.jam_local_paused
+                        && (!had_ping || server_offset_ms.abs_diff(prev_offset) > 150)
+                    {
+                        self.jam_needs_clock_refinement = true;
+                    }
                 }
                 JamIncoming::ServerError(msg) => {
                     self.push_error_toast(format!("Jam: {msg}"));

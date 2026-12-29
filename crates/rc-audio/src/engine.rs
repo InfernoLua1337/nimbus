@@ -2499,8 +2499,27 @@ impl AudioEngine {
     /// Mirrors the server's authoritative Jam queue into the host's upcoming local queue
     /// without interrupting the currently playing track.
     pub fn replace_upcoming_queue(&self, upcoming: Vec<Track>) {
-        let mut m = self.meta.write();
-        m.queue_state.replace_upcoming(upcoming);
+        let next_id = upcoming.first().map(|t| t.id);
+        {
+            let mut m = self.meta.write();
+            m.queue_state.replace_upcoming(upcoming);
+        }
+        // Invalidate prebuffer if the upcoming head track changed (e.g. guest used "Play Next").
+        let stale_prebuf = {
+            let mut slot = self.prebuffer.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|(id, _, _)| Some(*id) != next_id)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, buf, cancel)) = stale_prebuf {
+            cancel.store(true, Ordering::Release);
+            buf.cancelled.store(true, Ordering::Release);
+        }
     }
 
     pub fn enqueue_next(&self, track: Track) {

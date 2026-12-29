@@ -81,7 +81,22 @@ pub fn windows_version_string() -> String {
     "Windows (unknown build)".to_string()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn windows_version_string() -> String {
+    if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
+        for line in content.lines() {
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    return cleaned.to_string();
+                }
+            }
+        }
+    }
+    "Linux".to_string()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn windows_version_string() -> String {
     std::env::consts::OS.to_string()
 }
@@ -168,7 +183,26 @@ pub fn is_windows_autostart_enabled() -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn linux_autostart_path() -> Option<std::path::PathBuf> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(config_dir.join("autostart").join("nimbus.desktop"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_windows_autostart_enabled() -> bool {
+    let Some(path) = linux_autostart_path() else {
+        return false;
+    };
+    std::fs::read_to_string(path)
+        .map(|s| !s.lines().any(|l| l.trim() == "Hidden=true"))
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn is_windows_autostart_enabled() -> bool {
     false
 }
@@ -226,7 +260,38 @@ pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> bool {
+    let Some(path) = linux_autostart_path() else {
+        return false;
+    };
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    let exec_line = if start_minimized {
+        format!("\"{}\" --minimized", exe.display())
+    } else {
+        format!("\"{}\"", exe.display())
+    };
+    let desktop = format!(
+        "[Desktop Entry]\nType=Application\nName=Nimbus\nComment=Nimbus SoundCloud Player\nExec={exec_line}\nIcon=nimbus\nTerminal=false\nCategories=AudioVideo;Audio;Music;Player;\nX-GNOME-Autostart-enabled=true\n"
+    );
+    std::fs::write(&path, desktop).is_ok()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn set_windows_autostart(_enabled: bool, _start_minimized: bool) -> bool {
     false
 }

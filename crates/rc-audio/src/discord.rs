@@ -2,12 +2,22 @@ use parking_lot::{Condvar, Mutex};
 use rc_core::Track;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+#[cfg(target_os = "windows")]
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+#[cfg(target_os = "windows")]
+type IpcStream = File;
+#[cfg(unix)]
+type IpcStream = UnixStream;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DiscordStatus {
@@ -496,7 +506,7 @@ impl Drop for DiscordRpc {
 }
 
 fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
-    let mut pipe: Option<File> = None;
+    let mut pipe: Option<IpcStream> = None;
     let mut sent_revision = 0;
     loop {
         let (enabled, activity, revision, stop) = {
@@ -569,7 +579,8 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
     }
 }
 
-fn connect(id: &str, shared: &Arc<(Mutex<State>, Condvar)>) -> io::Result<File> {
+#[cfg(target_os = "windows")]
+fn connect(id: &str, shared: &Arc<(Mutex<State>, Condvar)>) -> io::Result<IpcStream> {
     let mut last_err = None;
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
@@ -590,8 +601,53 @@ fn connect(id: &str, shared: &Arc<(Mutex<State>, Condvar)>) -> io::Result<File> 
     }))
 }
 
+#[cfg(unix)]
+fn connect(id: &str, shared: &Arc<(Mutex<State>, Condvar)>) -> io::Result<IpcStream> {
+    let mut dirs = Vec::new();
+    for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            dirs.push(std::path::PathBuf::from(val));
+        }
+    }
+    dirs.push(std::path::PathBuf::from("/tmp"));
+
+    let mut last_err = None;
+    for dir in dirs {
+        for sub in ["", "app/com.discordapp.Discord", "snap.discord"] {
+            let base = if sub.is_empty() {
+                dir.clone()
+            } else {
+                dir.join(sub)
+            };
+            for i in 0..10 {
+                let path = base.join(format!("discord-ipc-{i}"));
+                if !path.exists() {
+                    continue;
+                }
+                if let Ok(mut stream) = UnixStream::connect(&path) {
+                    let _ = stream.set_nonblocking(true);
+                    match write_frame(&mut stream, 0, &json!({"v": 1, "client_id": id}).to_string())
+                        .and_then(|()| {
+                            wait_for_reply(&mut stream, shared, |value| value["evt"] == "READY")
+                        }) {
+                        Ok(()) => return Ok(stream),
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "Discord IPC socket not present")
+    }))
+}
+
 fn subscribe_activity_join(
-    pipe: &mut File,
+    pipe: &mut IpcStream,
     shared: &Arc<(Mutex<State>, Condvar)>,
 ) -> io::Result<()> {
     let nonce = "nimbus-sub-join";
@@ -608,8 +664,9 @@ fn subscribe_activity_join(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn drain_inbound_events(
-    file: &mut File,
+    file: &mut IpcStream,
     shared: &Arc<(Mutex<State>, Condvar)>,
 ) -> io::Result<()> {
     for _ in 0..16 {
@@ -660,8 +717,58 @@ fn drain_inbound_events(
     Ok(())
 }
 
+#[cfg(unix)]
+fn drain_inbound_events(
+    stream: &mut IpcStream,
+    shared: &Arc<(Mutex<State>, Condvar)>,
+) -> io::Result<()> {
+    for _ in 0..16 {
+        let mut header = [0u8; 8];
+        match stream.read(&mut header) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "Discord closed the IPC socket",
+                ));
+            }
+            Ok(n) if n < 8 => {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                read_exact_with_deadline(stream, &mut header[n..], deadline)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        if length > 65_536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Discord IPC frame is too large",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut data = vec![0u8; length as usize];
+        read_exact_with_deadline(stream, &mut data, deadline)?;
+        if opcode == 3 {
+            write_frame(stream, 4, std::str::from_utf8(&data).unwrap_or("{}"))?;
+            continue;
+        }
+        if opcode == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Discord closed the IPC socket",
+            ));
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+            enqueue_join_if_event(shared, &value);
+        }
+    }
+    Ok(())
+}
+
 fn send_activity(
-    pipe: &mut File,
+    pipe: &mut IpcStream,
     activity: Option<Value>,
     revision: u64,
     shared: &Arc<(Mutex<State>, Condvar)>,
@@ -679,7 +786,7 @@ fn send_activity(
 }
 
 fn wait_for_reply(
-    file: &mut File,
+    file: &mut IpcStream,
     shared: &Arc<(Mutex<State>, Condvar)>,
     expected: impl Fn(&Value) -> bool,
 ) -> io::Result<()> {
@@ -722,7 +829,12 @@ fn wait_for_reply(
 }
 
 /// Reads exact bytes progressively so large Discord IPC frames never deadlock the named pipe buffer.
-fn read_exact_with_deadline(file: &mut File, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+#[cfg(target_os = "windows")]
+fn read_exact_with_deadline(
+    file: &mut IpcStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
         if Instant::now() >= deadline {
@@ -763,7 +875,39 @@ fn read_exact_with_deadline(file: &mut File, buf: &mut [u8], deadline: Instant) 
     Ok(())
 }
 
-fn write_frame(file: &mut File, opcode: u32, payload: &str) -> io::Result<()> {
+#[cfg(unix)]
+fn read_exact_with_deadline(
+    stream: &mut IpcStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord IPC reply timed out",
+            ));
+        }
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Discord IPC socket closed",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_frame(file: &mut IpcStream, opcode: u32, payload: &str) -> io::Result<()> {
     let mut frame = Vec::with_capacity(8 + payload.len());
     frame.extend_from_slice(&opcode.to_le_bytes());
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());

@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod win_imp {
 use parking_lot::Mutex;
 use rc_ui_core::theme::adaptive_tint_rgb;
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, wake_ui};
@@ -1919,4 +1921,19 @@ unsafe fn present_layered(
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
     }
+}
+}
+
+#[cfg(target_os = "windows")]
+pub use win_imp::{enable_win_dark_menus, show_dark_tray_menu};
+
+#[cfg(not(target_os = "windows"))]
+pub fn enable_win_dark_menus() {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_dark_tray_menu(
+    _tx: &std::sync::mpsc::Sender<rc_ui_core::TrayCommand>,
+    _wake_slot: &rc_ui_core::UiWakeSlot,
+    _live_snapshot: std::sync::Arc<parking_lot::Mutex<rc_ui_core::TrayMenuSnapshot>>,
+) {
 }

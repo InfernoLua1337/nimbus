@@ -5964,12 +5964,6 @@ pub fn render_overlays(
                     .max_h(px((app.viewport_size[1] - 110.0).clamp(320.0, 640.0)))
                     .overflow_y_scroll()
                     .track_scroll(&wt_scroll_h)
-                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                        let dy = f32::from(ev.delta.pixel_delta(px(40.0)).y);
-                        this.smooth_scroll.push_wheel_y("wave_tune_scroll", dy, None);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
                     .child(
                         div()
                             .w_full()
@@ -5977,6 +5971,17 @@ pub fn render_overlays(
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
+                            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                                let dy = f32::from(ev.delta.pixel_delta(px(40.0)).y);
+                                this.smooth_scroll.push_scroll_y(
+                                    "wave_tune_scroll",
+                                    dy,
+                                    ev.delta.precise(),
+                                    None,
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -7354,6 +7359,59 @@ pub fn render_overlays(
                 }));
             }
             pop = pop.child(perm_row).child(div().w_full().h(px(1.0)).bg(divider_col));
+
+            // Guest local pause / resume-and-sync button (leaves host & others playing unaffected)
+            if !is_host {
+                let local_paused = app.hub.jam_local_paused;
+                let lp_bg = if local_paused {
+                    rgba_u8(acc[0], acc[1], acc[2], if is_light { 34 } else { 48 })
+                } else {
+                    subtle_fill
+                };
+                let lp_border = if local_paused {
+                    rgba_u8(acc[0], acc[1], acc[2], 120)
+                } else {
+                    outer_border
+                };
+                pop = pop.child(
+                    div()
+                        .id("jam_local_pause_btn")
+                        .w_full()
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(lp_bg)
+                        .border_1()
+                        .border_color(lp_border)
+                        .hover(|s| s.bg(subtle_fill_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.0))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if local_paused { pal.text_primary } else { pal.text_secondary })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.jam_guest_toggle_local_pause();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(
+                            icon_svg(if local_paused {
+                                "icons/play.svg"
+                            } else {
+                                "icons/pause.svg"
+                            })
+                            .size(px(13.0))
+                            .text_color(if local_paused { pal.accent } else { pal.text_secondary }),
+                        )
+                        .child(if local_paused {
+                            loc("Resume & sync with Jam", "Продолжить и синхронизировать")
+                        } else {
+                            loc("Pause locally for me", "Локальная пауза")
+                        }),
+                );
+            }
 
             // Restrained exit button with smooth crimson wash hover
             pop = pop.child({

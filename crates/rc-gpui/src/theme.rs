@@ -170,6 +170,18 @@ pub fn backdrop_appearance(
     if safe_mode {
         return WindowBackgroundAppearance::Opaque;
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !transparent_window || theme.studio.dwm_backdrop == DwmBackdrop::Solid {
+            return WindowBackgroundAppearance::Opaque;
+        }
+        return match theme.studio.dwm_backdrop {
+            DwmBackdrop::Transparent => WindowBackgroundAppearance::Transparent,
+            DwmBackdrop::Solid => WindowBackgroundAppearance::Opaque,
+            DwmBackdrop::Acrylic | DwmBackdrop::Mica => WindowBackgroundAppearance::Blurred,
+        };
+    }
+    #[cfg(target_os = "windows")]
     match theme.mode {
         UiMode::SoundCloudClassic => {
             if transparent_window {

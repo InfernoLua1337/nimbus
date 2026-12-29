@@ -293,9 +293,12 @@ pub struct NimbusGpuiApp {
     jam_guest_loading_track_id: Option<u64>,
     jam_guest_awaiting_ready_seek: Option<u64>,
     jam_guest_failed_track_id: Option<u64>,
+    jam_guest_retry_count: u8,
+    jam_guest_retry_at: Option<Instant>,
     jam_last_drift_check: Instant,
     jam_last_guest_toast_at: Option<Instant>,
     jam_last_host_local_track_id: Option<u64>,
+    jam_host_expected_track: Option<(u64, Instant)>,
     jam_last_host_applied_epoch: u64,
     pub lyrics_anim_track_id: u64,
     pub lyrics_display_pos: f32,
@@ -656,9 +659,12 @@ impl NimbusGpuiApp {
             jam_guest_loading_track_id: None,
             jam_guest_awaiting_ready_seek: None,
             jam_guest_failed_track_id: None,
+            jam_guest_retry_count: 0,
+            jam_guest_retry_at: None,
             jam_last_drift_check: Instant::now() - Duration::from_secs(10),
             jam_last_guest_toast_at: None,
             jam_last_host_local_track_id: None,
+            jam_host_expected_track: None,
             jam_last_host_applied_epoch: 0,
             lyrics_anim_track_id: 0,
             lyrics_display_pos: 0.0,
@@ -829,14 +835,85 @@ impl NimbusGpuiApp {
             self.last_jam_host_sync = Some((track.id, true, 0));
             self.last_jam_host_sync_at = Instant::now();
             self.jam_last_host_local_track_id = Some(track.id);
+            self.jam_host_expected_track = Some((track.id, Instant::now()));
         }
         let a = self.audio.clone();
         self.hub.start_track_radio(track, a);
     }
 
+    pub fn jam_guest_toggle_local_pause(&mut self) {
+        if !self.hub.jam_is_guest() {
+            return;
+        }
+        if !self.hub.jam_local_paused {
+            self.hub.jam_local_paused = true;
+            self.jam_guest_retry_at = None;
+            self.audio.jam_remote_pause();
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Info,
+                loc(
+                    "Locally paused · press Play to sync with Jam",
+                    "Пауза у вас · нажмите Play для синхронизации",
+                ),
+            );
+            return;
+        }
+
+        // Unpause & immediately resync with the room's authoritative live state.
+        self.hub.jam_local_paused = false;
+        self.jam_guest_failed_track_id = None;
+        self.jam_guest_retry_count = 0;
+        self.jam_guest_retry_at = None;
+        self.hub.jam_pending_hard_seek = true;
+        self.hub.jam_client.request_snapshot();
+
+        if let Some(room) = self.hub.jam_room.clone() {
+            self.hub.jam_pending_remote_sync = Some(room.clone());
+            let snap = self.audio.snapshot();
+            let target_ms = self.hub.jam_compute_target_pos_ms(&room);
+            if let Some(ref jt) = room.current_track {
+                let local_tid = snap.current_track.as_ref().map(|t| t.id);
+                if local_tid != Some(jt.id) {
+                    if self.jam_guest_loading_track_id != Some(jt.id) {
+                        self.jam_guest_loading_track_id = Some(jt.id);
+                        self.hub.resolve_jam_track(jt.id, jt.permalink_url.clone());
+                    }
+                    self.hub.push_toast_with_kind(
+                        rc_ui_core::hub::ToastKind::Info,
+                        loc("Syncing with Jam...", "Синхронизация с Jam..."),
+                    );
+                } else if snap.state != rc_audio::PlayState::Loading
+                    && snap.state != rc_audio::PlayState::Error
+                {
+                    let local_ms = (snap.position_secs.max(0.0) * 1000.0).round() as u64;
+                    if local_ms.abs_diff(target_ms) > rc_core::JAM_SEEK_HARD_THRESHOLD_MS {
+                        self.audio
+                            .jam_remote_seek_seconds(target_ms as f64 / 1000.0);
+                    }
+                    if room.is_playing {
+                        self.audio.jam_remote_play();
+                        self.hub.push_toast_with_kind(
+                            rc_ui_core::hub::ToastKind::Success,
+                            loc("Synced with Jam", "Синхронизировано с Jam"),
+                        );
+                    } else {
+                        self.audio.jam_remote_pause();
+                        self.hub.push_toast_with_kind(
+                            rc_ui_core::hub::ToastKind::Info,
+                            loc(
+                                "Synced · host is currently paused",
+                                "Синхронизировано · у хоста сейчас пауза",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub fn player_toggle_play_pause(&mut self) {
         if self.hub.jam_is_guest() {
-            self.notify_host_controls_only();
+            self.jam_guest_toggle_local_pause();
             return;
         }
         if self.hub.jam_is_host() {
@@ -866,19 +943,21 @@ impl NimbusGpuiApp {
                 .is_some_and(|r| !r.queue.is_empty());
             if has_room_queue {
                 // Server is authoritative: pop queue[0] and broadcast to all participants.
-                self.hub.jam_client.advance_queue();
                 if let Some(next_jt) = self
                     .hub
                     .jam_room
                     .as_ref()
                     .and_then(|r| r.queue.first().cloned())
                 {
-                    let next_stub = next_jt.to_stub_track();
-                    let next_tid = next_stub.id;
+                    let next_tid = next_jt.id;
                     self.last_jam_host_sync = Some((next_tid, true, 0));
                     self.last_jam_host_sync_at = Instant::now();
                     self.jam_last_host_local_track_id = Some(next_tid);
+                    self.jam_host_expected_track = Some((next_tid, Instant::now()));
+                    self.hub.jam_client.advance_queue();
                     self.hub.resolve_jam_track(next_tid, next_jt.permalink_url);
+                } else {
+                    self.hub.jam_client.advance_queue();
                 }
                 return;
             }
@@ -889,6 +968,7 @@ impl NimbusGpuiApp {
                 self.last_jam_host_sync = Some((tr.id, true, 0));
                 self.last_jam_host_sync_at = Instant::now();
                 self.jam_last_host_local_track_id = Some(tr.id);
+                self.jam_host_expected_track = Some((tr.id, Instant::now()));
                 self.hub.jam_client.play_track(jt, 0, true);
             }
             return;
@@ -914,6 +994,7 @@ impl NimbusGpuiApp {
                 self.last_jam_host_sync = Some((tr.id, true, 0));
                 self.last_jam_host_sync_at = Instant::now();
                 self.jam_last_host_local_track_id = Some(tr.id);
+                self.jam_host_expected_track = Some((tr.id, Instant::now()));
                 self.hub.jam_client.play_track(jt, 0, true);
             }
             return;
@@ -1019,6 +1100,7 @@ impl NimbusGpuiApp {
             self.last_jam_host_sync = Some((cur.id, true, 0));
             self.last_jam_host_sync_at = Instant::now();
             self.jam_last_host_local_track_id = Some(cur.id);
+            self.jam_host_expected_track = Some((cur.id, Instant::now()));
             self.hub
                 .jam_client
                 .play_track(rc_core::JamTrack::from_track(&cur), 0, true);
@@ -1059,6 +1141,7 @@ impl NimbusGpuiApp {
             self.last_jam_host_sync = Some((cur.id, true, ms));
             self.last_jam_host_sync_at = Instant::now();
             self.jam_last_host_local_track_id = Some(cur.id);
+            self.jam_host_expected_track = Some((cur.id, Instant::now()));
             self.hub
                 .jam_client
                 .play_track(rc_core::JamTrack::from_track(&cur), ms, true);
@@ -1161,6 +1244,7 @@ impl NimbusGpuiApp {
                     self.last_jam_host_sync = Some((tid, true, 0));
                     self.last_jam_host_sync_at = Instant::now();
                     self.jam_last_host_local_track_id = Some(tid);
+                    self.jam_host_expected_track = Some((tid, Instant::now()));
                     self.hub.resolve_jam_track(tid, target_jt.permalink_url);
                 }
             } else {
@@ -1208,8 +1292,11 @@ impl NimbusGpuiApp {
             self.jam_guest_loading_track_id = None;
             self.jam_guest_awaiting_ready_seek = None;
             self.jam_guest_failed_track_id = None;
+            self.jam_guest_retry_count = 0;
+            self.jam_guest_retry_at = None;
             self.last_jam_host_sync = None;
             self.jam_last_host_local_track_id = None;
+            self.jam_host_expected_track = None;
             self.jam_last_host_applied_epoch = 0;
             self.audio.set_jam_guest_locked(false);
         }
@@ -1321,34 +1408,45 @@ impl NimbusGpuiApp {
             match res {
                 Ok(track) => {
                     if let Some(ref room) = self.hub.jam_room {
-                        let still_matches = room
+                        let room_matches = room
                             .current_track
                             .as_ref()
                             .is_some_and(|jt| jt.id == req_tid);
-                        if still_matches || is_host {
-                            self.applying_remote_state = true;
-                            let target_ms = if is_guest {
-                                rc_core::compute_jam_sync_position_ms(
-                                    room,
-                                    rc_core::now_unix_ms(),
-                                    self.hub.jam_ping_ms.unwrap_or(0),
-                                    self.hub.jam_server_offset_ms,
-                                )
-                            } else {
-                                0
-                            };
-                            let should_play = if is_guest { room.is_playing } else { true };
-                            self.audio.set_discord_context_title(None);
-                            self.audio.load_track_for_jam(
-                                track,
-                                target_ms as f64 / 1000.0,
-                                should_play,
-                            );
-                            if is_guest {
-                                self.jam_guest_awaiting_ready_seek = Some(req_tid);
+                        if is_guest {
+                            // Ignore late resolves from superseded tracks or while locally paused.
+                            if room_matches && !self.hub.jam_local_paused {
+                                let local_tid = snap.current_track.as_ref().map(|t| t.id);
+                                let already_loaded = local_tid == Some(req_tid)
+                                    && snap.state != rc_audio::PlayState::Error;
+                                if !already_loaded {
+                                    self.applying_remote_state = true;
+                                    let target_ms = self.hub.jam_compute_target_pos_ms(room);
+                                    let should_play = room.is_playing;
+                                    self.audio.set_discord_context_title(None);
+                                    self.audio.load_track_for_jam(
+                                        track,
+                                        target_ms as f64 / 1000.0,
+                                        should_play,
+                                    );
+                                    self.jam_guest_awaiting_ready_seek = Some(req_tid);
+                                    self.applying_remote_state = false;
+                                }
                                 self.jam_guest_loading_track_id = None;
-                            } else {
-                                // Also mirror remaining server queue on host after jump/advance.
+                                self.jam_guest_failed_track_id = None;
+                                self.jam_guest_retry_count = 0;
+                                self.jam_guest_retry_at = None;
+                            } else if self.jam_guest_loading_track_id == Some(req_tid) {
+                                self.jam_guest_loading_track_id = None;
+                            }
+                        } else if is_host {
+                            // Ignore stale resolves if host already skipped to a different track.
+                            let expected_ok = self
+                                .jam_host_expected_track
+                                .is_none_or(|(exp_id, _)| exp_id == req_tid);
+                            if expected_ok && (room_matches || self.jam_host_expected_track.is_some()) {
+                                self.applying_remote_state = true;
+                                self.audio.set_discord_context_title(None);
+                                self.audio.load_track_for_jam(track, 0.0, true);
                                 let upcoming: Vec<rc_core::Track> = room
                                     .queue
                                     .iter()
@@ -1357,22 +1455,51 @@ impl NimbusGpuiApp {
                                 self.audio.replace_upcoming_queue(upcoming);
                                 self.jam_last_host_local_track_id = Some(req_tid);
                                 self.jam_last_host_applied_epoch = room.playback_epoch;
+                                self.applying_remote_state = false;
                             }
-                            self.applying_remote_state = false;
                         }
                     }
                 }
                 Err(err) => {
                     tracing::warn!(track_id = req_tid, error = %err, "failed to resolve jam track");
                     if is_guest {
-                        self.jam_guest_loading_track_id = None;
-                        self.jam_guest_awaiting_ready_seek = None;
-                        self.jam_guest_failed_track_id = Some(req_tid);
+                        let is_current = self
+                            .hub
+                            .jam_room
+                            .as_ref()
+                            .and_then(|r| r.current_track.as_ref().map(|t| t.id))
+                            == Some(req_tid);
+                        if is_current {
+                            self.jam_guest_loading_track_id = None;
+                            self.jam_guest_awaiting_ready_seek = None;
+                            self.jam_guest_failed_track_id = Some(req_tid);
+                            if self.jam_guest_retry_count < 3 && !self.hub.jam_local_paused {
+                                let shift = self.jam_guest_retry_count.min(2);
+                                let delay_ms = 1_500u64 << shift;
+                                self.jam_guest_retry_count =
+                                    self.jam_guest_retry_count.saturating_add(1);
+                                self.jam_guest_retry_at =
+                                    Some(Instant::now() + Duration::from_millis(delay_ms));
+                            } else {
+                                self.jam_guest_retry_at = None;
+                                self.hub.push_error_toast(format!(
+                                    "{}: {err}",
+                                    loc(
+                                        "Failed to load Jam track",
+                                        "Не удалось загрузить трек из Jam"
+                                    )
+                                ));
+                            }
+                        }
+                    } else {
+                        self.hub.push_error_toast(format!(
+                            "{}: {err}",
+                            loc(
+                                "Failed to load Jam track",
+                                "Не удалось загрузить трек из Jam"
+                            )
+                        ));
                     }
-                    self.hub.push_error_toast(format!(
-                        "{}: {err}",
-                        loc("Failed to load Jam track", "Не удалось загрузить трек из Jam")
-                    ));
                 }
             }
         }
@@ -1389,6 +1516,7 @@ impl NimbusGpuiApp {
             self.last_jam_host_sync = Some((wave_cur.id, true, 0));
             self.last_jam_host_sync_at = Instant::now();
             self.jam_last_host_local_track_id = Some(wave_cur.id);
+            self.jam_host_expected_track = Some((wave_cur.id, Instant::now()));
             self.hub
                 .jam_client
                 .play_track(rc_core::JamTrack::from_track(&wave_cur), 0, true);
@@ -1408,156 +1536,249 @@ impl NimbusGpuiApp {
         }
 
         // 5. Guest synchronization (Single Source of Truth + echo-loop guard + buffer-ready hard seek
-        //    + periodic 1.5s drift check with 700ms tolerance).
+        //    + zero-skew monotonic clock + buffering guard + local pause support + auto-retry).
         let pending_room = self.hub.jam_pending_remote_sync.take();
         if is_guest {
-            let need_hard_seek = self.hub.jam_pending_hard_seek;
-            if let Some(room) = pending_room.as_ref().or(self.hub.jam_room.as_ref()).cloned() {
-                let is_periodic_check =
-                    pending_room.is_none()
+            if self.hub.jam_local_paused {
+                // Respect guest's local pause: keep room state updated in background, never auto-resume.
+                if snap.state.is_active() {
+                    self.applying_remote_state = true;
+                    self.audio.jam_remote_pause();
+                    self.applying_remote_state = false;
+                }
+            } else {
+                let need_hard_seek = self.hub.jam_pending_hard_seek;
+                let clock_refine = self.hub.jam_needs_clock_refinement;
+                let retry_due = self
+                    .jam_guest_retry_at
+                    .is_some_and(|at| Instant::now() >= at);
+                if let Some(room) = pending_room.as_ref().or(self.hub.jam_room.as_ref()).cloned() {
+                    let is_periodic_check = pending_room.is_none()
                         && room.is_playing
                         && self.jam_last_drift_check.elapsed().as_millis() as u64
                             >= rc_core::JAM_DRIFT_CHECK_INTERVAL_MS;
 
-                if pending_room.is_some() || need_hard_seek || is_periodic_check || self.jam_guest_awaiting_ready_seek.is_some() {
-                    if is_periodic_check || pending_room.is_some() {
-                        self.jam_last_drift_check = Instant::now();
-                    }
+                    if pending_room.is_some()
+                        || need_hard_seek
+                        || clock_refine
+                        || retry_due
+                        || is_periodic_check
+                        || self.jam_guest_awaiting_ready_seek.is_some()
+                    {
+                        if is_periodic_check || pending_room.is_some() || clock_refine {
+                            self.jam_last_drift_check = Instant::now();
+                            self.hub.jam_needs_clock_refinement = false;
+                        }
 
-                    self.applying_remote_state = true;
-                    let target_ms = rc_core::compute_jam_sync_position_ms(
-                        &room,
-                        rc_core::now_unix_ms(),
-                        self.hub.jam_ping_ms.unwrap_or(0),
-                        self.hub.jam_server_offset_ms,
-                    );
+                        self.applying_remote_state = true;
+                        let target_ms = self.hub.jam_compute_target_pos_ms(&room);
 
-                    if let Some(ref jt) = room.current_track {
-                        let local_tid = snap.current_track.as_ref().map(|t| t.id);
-                        if local_tid != Some(jt.id) {
-                            // Need to load the new track from SoundCloud!
-                            let retry_allowed = self.jam_guest_failed_track_id != Some(jt.id) || need_hard_seek;
-                            if self.jam_guest_loading_track_id != Some(jt.id) && retry_allowed {
-                                self.jam_guest_loading_track_id = Some(jt.id);
-                                self.jam_guest_failed_track_id = None;
-                                self.hub.resolve_jam_track(jt.id, jt.permalink_url.clone());
-                            }
-                            self.hub.jam_pending_hard_seek = false;
-                        } else if snap.state == rc_audio::PlayState::Error {
-                            if self.jam_guest_failed_track_id != Some(jt.id) {
-                                self.jam_guest_failed_track_id = Some(jt.id);
-                                self.jam_guest_awaiting_ready_seek = None;
-                                tracing::warn!(track_id = jt.id, "jam guest audio playback error");
-                                self.hub.push_error_toast(loc(
-                                    "Could not play current Jam track",
-                                    "Не удалось воспроизвести текущий трек Jam",
-                                ));
-                            }
-                            self.hub.jam_pending_hard_seek = false;
-                        } else if snap.state != rc_audio::PlayState::Loading
-                            && snap.duration_secs > 0.1
-                        {
-                            // Audio buffer is ready — safe to seek and enforce play/pause!
-                            let local_ms = (snap.position_secs.max(0.0) * 1000.0).round() as u64;
-                            let just_loaded = self.jam_guest_awaiting_ready_seek.take() == Some(jt.id);
-
-                            if just_loaded || need_hard_seek {
+                        if let Some(ref jt) = room.current_track {
+                            let local_tid = snap.current_track.as_ref().map(|t| t.id);
+                            if local_tid != Some(jt.id) {
+                                // Track changed on host — reset retry budget for a new track ID.
+                                if self.jam_guest_failed_track_id != Some(jt.id) {
+                                    self.jam_guest_retry_count = 0;
+                                    self.jam_guest_retry_at = None;
+                                }
+                                let retry_allowed = self.jam_guest_failed_track_id != Some(jt.id)
+                                    || need_hard_seek
+                                    || retry_due;
+                                if self.jam_guest_loading_track_id != Some(jt.id) && retry_allowed {
+                                    self.jam_guest_loading_track_id = Some(jt.id);
+                                    self.jam_guest_retry_at = None;
+                                    self.hub.resolve_jam_track(jt.id, jt.permalink_url.clone());
+                                }
                                 self.hub.jam_pending_hard_seek = false;
-                                if local_ms.abs_diff(target_ms) > 150 {
-                                    self.audio.jam_remote_seek_seconds(target_ms as f64 / 1000.0);
+                            } else if snap.state == rc_audio::PlayState::Error {
+                                if self.jam_guest_failed_track_id != Some(jt.id) {
+                                    self.jam_guest_failed_track_id = Some(jt.id);
+                                    self.jam_guest_awaiting_ready_seek = None;
+                                    if self.jam_guest_retry_count < 3 {
+                                        let shift = self.jam_guest_retry_count.min(2);
+                                        let delay_ms = 1_500u64 << shift;
+                                        self.jam_guest_retry_count =
+                                            self.jam_guest_retry_count.saturating_add(1);
+                                        self.jam_guest_retry_at = Some(
+                                            Instant::now() + Duration::from_millis(delay_ms),
+                                        );
+                                    } else {
+                                        self.jam_guest_retry_at = None;
+                                        tracing::warn!(
+                                            track_id = jt.id,
+                                            "jam guest audio playback error"
+                                        );
+                                        self.hub.push_error_toast(loc(
+                                            "Could not play current Jam track",
+                                            "Не удалось воспроизвести текущий трек Jam",
+                                        ));
+                                    }
+                                } else if retry_due || need_hard_seek {
+                                    self.jam_guest_retry_at = None;
+                                    self.jam_guest_loading_track_id = Some(jt.id);
+                                    self.hub.resolve_jam_track(jt.id, jt.permalink_url.clone());
                                 }
-                            } else if room.is_playing && rc_core::should_seek_jam(local_ms, target_ms) {
-                                self.audio.jam_remote_seek_seconds(target_ms as f64 / 1000.0);
-                            }
+                                self.hub.jam_pending_hard_seek = false;
+                            } else if snap.state == rc_audio::PlayState::Loading {
+                                // While loading, keep intended play/pause state synchronized so we
+                                // never blast audio if the host paused mid-load, or stay stuck paused
+                                // if the host resumed mid-load.
+                                if room.is_playing {
+                                    // `play_inner` flips Paused -> Loading safely when load is active.
+                                    // Keep `jam_pending_hard_seek` / `jam_guest_awaiting_ready_seek` set!
+                                } else {
+                                    self.audio.jam_remote_pause();
+                                }
+                            } else {
+                                // Buffer is installed (Playing / Buffering / Seeking / Paused / Finished).
+                                let local_ms = (snap.position_secs.max(0.0) * 1000.0).round() as u64;
+                                let dur_ms = (snap.duration_secs.max(0.0) * 1000.0).round() as u64;
+                                let just_loaded =
+                                    self.jam_guest_awaiting_ready_seek.take() == Some(jt.id);
+                                let is_stalling = matches!(
+                                    snap.state,
+                                    rc_audio::PlayState::Buffering | rc_audio::PlayState::Seeking
+                                );
 
-                            let local_active = snap.state.is_active();
-                            let dur_ms = (snap.duration_secs.max(0.0) * 1000.0).round() as u64;
-                            if room.is_playing && !local_active {
-                                if target_ms.saturating_add(500) < dur_ms || snap.state != rc_audio::PlayState::Finished {
-                                    self.audio.jam_remote_play();
+                                // Only seek when not actively stalling/seeking (unless it's a fresh
+                                // hard seek from host seek/unpause/reconnect or just_loaded).
+                                if just_loaded || need_hard_seek {
+                                    self.hub.jam_pending_hard_seek = false;
+                                    if local_ms.abs_diff(target_ms)
+                                        > rc_core::JAM_SEEK_HARD_THRESHOLD_MS
+                                    {
+                                        self.audio
+                                            .jam_remote_seek_seconds(target_ms as f64 / 1000.0);
+                                    }
+                                } else if room.is_playing
+                                    && !is_stalling
+                                    && rc_core::should_seek_jam(local_ms, target_ms)
+                                {
+                                    self.audio
+                                        .jam_remote_seek_seconds(target_ms as f64 / 1000.0);
                                 }
-                            } else if !room.is_playing && local_active {
+
+                                let local_active = snap.state.is_active();
+                                if room.is_playing && !local_active {
+                                    if dur_ms <= 100
+                                        || target_ms.saturating_add(500) < dur_ms
+                                        || snap.state != rc_audio::PlayState::Finished
+                                    {
+                                        self.audio.jam_remote_play();
+                                    }
+                                } else if !room.is_playing && local_active {
+                                    self.audio.jam_remote_pause();
+                                }
+                            }
+                        } else {
+                            self.hub.jam_pending_hard_seek = false;
+                            self.jam_guest_loading_track_id = None;
+                            self.jam_guest_awaiting_ready_seek = None;
+                            self.jam_guest_retry_at = None;
+                            if snap.state.is_active() {
                                 self.audio.jam_remote_pause();
                             }
                         }
-                        // If still PlayState::Loading, keep `jam_pending_hard_seek` and `jam_guest_awaiting_ready_seek`
-                        // set so the moment buffer becomes ready we jump right to the live target!
-                    } else {
-                        self.hub.jam_pending_hard_seek = false;
-                        self.jam_guest_loading_track_id = None;
-                        self.jam_guest_awaiting_ready_seek = None;
-                        if snap.state.is_active() {
-                            self.audio.jam_remote_pause();
-                        }
-                    }
 
-                    self.applying_remote_state = false;
+                        self.applying_remote_state = false;
+                    }
                 }
             }
         } else {
             self.jam_guest_loading_track_id = None;
             self.jam_guest_awaiting_ready_seek = None;
             self.jam_guest_failed_track_id = None;
+            self.jam_guest_retry_count = 0;
+            self.jam_guest_retry_at = None;
         }
 
         // 6. Outbound Jam Host synchronization (ONLY host sends auto-advance / keepalive sync).
         if is_host && !self.applying_remote_state {
             let cur_tid = snap.current_track.as_ref().map(|t| t.id).unwrap_or(0);
             let is_playing = snap.state.is_active();
+            let is_transitioning_state = matches!(
+                snap.state,
+                rc_audio::PlayState::Loading | rc_audio::PlayState::Seeking
+            );
             let pos_ms = (snap.position_secs.max(0.0) * 1000.0).round() as u64;
 
-            // Detect natural track advance on host (e.g. EOF moved host to room.queue[0]).
-            if cur_tid != 0 && self.jam_last_host_local_track_id != Some(cur_tid) {
-                let first_room_q_id = self
-                    .hub
-                    .jam_room
-                    .as_ref()
-                    .and_then(|r| r.queue.first().map(|t| t.id));
-                let server_cur_id = self
-                    .hub
-                    .jam_room
-                    .as_ref()
-                    .and_then(|r| r.current_track.as_ref().map(|t| t.id));
-                if self.jam_last_host_local_track_id.is_some() && server_cur_id != Some(cur_tid) {
-                    if first_room_q_id == Some(cur_tid) {
-                        self.hub.jam_client.advance_queue();
-                    } else if let Some(ref tr) = snap.current_track {
-                        self.hub.jam_client.play_track(
-                            rc_core::JamTrack::from_track(tr),
-                            pos_ms,
-                            is_playing,
-                        );
-                    }
-                    self.last_jam_host_sync = Some((cur_tid, is_playing, pos_ms));
-                    self.last_jam_host_sync_at = Instant::now();
+            // Clear expected-track guard once audio catches up or after 4s timeout.
+            let waiting_for_expected_track = if let Some((exp_tid, started_at)) =
+                self.jam_host_expected_track
+            {
+                if cur_tid == exp_tid || started_at.elapsed() >= Duration::from_secs(4) {
+                    self.jam_host_expected_track = None;
+                    false
+                } else {
+                    true
                 }
-                self.jam_last_host_local_track_id = Some(cur_tid);
-            }
-
-            let should_sync = match self.last_jam_host_sync {
-                None => true,
-                Some((prev_tid, prev_playing, prev_pos_ms)) => {
-                    let elapsed_ms = self.last_jam_host_sync_at.elapsed().as_millis() as u64;
-                    let expected_pos = if prev_playing {
-                        prev_pos_ms.saturating_add(elapsed_ms)
-                    } else {
-                        prev_pos_ms
-                    };
-                    prev_tid != cur_tid
-                        || prev_playing != is_playing
-                        || pos_ms.abs_diff(expected_pos) > 1_200
-                        || (is_playing && elapsed_ms >= 5_000)
-                }
+            } else {
+                false
             };
-            if should_sync {
-                self.last_jam_host_sync = Some((cur_tid, is_playing, pos_ms));
-                self.last_jam_host_sync_at = Instant::now();
-                let jt = snap.current_track.as_ref().map(rc_core::JamTrack::from_track);
-                self.hub.jam_client.sync_room(jt, is_playing, pos_ms);
+
+            if !waiting_for_expected_track {
+                // Detect natural track advance on host (e.g. EOF moved host to room.queue[0]).
+                if cur_tid != 0 && self.jam_last_host_local_track_id != Some(cur_tid) {
+                    let first_room_q_id = self
+                        .hub
+                        .jam_room
+                        .as_ref()
+                        .and_then(|r| r.queue.first().map(|t| t.id));
+                    let server_cur_id = self
+                        .hub
+                        .jam_room
+                        .as_ref()
+                        .and_then(|r| r.current_track.as_ref().map(|t| t.id));
+                    if self.jam_last_host_local_track_id.is_some() && server_cur_id != Some(cur_tid)
+                    {
+                        if first_room_q_id == Some(cur_tid) {
+                            self.hub.jam_client.advance_queue();
+                        } else if let Some(ref tr) = snap.current_track {
+                            self.hub.jam_client.play_track(
+                                rc_core::JamTrack::from_track(tr),
+                                pos_ms,
+                                is_playing,
+                            );
+                        }
+                        self.last_jam_host_sync = Some((cur_tid, is_playing, pos_ms));
+                        self.last_jam_host_sync_at = Instant::now();
+                    }
+                    self.jam_last_host_local_track_id = Some(cur_tid);
+                }
+
+                // Do not emit periodic drift syncs while Loading/Seeking with a transient position.
+                let allow_sync = !is_transitioning_state
+                    || self
+                        .last_jam_host_sync
+                        .is_none_or(|(prev_tid, _, _)| prev_tid != cur_tid);
+                if allow_sync {
+                    let should_sync = match self.last_jam_host_sync {
+                        None => true,
+                        Some((prev_tid, prev_playing, prev_pos_ms)) => {
+                            let elapsed_ms = self.last_jam_host_sync_at.elapsed().as_millis() as u64;
+                            let expected_pos = if prev_playing {
+                                prev_pos_ms.saturating_add(elapsed_ms)
+                            } else {
+                                prev_pos_ms
+                            };
+                            prev_tid != cur_tid
+                                || prev_playing != is_playing
+                                || pos_ms.abs_diff(expected_pos) > 1_000
+                                || (is_playing && elapsed_ms >= 4_000)
+                        }
+                    };
+                    if should_sync && !(cur_tid == 0 && self.jam_host_expected_track.is_some()) {
+                        self.last_jam_host_sync = Some((cur_tid, is_playing, pos_ms));
+                        self.last_jam_host_sync_at = Instant::now();
+                        let jt = snap.current_track.as_ref().map(rc_core::JamTrack::from_track);
+                        self.hub.jam_client.sync_room(jt, is_playing, pos_ms);
+                    }
+                }
             }
         } else {
             self.last_jam_host_sync = None;
             self.jam_last_host_local_track_id = None;
+            self.jam_host_expected_track = None;
         }
 
         // 7. Outbound Live Friends Presence updates.
@@ -2558,7 +2779,14 @@ impl NimbusGpuiApp {
         let commands = self.island_state.lock().drain_commands();
         for cmd in commands {
             match cmd {
-                IslandCommand::Prev | IslandCommand::TogglePlayPause | IslandCommand::Next => {
+                IslandCommand::TogglePlayPause => {
+                    if self.hub.jam_is_guest() {
+                        // Island thread skips direct toggle when guest-locked; handle local pause here.
+                        self.jam_guest_toggle_local_pause();
+                    }
+                    cx.notify();
+                }
+                IslandCommand::Prev | IslandCommand::Next => {
                     // Already executed directly on the island thread; avoid double-firing.
                     cx.notify();
                 }
@@ -3680,9 +3908,19 @@ impl NimbusGpuiApp {
         }
     }
 
-    pub fn current_monitor_hz(&mut self, hwnd: isize) -> u32 {
+    pub fn current_monitor_hz(&mut self, hwnd: isize, window: &Window, cx: &gpui::App) -> u32 {
         if self.last_monitor_hz_check.elapsed() >= Duration::from_secs(2) {
-            self.cached_monitor_hz = rc_ui_core::win_sys::monitor_refresh_hz(hwnd).clamp(30, 360);
+            let from_gpui = window.refresh_interval(cx).and_then(|d| {
+                let s = d.as_secs_f64();
+                if s > 0.001 && s < 0.1 {
+                    Some((1.0 / s).round() as u32)
+                } else {
+                    None
+                }
+            });
+            self.cached_monitor_hz = from_gpui
+                .unwrap_or_else(|| rc_ui_core::win_sys::monitor_refresh_hz(hwnd))
+                .clamp(30, 360);
             self.last_monitor_hz_check = Instant::now();
         }
         self.cached_monitor_hz
@@ -3816,11 +4054,21 @@ impl gpui::Render for NimbusGpuiApp {
             self.pending_resume_dt_reset = true;
             self.ambient_was_playing = false;
             self.frame_dt_s = 0.0;
-            self.cancel_frame_ticker();
             crate::views::shell::pause_ambient_canvas();
             self.drain_tray_and_ipc(window, cx);
             self.process_global_hotkey_likes(cx);
             self.sync_background_flags();
+            // Keep Jam networking, track switching, and drift sync alive even while minimized/hidden!
+            let _ = self.hub.poll();
+            self.audio.poll_events();
+            let snap = self.audio.snapshot();
+            self.sync_jam_and_presence(&snap);
+            if self.hub.jam_room.is_some() {
+                let monitor_hz = self.current_monitor_hz(hwnd, window, cx);
+                self.schedule_frame_ticker(FramePacing::AfterMs(300), false, monitor_hz, window, cx);
+            } else {
+                self.cancel_frame_ticker();
+            }
             return div().into_any_element();
         }
         let dt_ms = self.last_frame_instant.elapsed().as_secs_f32() * 1000.0;
@@ -3939,7 +4187,7 @@ impl gpui::Render for NimbusGpuiApp {
         };
         self.frame_dt_s = dt_s;
 
-        let monitor_hz = self.current_monitor_hz(hwnd);
+        let monitor_hz = self.current_monitor_hz(hwnd, window, cx);
         let scrolling_active =
             self.smooth_scroll.step_with_hz(dt_s, monitor_hz, anim_on) || self.smooth_scroll.is_active();
         let mut springs_active = false;
@@ -4892,7 +5140,7 @@ impl gpui::Render for NimbusGpuiApp {
         } else {
             0.0
         };
-        gpui_renderer_d3d11::set_nimbus_shader_state(gpui_renderer_d3d11::NimbusShaderState {
+        crate::shader_bridge::set_nimbus_shader_state(crate::shader_bridge::NimbusShaderState {
             enabled: !pal.is_legacy && !self.safe_mode && !gm_active,
             is_light: pal.is_light,
             time_secs: t_shader,
@@ -4929,8 +5177,8 @@ impl gpui::Render for NimbusGpuiApp {
             glass_dispersion: if is_lite || gm_active { 0.0 } else { 0.36 },
         });
         // Reset cover UV & recap shader state before `render()` paints the active frame.
-        gpui_renderer_d3d11::set_nimbus_cover_uv_state(Default::default());
-        gpui_renderer_d3d11::set_nimbus_recap_state(Default::default());
+        crate::shader_bridge::set_nimbus_cover_uv_state(Default::default());
+        crate::shader_bridge::set_nimbus_recap_state(Default::default());
         let lava_pal = crate::views::pages::home::step_lava_palette(
             dt_s,
             self.wave_filter.mood,
@@ -4939,7 +5187,7 @@ impl gpui::Render for NimbusGpuiApp {
             anim_on && !gm_active && !win_minimized && win_focused,
             snap_cover_palette,
         );
-        gpui_renderer_d3d11::set_nimbus_lava_state(gpui_renderer_d3d11::NimbusLavaState {
+        crate::shader_bridge::set_nimbus_lava_state(crate::shader_bridge::NimbusLavaState {
             enabled: !pal.is_legacy && !self.safe_mode && !gm_active && !is_lite,
             is_light: pal.is_light,
             time_secs: self.lava_time_s as f32,
@@ -4977,7 +5225,13 @@ impl gpui::Render for NimbusGpuiApp {
                 lite: is_lite,
                 has_pending_work: has_more_hub || has_more_img || img_m.in_flight > 0,
             });
-            if (season_anim_active || lava_anim_active) && !high_hz {
+            let in_jam = self.hub.jam_room.is_some();
+            if in_jam && !high_hz {
+                match base {
+                    FramePacing::Immediate => FramePacing::Immediate,
+                    FramePacing::AfterMs(ms) => FramePacing::AfterMs(ms.min(250)),
+                }
+            } else if (season_anim_active || lava_anim_active) && !high_hz {
                 let target_ms = if is_lite { 66 } else { 33 };
                 match base {
                     FramePacing::Immediate => FramePacing::Immediate,
@@ -5116,7 +5370,10 @@ impl gpui::Render for NimbusGpuiApp {
         };
 
         let overlay_els = overlays::render_overlays(self, &snap, &pal, cx);
-        let root_bg = if !pal.is_legacy && !self.safe_mode {
+        // Only Windows D3D11 renders a custom HLSL backdrop shader behind a transparent root;
+        // on Linux/WGPU keep the root surface painted with `pal.bg` so compositors never show
+        // a transparent blurred hole through the window.
+        let root_bg = if cfg!(target_os = "windows") && !pal.is_legacy && !self.safe_mode {
             rgba_u8(0, 0, 0, 0)
         } else {
             pal.bg

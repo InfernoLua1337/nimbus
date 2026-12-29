@@ -24,5 +24,7 @@ symphonia-opus = "0.1.1"
 cpal.workspace = true
 rustfft.workspace = true
 url.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
 windows.workspace = true

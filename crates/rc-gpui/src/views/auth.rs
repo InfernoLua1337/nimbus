@@ -757,6 +757,30 @@ pub fn render_auth_screen(
     }
 
     // Quiet atmospheric depth behind the centered monolith (soft ambient halo + concentric hairline ring)
+    let auth_bg: gpui::Background = if cfg!(target_os = "windows") && !pal.is_legacy {
+        rgba_u8(0, 0, 0, 0).into()
+    } else if pal.is_legacy {
+        pal.bg.into()
+    } else {
+        let top = rc_ui_core::theme::adaptive_tint_rgb(
+            if pal.is_light { 244 } else { 22 },
+            acc,
+            if pal.is_light { 0.14 } else { 0.18 },
+            None,
+        );
+        let bot = rc_ui_core::theme::adaptive_tint_rgb(
+            if pal.is_light { 230 } else { 11 },
+            acc,
+            if pal.is_light { 0.10 } else { 0.10 },
+            None,
+        );
+        let a = (pal.bg.a * 255.0).round().clamp(0.0, 255.0) as u8;
+        linear_gradient(
+            155.0,
+            linear_color_stop(rgba_u8(top[0], top[1], top[2], a), 0.0),
+            linear_color_stop(rgba_u8(bot[0], bot[1], bot[2], a), 1.0),
+        )
+    };
     div()
         .relative()
         .size_full()
@@ -765,11 +789,7 @@ pub fn render_auth_screen(
         .items_center()
         .justify_center()
         .px(px(20.0))
-        .bg(if pal.is_legacy {
-            pal.bg
-        } else {
-            rgba_u8(0, 0, 0, 0)
-        })
+        .bg(auth_bg)
         .child(
             div()
                 .absolute()

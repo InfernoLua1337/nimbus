@@ -1,0 +1,63 @@
+name: Build Linux
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            build-essential \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev
+
+      - name: Check workspace
+        run: cargo check --workspace
+
+      - name: Run unit tests
+        run: cargo test -p rc-net -p rc-core -p rc-audio -p rc-ui-core --lib
+
+      - name: Build release binary
+        run: cargo build --profile dist -p rc-app --bin nimbus
+
+      - name: Package tarball
+        run: |
+          mkdir -p pkg/nimbus-linux-x86_64
+          cp target/dist/nimbus pkg/nimbus-linux-x86_64/nimbus
+          chmod +x pkg/nimbus-linux-x86_64/nimbus
+          cp packaging/linux/nimbus.desktop pkg/nimbus-linux-x86_64/nimbus.desktop
+          cp crates/rc-app/assets/logo_hd.png pkg/nimbus-linux-x86_64/nimbus.png
+          tar -C pkg -czf Nimbus-Linux-x86_64.tar.gz nimbus-linux-x86_64
+          sha256sum Nimbus-Linux-x86_64.tar.gz > Nimbus-Linux-x86_64.tar.gz.sha256
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimbus-linux-x86_64
+          path: |
+            Nimbus-Linux-x86_64.tar.gz
+            Nimbus-Linux-x86_64.tar.gz.sha256

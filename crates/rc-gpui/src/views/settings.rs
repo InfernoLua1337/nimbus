@@ -3448,7 +3448,8 @@ pub fn render_settings(
             .gap(px(14.0))
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(52.0)).y);
-                this.smooth_scroll.push_wheel_y("settings_scroll", dy, None);
+                this.smooth_scroll
+                    .push_scroll_y("settings_scroll", dy, ev.delta.precise(), None);
                 cx.stop_propagation();
                 cx.notify();
             }))

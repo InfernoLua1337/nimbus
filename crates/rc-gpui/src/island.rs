@@ -362,6 +362,27 @@ pub fn set_island_sync_callback(cb: IslandSyncCallback) {
     wake_island_thread();
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn clone_island_cover_callback() -> Option<IslandCoverCallback> {
+    COVER_CALLBACK.lock().clone()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clone_island_sync_callback() -> Option<IslandSyncCallback> {
+    SYNC_CALLBACK.lock().clone()
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_WAKE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_wake_notify() -> Arc<tokio::sync::Notify> {
+    LINUX_WAKE_NOTIFY
+        .get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+        .clone()
+}
+
 #[cfg(target_os = "windows")]
 mod wake {
     use std::sync::OnceLock;
@@ -409,6 +430,10 @@ mod wake {
 pub fn wake_island_thread() {
     #[cfg(target_os = "windows")]
     wake::signal();
+    #[cfg(target_os = "linux")]
+    if let Some(n) = LINUX_WAKE_NOTIFY.get() {
+        n.notify_one();
+    }
 }
 
 /// Pure live audio sample extracted from `AudioEngine::snapshot()` on every island tick.
@@ -2480,8 +2505,8 @@ mod win_impl {
                             IslandHit::PlayPause => {
                                 if !audio.is_jam_guest_locked() {
                                     audio.toggle_play_pause();
-                                    state.lock().push_command(IslandCommand::TogglePlayPause);
                                 }
+                                state.lock().push_command(IslandCommand::TogglePlayPause);
                             }
                             IslandHit::Next => {
                                 if !audio.is_jam_guest_locked() {

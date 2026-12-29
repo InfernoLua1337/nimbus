@@ -2597,7 +2597,12 @@ pub fn reveal_in_explorer(path: &Path) {
         cmd.arg(format!("/select,{}", path.display()));
         let _ = cmd.spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = path;
 }
 

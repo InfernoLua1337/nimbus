@@ -358,24 +358,25 @@ pub fn render_library(
                 }
 
                 let max_h_hint = (total_h - est_h * 0.65).max(0.0);
-                let mut container = div()
-                    .id("likes_grid_scroll")
-                    .size_full()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .track_scroll(&grid_h)
-                    .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-                        let dy = f32::from(ev.delta.pixel_delta(px(56.0)).y);
-                        this.smooth_scroll
-                            .push_wheel_y("likes_grid_scroll", dy, Some(max_h_hint));
-                        cx.notify();
-                    }))
+                let inner_scroll = div()
+                    .w_full()
                     .flex()
                     .flex_col()
+                    .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dy = f32::from(ev.delta.pixel_delta(px(56.0)).y);
+                        this.smooth_scroll.push_scroll_y(
+                            "likes_grid_scroll",
+                            dy,
+                            ev.delta.precise(),
+                            Some(max_h_hint),
+                        );
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .child(rows_col);
+                let mut inner_scroll = inner_scroll;
                 if app.hub.likes_next_href.is_some() {
-                    container = container.child(
+                    inner_scroll = inner_scroll.child(
                         div().flex().justify_center().pb(px(116.0)).child(
                             action_pill(
                                 "likes_more",
@@ -391,7 +392,15 @@ pub fn render_library(
                         ),
                     );
                 }
-                container.into_any_element()
+                div()
+                    .id("likes_grid_scroll")
+                    .size_full()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&grid_h)
+                    .child(inner_scroll)
+                    .into_any_element()
             } else {
                 let mut col = div().size_full().flex().flex_col().gap(px(8.0));
                 col = col.child(

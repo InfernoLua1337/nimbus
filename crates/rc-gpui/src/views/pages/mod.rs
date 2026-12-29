@@ -531,7 +531,8 @@ pub fn render_virtualized_track_list_styled(
     let max_scroll_hint = (total_scroll_h - est_view_h * 0.65).max(0.0);
     inner = inner.on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
         let dy = f32::from(ev.delta.pixel_delta(px(52.0)).y);
-        this.smooth_scroll.push_wheel_y(id, dy, Some(max_scroll_hint));
+        this.smooth_scroll
+            .push_scroll_y(id, dy, ev.delta.precise(), Some(max_scroll_hint));
         cx.stop_propagation();
         cx.notify();
     }));

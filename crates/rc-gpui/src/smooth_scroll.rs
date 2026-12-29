@@ -182,43 +182,102 @@ impl SmoothScrollBank {
         });
     }
 
-    pub fn push_wheel_y(
+    /// Handles vertical scroll input from both discrete mouse wheels and precise trackpads.
+    /// - `precise == true` (Wayland touchpad / smooth high-res wheel): tracks fingers 1:1 with
+    ///   zero spring lag and zero amplification.
+    /// - `precise == false` (discrete wheel clicks): applies smooth exponential ease-out momentum.
+    pub fn push_scroll_y(
         &mut self,
         key: impl Into<ScrollKey>,
         delta_px: f32,
+        precise: bool,
         max_y_hint: Option<f32>,
     ) {
         if delta_px.abs() < 0.01 {
             return;
         }
         let entry = self.axes.entry(key.into()).or_default();
-        if !entry.active_y {
-            let cur = f32::from(entry.handle.offset().y);
-            entry.current_y = cur;
-            entry.target_y = cur;
-            entry.just_started_y = true;
-        }
         let max_neg = if let Some(h) = max_y_hint {
             -h.max(0.0)
         } else {
             let m = f32::from(entry.handle.max_offset().y);
             if m > 0.5 { -m } else { -160_000.0 }
         };
-        let next = (entry.target_y + delta_px * 1.2).clamp(max_neg, 0.0);
+        if precise {
+            let base = if entry.active_y {
+                entry.current_y
+            } else {
+                f32::from(entry.handle.offset().y)
+            };
+            let next = (base + delta_px).clamp(max_neg, 0.0);
+            entry.current_y = next;
+            entry.target_y = next;
+            entry.active_y = false;
+            entry.just_started_y = false;
+            let cur = entry.handle.offset();
+            entry.handle.set_offset(Point {
+                x: cur.x,
+                y: px(next),
+            });
+            return;
+        }
+        if !entry.active_y {
+            let cur = f32::from(entry.handle.offset().y);
+            entry.current_y = cur;
+            entry.target_y = cur;
+            entry.just_started_y = true;
+        }
+        // Wayland discrete wheel emits SCROLL_LINES=3.0 (~156px at 52px/line); keep step balanced.
+        let gain = if cfg!(target_os = "linux") { 0.72 } else { 1.2 };
+        let next = (entry.target_y + delta_px * gain).clamp(max_neg, 0.0);
         if (next - entry.current_y).abs() > 0.45 {
             entry.target_y = next;
             entry.active_y = true;
         }
     }
 
-    /// Applies wheel/trackpad horizontal scroll with mild momentum gain (`1.15x`).
-    pub fn push_wheel_x(
+    pub fn push_wheel_y(
         &mut self,
         key: impl Into<ScrollKey>,
         delta_px: f32,
+        max_y_hint: Option<f32>,
+    ) {
+        self.push_scroll_y(key, delta_px, false, max_y_hint);
+    }
+
+    /// Handles horizontal scroll input from both discrete mouse wheels and precise trackpads.
+    pub fn push_scroll_x(
+        &mut self,
+        key: impl Into<ScrollKey>,
+        delta_px: f32,
+        precise: bool,
         max_x_hint: Option<f32>,
     ) {
-        self.push_step_x(key, delta_px * 1.15, max_x_hint);
+        if delta_px.abs() < 0.01 {
+            return;
+        }
+        if precise {
+            let entry = self.axes.entry(key.into()).or_default();
+            let max_x = max_x_hint.unwrap_or_else(|| f32::from(entry.handle.max_offset().x));
+            let max_neg = if max_x > 0.5 { -max_x } else { -160_000.0 };
+            let base = if entry.horiz.is_active() {
+                entry.horiz.current_x
+            } else {
+                f32::from(entry.handle.offset().x)
+            };
+            let next = (base + delta_px).clamp(max_neg, 0.0);
+            entry.horiz.current_x = next;
+            entry.horiz.target_x = next;
+            entry.horiz.active = false;
+            let cur = entry.handle.offset();
+            entry.handle.set_offset(Point {
+                x: px(next),
+                y: cur.y,
+            });
+            return;
+        }
+        let gain = if cfg!(target_os = "linux") { 0.78 } else { 1.15 };
+        self.push_step_x(key, delta_px * gain, max_x_hint);
     }
 
     /// Applies an exact logical-pixel horizontal step (e.g. `< >` shelf arrows) with smooth ease-out.
@@ -352,5 +411,16 @@ mod tests {
         let snapped = h.step(1.0 / 60.0, 500.0, false).expect("instant when anim off");
         assert_eq!(snapped, -500.0);
         assert!(!h.is_active());
+    }
+
+    #[test]
+    fn precise_scroll_tracks_one_to_one_without_momentum_lag() {
+        let mut bank = SmoothScrollBank::default();
+        bank.push_scroll_y("test_scroll", -42.5, true, Some(500.0));
+        assert!(!bank.is_active());
+        assert_eq!(bank.current_y("test_scroll"), -42.5);
+        bank.push_scroll_y("test_scroll", -1000.0, true, Some(500.0));
+        assert_eq!(bank.current_y("test_scroll"), -500.0);
+        assert!(!bank.is_active());
     }
 }

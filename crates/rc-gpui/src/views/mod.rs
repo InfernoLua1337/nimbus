@@ -1318,8 +1318,12 @@ where
                     }
                     let scroll_d = if dx.abs() > 0.5 { dx } else { dy };
                     if scroll_d.abs() > 0.01 {
-                        this.smooth_scroll
-                            .push_wheel_x(scroll_key, scroll_d, Some(max_x));
+                        this.smooth_scroll.push_scroll_x(
+                            scroll_key,
+                            scroll_d,
+                            ev.delta.precise(),
+                            Some(max_x),
+                        );
                         cx.stop_propagation();
                         cx.notify();
                     }

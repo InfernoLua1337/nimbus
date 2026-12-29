@@ -347,11 +347,11 @@ pub fn on_leave_recap(app: &mut NimbusGpuiApp) {
     if !was_in {
         return;
     }
-    gpui_renderer_d3d11::set_nimbus_cover_uv_state(
-        gpui_renderer_d3d11::NimbusCoverUvState::default(),
+    crate::shader_bridge::set_nimbus_cover_uv_state(
+        crate::shader_bridge::NimbusCoverUvState::default(),
     );
-    gpui_renderer_d3d11::set_nimbus_recap_state(
-        gpui_renderer_d3d11::NimbusRecapState::default(),
+    crate::shader_bridge::set_nimbus_recap_state(
+        crate::shader_bridge::NimbusRecapState::default(),
     );
     if let Some(vol) = saved_vol {
         app.audio.set_volume(vol);
@@ -969,8 +969,8 @@ fn render_clipped_uv_cover(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     // Disable dynamic UV zoom/shake so artwork stays rock-solid & crisp!
-                    gpui_renderer_d3d11::set_nimbus_cover_uv_state(
-                        gpui_renderer_d3d11::NimbusCoverUvState::default(),
+                    crate::shader_bridge::set_nimbus_cover_uv_state(
+                        crate::shader_bridge::NimbusCoverUvState::default(),
                     );
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let _ = window.paint_image(
@@ -1012,7 +1012,7 @@ fn render_recap_shader_backdrop(
     th: SlideTheme,
     shader_enabled: bool,
 ) -> AnyElement {
-    gpui_renderer_d3d11::set_nimbus_recap_state(gpui_renderer_d3d11::NimbusRecapState {
+    crate::shader_bridge::set_nimbus_recap_state(crate::shader_bridge::NimbusRecapState {
         enabled: shader_enabled,
         bg_a: rgb_norm(th.bg_a),
         bg_b: rgb_norm(th.bg_b),
@@ -1438,8 +1438,8 @@ pub fn render_stats(
     }
 
     // Always keep cover UV shader disabled on recap so album artwork NEVER shakes!
-    gpui_renderer_d3d11::set_nimbus_cover_uv_state(
-        gpui_renderer_d3d11::NimbusCoverUvState::default(),
+    crate::shader_bridge::set_nimbus_cover_uv_state(
+        crate::shader_bridge::NimbusCoverUvState::default(),
     );
 
     let chalk = rgb(CHALK);
