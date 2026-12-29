@@ -233,6 +233,38 @@ pub fn extract_datadome_challenge_url(headers: &HeaderMap, body: &[u8]) -> Optio
     None
 }
 
+/// Extracts the `cid` (or `initialCid`) query parameter from a DataDome challenge URL.
+pub fn extract_challenge_cid(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let mut initial_cid = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "cid" && is_safe_cookie_value(&v) {
+            return Some(v.into_owned());
+        }
+        if k == "initialCid" && is_safe_cookie_value(&v) {
+            initial_cid = Some(v.into_owned());
+        }
+    }
+    initial_cid
+}
+
+/// Extracts a safe `datadome` cookie value from a raw cookie assignment string
+/// (e.g. `"datadome=XYZ; Path=/; Secure"`).
+pub fn parse_datadome_cookie_value(raw_cookie: &str) -> Option<String> {
+    for part in raw_cookie.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case("datadome")
+        {
+            let v = val.trim();
+            if is_safe_cookie_value(v) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Checks if a freshly polled `datadome` cookie value represents a newly solved challenge.
 pub fn is_fresh_datadome_cookie(
     candidate: &str,
@@ -449,7 +481,10 @@ fn default_persistent_browser_dir() -> PathBuf {
 
 #[cfg(target_os = "windows")]
 mod wv2_session {
-    use super::{BrowserFetchOutcome, BrowserFetchRequest, BrowserPageState, collect_challenge_cookies, parse_browser_fetch_outcome};
+    use super::{
+        BrowserFetchOutcome, BrowserFetchRequest, BrowserPageState, collect_challenge_cookies,
+        is_safe_cookie_value, parse_browser_fetch_outcome, parse_datadome_cookie_value,
+    };
     use anyhow::{Result, anyhow};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -464,7 +499,8 @@ mod wv2_session {
         ICoreWebView2Controller, ICoreWebView2CookieManager, ICoreWebView2EnvironmentOptions,
     };
     use webview2_com::{
-        CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
+        CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
         GetCookiesCompletedHandler, WebMessageReceivedEventHandler, take_pwstr,
     };
@@ -508,6 +544,9 @@ mod wv2_session {
         GetCookies {
             reply: oneshot::Sender<Result<HashMap<String, String>>>,
         },
+        GetDatadomeCookies {
+            reply: oneshot::Sender<Result<(Option<String>, Option<String>)>>,
+        },
         EvalSync {
             script: String,
             reply: oneshot::Sender<Result<String>>,
@@ -550,6 +589,7 @@ mod wv2_session {
         hwnd_raw: AtomicIsize,
         alive: AtomicBool,
         queue: Mutex<Vec<WvCmd>>,
+        latest_challenge_cookie: Mutex<Option<String>>,
     }
 
     impl SharedControl {
@@ -558,6 +598,7 @@ mod wv2_session {
                 hwnd_raw: AtomicIsize::new(0),
                 alive: AtomicBool::new(true),
                 queue: Mutex::new(Vec::new()),
+                latest_challenge_cookie: Mutex::new(None),
             }
         }
 
@@ -751,6 +792,72 @@ mod wv2_session {
                         && let Some(tx) = reply_cell.borrow_mut().take()
                     {
                         let _ = tx.send(Err(anyhow!("GetCookies failed: {err}")));
+                    }
+                }
+                WvCmd::GetDatadomeCookies { reply } => {
+                    let Some(cm) = self.cookie_manager.clone() else {
+                        let _ = reply.send(Err(anyhow!("CookieManager unavailable")));
+                        return;
+                    };
+                    let reply_cell = Rc::new(RefCell::new(Some(reply)));
+                    let reply_sc = reply_cell.clone();
+                    let cm_cap = cm.clone();
+                    let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list_opt| {
+                        let mut sc_dd: Option<String> = None;
+                        if hr.is_ok()
+                            && let Some(list) = list_opt
+                        {
+                            let mut entries = Vec::new();
+                            extract_cookie_tuples(&list, &mut entries);
+                            for (n, d, v) in entries {
+                                let dom = d.trim().trim_start_matches('.').to_ascii_lowercase();
+                                if n == "datadome"
+                                    && (dom == "soundcloud.com" || dom.ends_with(".soundcloud.com"))
+                                    && is_safe_cookie_value(&v)
+                                {
+                                    sc_dd = Some(v);
+                                }
+                            }
+                        }
+                        let reply_cap = reply_sc.clone();
+                        let cap_handler =
+                            GetCookiesCompletedHandler::create(Box::new(move |hr2, list2_opt| {
+                                let mut cap_dd: Option<String> = None;
+                                if hr2.is_ok()
+                                    && let Some(list2) = list2_opt
+                                {
+                                    let mut entries2 = Vec::new();
+                                    extract_cookie_tuples(&list2, &mut entries2);
+                                    for (n, d, v) in entries2 {
+                                        let dom =
+                                            d.trim().trim_start_matches('.').to_ascii_lowercase();
+                                        if n == "datadome"
+                                            && (dom == "captcha-delivery.com"
+                                                || dom.ends_with(".captcha-delivery.com"))
+                                            && is_safe_cookie_value(&v)
+                                        {
+                                            cap_dd = Some(v);
+                                        }
+                                    }
+                                }
+                                if let Some(tx) = reply_cap.borrow_mut().take() {
+                                    let _ = tx.send(Ok((sc_dd, cap_dd)));
+                                }
+                                Ok(())
+                            }));
+                        let res2 = unsafe { cm_cap.GetCookies(CAPTCHA_COOKIE_URI, &cap_handler) };
+                        if res2.is_err()
+                            && let Some(tx) = reply_sc.borrow_mut().take()
+                        {
+                            let _ = tx.send(Ok((None, None)));
+                        }
+                        Ok(())
+                    }));
+                    let call_res = unsafe { cm.GetCookies(SOUNDCLOUD_COOKIE_URI, &handler) };
+                    if let Err(err) = call_res
+                        && let Some(tx) = reply_cell.borrow_mut().take()
+                    {
+                        let _ = tx.send(Err(anyhow!("GetDatadomeCookies failed: {err}")));
                     }
                 }
                 WvCmd::EvalSync { script, reply } => {
@@ -1060,6 +1167,23 @@ mod wv2_session {
                 .await
                 .map_err(|_| anyhow!("Таймаут чтения cookies в WebView2"))?
                 .map_err(|_| anyhow!("Сессия WebView2 закрыта"))?
+        }
+
+        pub(super) async fn get_datadome_cookies(&self) -> Result<(Option<String>, Option<String>)> {
+            let (tx, rx) = oneshot::channel();
+            self.control.enqueue(WvCmd::GetDatadomeCookies { reply: tx })?;
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .map_err(|_| anyhow!("Таймаут чтения datadome cookies в WebView2"))?
+                .map_err(|_| anyhow!("Сессия WebView2 закрыта"))?
+        }
+
+        pub(super) fn take_challenge_cookie(&self) -> Option<String> {
+            self.control
+                .latest_challenge_cookie
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
         }
 
         pub(super) async fn eval_sync_string(&self, script: &str, timeout: Duration) -> Result<String> {
@@ -1376,6 +1500,7 @@ mod wv2_session {
             }
 
             let pending_for_msg = pending_async.clone();
+            let control_for_msg = control.clone();
             let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args_opt| {
                 let Some(args) = args_opt else {
                     return Ok(());
@@ -1385,22 +1510,68 @@ mod wv2_session {
                     return Ok(());
                 }
                 let text = pwstr_to_string_free(raw_ptr);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(req_id) = val.get("__nimbusReqId").and_then(|v| v.as_u64())
-                    && let Some(tx) = pending_for_msg.borrow_mut().remove(&req_id)
-                {
-                    let payload = val
-                        .get("payload")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let _ = tx.send(Ok(payload));
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(req_id) = val.get("__nimbusReqId").and_then(|v| v.as_u64())
+                        && let Some(tx) = pending_for_msg.borrow_mut().remove(&req_id)
+                    {
+                        let payload = val
+                            .get("payload")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = tx.send(Ok(payload));
+                    } else if let Some(raw_cookie) =
+                        val.get("__nimbusChallengeCookie").and_then(|v| v.as_str())
+                        && let Some(dd_val) = parse_datadome_cookie_value(raw_cookie)
+                    {
+                        let mut slot = control_for_msg
+                            .latest_challenge_cookie
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(dd_val);
+                    }
                 }
                 Ok(())
             }));
             let mut web_msg_token: i64 = 0;
             unsafe {
                 let _ = webview.add_WebMessageReceived(&msg_handler, &mut web_msg_token);
+            }
+
+            if visible {
+                // When a DataDome challenge URL is opened top-level (without a SoundCloud parent
+                // frame), its completion handler calls `window.parent.postMessage({ cookie })`.
+                // Forward only verified `captcha-delivery.com` completion messages to the host so
+                // it can persist the fresh cookie onto `.soundcloud.com` and run the real probe.
+                const MSG_BRIDGE_JS: &str = r#"(() => {
+                    if (window.__nimbusDdBridgeInstalled) return;
+                    window.__nimbusDdBridgeInstalled = true;
+                    window.addEventListener('message', (event) => {
+                        try {
+                            const origin = String(event.origin || '');
+                            const u = new URL(origin);
+                            const h = u.hostname.toLowerCase();
+                            if (u.protocol !== 'https:' || (h !== 'captcha-delivery.com' && !h.endsWith('.captcha-delivery.com'))) {
+                                return;
+                            }
+                            const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+                            if (data && typeof data.cookie === 'string' && data.cookie.toLowerCase().includes('datadome=')) {
+                                window.chrome.webview.postMessage(JSON.stringify({ __nimbusChallengeCookie: data.cookie }));
+                            }
+                        } catch (_) {}
+                    }, false);
+                })();"#;
+                let bridge_wide = to_wide(MSG_BRIDGE_JS);
+                let bridge_handler =
+                    AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| {
+                        Ok(())
+                    }));
+                unsafe {
+                    let _ = webview.AddScriptToExecuteOnDocumentCreated(
+                        PCWSTR::from_raw(bridge_wide.as_ptr()),
+                        &bridge_handler,
+                    );
+                }
             }
 
             state.controller = Some(controller);
@@ -1597,12 +1768,12 @@ pub async fn open_challenge_window_persistent(
     net: Arc<NetClient>,
     profile_dir: PathBuf,
     challenge_url: Option<&str>,
-    _previous_datadome: Option<&str>,
+    previous_datadome: Option<&str>,
     probe: Option<&BrowserFetchRequest>,
 ) -> Result<(HashMap<String, String>, Option<BrowserFetchOutcome>)> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (net, profile_dir, challenge_url, _previous_datadome, probe);
+        let _ = (net, profile_dir, challenge_url, previous_datadome, probe);
         anyhow::bail!(
             "Окно проверки безопасности поддерживается только на Windows. Пройди проверку на soundcloud.com."
         );
@@ -1646,6 +1817,19 @@ pub async fn open_challenge_window_persistent(
         let mut last_probe_at: Option<tokio::time::Instant> = None;
         let mut last_probed_dd: Option<String> = None;
         let mut clean_since: Option<tokio::time::Instant> = None;
+        let mut active_challenge_cid: Option<String> = challenge_url.and_then(extract_challenge_cid);
+        let mut last_applied_fresh_dd: Option<String> = None;
+        let mut last_navigated_challenge: Option<String> =
+            challenge_url.filter(|u| is_valid_challenge_url(u)).map(str::to_string);
+
+        // Snapshot whatever stale cookie exists before the user completes verification so we only
+        // trigger a post-challenge navigation when a genuinely NEW `datadome` cookie appears.
+        let mut baseline_dd: Option<String> = previous_datadome.map(str::to_string);
+        if let Ok((sc_dd, _)) = wv2.get_datadome_cookies().await
+            && baseline_dd.is_none()
+        {
+            baseline_dd = sc_dd;
+        }
 
         loop {
             if !wv2.is_alive() {
@@ -1661,9 +1845,55 @@ pub async fn open_challenge_window_persistent(
                 seeded_token = true;
             }
 
+            // Capture any fresh `datadome` cookie emitted by DataDome's `postMessage` completion
+            // handler while opened standalone, and apply it onto `.soundcloud.com` before verifying.
+            let msg_dd = wv2.take_challenge_cookie();
+            if let Some(fresh_dd) = msg_dd
+                && is_fresh_datadome_cookie(
+                    &fresh_dd,
+                    baseline_dd.as_deref(),
+                    active_challenge_cid.as_deref(),
+                )
+                && last_applied_fresh_dd.as_deref() != Some(fresh_dd.as_str())
+            {
+                last_applied_fresh_dd = Some(fresh_dd.clone());
+                let _ = wv2
+                    .set_cookie("datadome", &fresh_dd, ".soundcloud.com", false)
+                    .await;
+                let _ = wv2.navigate(SOUNDCLOUD_HOME_URL).await;
+                clean_since = None;
+                last_probe_at = None;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                continue;
+            }
+
             if let Ok(state) = wv2.inspect_page_state().await {
                 if state.is_challenge_or_block() {
                     clean_since = None;
+                    // Even while still displaying the standalone `captcha-delivery.com` green checkmark,
+                    // poll cookies directly and prefer a genuinely fresh cookie over a stale `.soundcloud.com` one.
+                    if let Ok((sc_dd, cap_dd)) = wv2.get_datadome_cookies().await {
+                        let fresh_candidate = cap_dd
+                            .into_iter()
+                            .chain(sc_dd)
+                            .find(|c| {
+                                is_fresh_datadome_cookie(
+                                    c,
+                                    baseline_dd.as_deref(),
+                                    active_challenge_cid.as_deref(),
+                                ) && last_applied_fresh_dd.as_deref() != Some(c.as_str())
+                            });
+                        if let Some(fresh_dd) = fresh_candidate {
+                            last_applied_fresh_dd = Some(fresh_dd.clone());
+                            let _ = wv2
+                                .set_cookie("datadome", &fresh_dd, ".soundcloud.com", false)
+                                .await;
+                            let _ = wv2.navigate(SOUNDCLOUD_HOME_URL).await;
+                            last_probe_at = None;
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            continue;
+                        }
+                    }
                 } else if state.is_soundcloud_origin() && state.ready_state == "complete" {
                     let first_clean = clean_since.get_or_insert_with(tokio::time::Instant::now);
                     let cookies = wv2.get_challenge_cookies().await.unwrap_or_default();
@@ -1676,7 +1906,7 @@ pub async fn open_challenge_window_persistent(
                         && (cookie_changed || cooldown_elapsed)
                     {
                         last_probe_at = Some(tokio::time::Instant::now());
-                        last_probed_dd = current_dd;
+                        last_probed_dd = current_dd.clone();
                         if let Some(req) = probe {
                             match wv2.execute_fetch(req).await {
                                 Ok(outcome @ BrowserFetchOutcome::Success { .. })
@@ -1686,8 +1916,20 @@ pub async fn open_challenge_window_persistent(
                                     drop(wv2);
                                     return Ok((final_cookies, Some(outcome)));
                                 }
-                                Ok(BrowserFetchOutcome::Challenge { .. }) => {
+                                Ok(BrowserFetchOutcome::Challenge { challenge_url: next_url }) => {
                                     clean_since = None;
+                                    // Update baseline so the next completion is recognized as fresh,
+                                    // and actually display the new challenge URL to the user.
+                                    if current_dd.is_some() {
+                                        baseline_dd = current_dd;
+                                    }
+                                    if let Some(next) = next_url.filter(|u| is_valid_challenge_url(u))
+                                        && last_navigated_challenge.as_deref() != Some(next.as_str())
+                                    {
+                                        active_challenge_cid = extract_challenge_cid(&next);
+                                        last_navigated_challenge = Some(next.clone());
+                                        let _ = wv2.navigate(&next).await;
+                                    }
                                 }
                                 Ok(BrowserFetchOutcome::NetworkError(_)) | Err(_) => {}
                             }
@@ -1710,7 +1952,7 @@ pub async fn open_challenge_window_persistent(
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            tokio::time::sleep(Duration::from_millis(450)).await;
         }
     }
 }
@@ -1879,6 +2121,28 @@ mod tests {
                 body: "unauthorized".to_string()
             }
         );
+    }
+
+    #[test]
+    fn extracts_challenge_cid_and_datadome_cookie_value() {
+        assert_eq!(
+            extract_challenge_cid(
+                "https://geo.captcha-delivery.com/captcha/?initialCid=init_1&cid=active_cid&referer=https%3A%2F%2Fsoundcloud.com"
+            )
+            .as_deref(),
+            Some("active_cid")
+        );
+        assert_eq!(
+            extract_challenge_cid("https://geo.captcha-delivery.com/captcha/?initialCid=only_init")
+                .as_deref(),
+            Some("only_init")
+        );
+        assert_eq!(
+            parse_datadome_cookie_value("datadome=fresh_Val_123~ok; Path=/; Secure; SameSite=Lax")
+                .as_deref(),
+            Some("fresh_Val_123~ok")
+        );
+        assert_eq!(parse_datadome_cookie_value("other=123; Path=/"), None);
     }
 
     #[test]
