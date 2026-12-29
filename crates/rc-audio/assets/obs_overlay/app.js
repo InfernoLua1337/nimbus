@@ -12,13 +12,13 @@
   ];
 
   const PEEK_HINTS = {
-    smart: 'Показывается при смене трека и в последние 12 с, потом сам сворачивается в тонкую пилюлю.',
-    flash: 'Полностью исчезает между треками — 0% помех на экране. Выезжает только при смене и в конце.',
+    smart: 'Новый трек → открывается с футером Nimbus, потом сворачивается в мини-пилюлю с кольцом прогресса. На 50% и в финале (-12 с) мягко напоминает о себе.',
+    flash: 'Между треками полностью исчезает (0% помех). Выезжает на старт нового трека, при желании на 50% и в финале.',
     always: 'Карточка и футер Nimbus всегда открыты. Удобно для Just Chatting и музыкальных стримов.',
-    mini: 'Всегда компактная пилюля 40 px. Внутри мягко чередуется трек и тихое упоминание Nimbus.',
+    mini: 'Всегда компактная пилюля 40 px с кольцом прогресса вокруг обложки и редким упоминанием Nimbus.',
   };
 
-  // Recommended OBS Browser Source dimensions per layout (accounting for padding + glow)
+  // Base OBS Browser Source dimensions (1×). Multiplied by dpr (default 2×!) for razor-sharp rendering!
   const OBS_DIMS = {
     island: [460, 150],
     card: [456, 166],
@@ -26,6 +26,8 @@
     compact: [390, 86],
     ribbon: [600, 96],
   };
+
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 16;
 
   function makeSvgCover(c1, c2, c3, label) {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
@@ -112,6 +114,8 @@
     footer: parseBool(params.get('footer'), true),
     pauseHide: parseBool(params.get('pauseHide'), true),
     winter: parseBool(params.get('winter'), false),
+    dpr: pickEnum(params.get('dpr'), ['1', '2'], '2') === '1' ? 1 : 2,
+    midPeek: parseBool(params.get('midPeek'), true),
     tag: (params.get('tag') || 't.me/nimbusclient').slice(0, 28),
     port: Math.round(
       clampNum(
@@ -143,6 +147,9 @@
   const durEl = nw.querySelector('.nw-dur');
   const progFill = nw.querySelector('.nw-progress-fill');
   const miniFill = nw.querySelector('.nw-mini-fill');
+  const miniRingFg = nw.querySelector('.nw-ring-fg');
+  const kickerLabel = nw.querySelector('.nw-kicker-label');
+  const audioBadge = nw.querySelector('.nw-audio-badge');
   const footLine = nw.querySelector('.nw-foot-line');
   const footPill = nw.querySelector('.nw-foot-pill');
   const rbTag = nw.querySelector('.nw-rb-tag');
@@ -154,6 +161,7 @@
   // Mount overlay cleanly for OBS or inside studio preview stage
   if (isOverlay) {
     document.documentElement.classList.add('is-overlay');
+    document.documentElement.dataset.dpr = String(cfg.dpr);
     document.body.classList.add('is-overlay');
     overlayRoot.hidden = false;
     studioRoot.hidden = true;
@@ -184,6 +192,9 @@
   let pauseHidden = false;
   let pauseTimer = null;
   let outroPeekFiredFor = '';
+  let midPeekFiredFor = '';
+  let activeMoment = 'live';
+  let momentUntil = 0;
   let footIdx = 0;
   let miniWhisperOn = false;
   let lastVisualState = '';
@@ -273,7 +284,17 @@
     nw.style.setProperty('--nw-accent', `${r}, ${g}, ${b}`);
   }
 
-  function swapCover(url) {
+  function upgradeArtworkUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return url;
+    // Upgrade small SoundCloud thumbnails so covers stay razor-sharp at 2× HiDPI
+    if (/sndcdn\.com/i.test(url)) {
+      return url.replace(/-(large|t200x200|badge|small|tiny)\.(jpg|jpeg|png|webp)(\?.*)?$/i, '-t500x500.$2$3');
+    }
+    return url;
+  }
+
+  function swapCover(rawUrl) {
+    const url = upgradeArtworkUrl(rawUrl || '');
     if (url === currentCoverUrl) return;
     currentCoverUrl = url;
     const valid = url && (/^https?:\/\//i.test(url) || url.startsWith('data:image/'));
@@ -287,21 +308,28 @@
     const prevEl = activeCoverSlot === 'a' ? coverA : coverB;
     activeCoverSlot = activeCoverSlot === 'a' ? 'b' : 'a';
 
-    const loader = new Image();
-    loader.onload = () => {
-      if (currentCoverUrl !== url) return;
-      nextEl.src = url;
-      nextEl.classList.add('is-visible');
-      prevEl.classList.remove('is-visible');
-      miniImg.src = url;
-      miniImg.classList.add('is-visible');
+    const tryLoad = (src, fallback) => {
+      const loader = new Image();
+      loader.onload = () => {
+        if (currentCoverUrl !== url) return;
+        nextEl.src = src;
+        nextEl.classList.add('is-visible');
+        prevEl.classList.remove('is-visible');
+        miniImg.src = src;
+        miniImg.classList.add('is-visible');
+      };
+      loader.onerror = () => {
+        if (currentCoverUrl !== url) return;
+        if (fallback && fallback !== src) {
+          tryLoad(fallback, null);
+        } else {
+          nextEl.classList.remove('is-visible');
+          miniImg.classList.remove('is-visible');
+        }
+      };
+      loader.src = src;
     };
-    loader.onerror = () => {
-      if (currentCoverUrl !== url) return;
-      nextEl.classList.remove('is-visible');
-      miniImg.classList.remove('is-visible');
-    };
-    loader.src = url;
+    tryLoad(url, rawUrl && rawUrl !== url ? rawUrl : null);
   }
 
   function updateMarquee(box, track) {
@@ -327,8 +355,10 @@
     nw.classList.add('is-pulse');
   }
 
-  function triggerPeek(seconds = cfg.hold) {
+  function triggerPeek(seconds = cfg.hold, moment = 'new') {
     peekExpandedUntil = performance.now() + seconds * 1000;
+    activeMoment = moment;
+    momentUntil = performance.now() + (moment === 'new' ? 3600 : seconds * 1000);
     pauseHidden = false;
     if (pauseTimer) { clearTimeout(pauseTimer); pauseTimer = null; }
     triggerPulse();
@@ -385,9 +415,43 @@
     const now = performance.now();
     const tr = getCurrentTrack();
     const playing = !!tr.playing;
+    const muted = !!tr.muted;
     const isEmpty = !tr.title || (isLiveConnected && cfg.source !== 'demo' && !tr.track_id && !tr.title);
 
     nw.classList.toggle('is-paused', !playing);
+    nw.classList.toggle('is-muted', muted);
+
+    // Determine live kicker label & moment styling
+    const curMoment = now < momentUntil ? activeMoment : 'live';
+    nw.dataset.moment = curMoment;
+    if (kickerLabel) {
+      let label = 'СЕЙЧАС ИГРАЕТ';
+      if (!playing) label = 'ПАУЗА';
+      else if (muted) label = 'БЕЗ ЗВУКА';
+      else if (curMoment === 'new') label = 'НОВЫЙ ТРЕК';
+      else if (curMoment === 'mid') label = 'В ЭФИРЕ';
+      else if (curMoment === 'outro') {
+        const rem = Math.max(0, Math.ceil(smoothedDur - smoothedPos));
+        label = rem > 0 ? `ФИНАЛ · -${rem}с` : 'ФИНАЛ ТРЕКА';
+      }
+      if (kickerLabel.textContent !== label) kickerLabel.textContent = label;
+    }
+
+    // Live audio micro-badge from Nimbus /now.json (non-flat EQ preset or repeat-one)
+    if (audioBadge) {
+      const eq = String(tr.eq_preset || '').trim();
+      const hasEq = eq && !/^(flat|default|по умолчанию|ровный|none|off)$/i.test(eq);
+      const repOne = tr.repeat === 'one';
+      let badgeTxt = '';
+      if (hasEq) badgeTxt = eq;
+      else if (repOne) badgeTxt = '↻1';
+      if (badgeTxt) {
+        audioBadge.textContent = badgeTxt;
+        audioBadge.hidden = false;
+      } else {
+        audioBadge.hidden = true;
+      }
+    }
 
     // Pause auto-hide timer
     if (cfg.pauseHide && !playing) {
@@ -456,6 +520,9 @@
       }
       if (isNewTrack) {
         outroPeekFiredFor = '';
+        midPeekFiredFor = '';
+        activeMoment = 'new';
+        momentUntil = performance.now() + 3600;
         triggerPulse();
       }
     }
@@ -516,8 +583,30 @@
     const pct = smoothedDur > 0.5 ? Math.min(100, Math.max(0, (smoothedPos / smoothedDur) * 100)) : 0;
     progFill.style.width = `${pct.toFixed(2)}%`;
     miniFill.style.width = `${pct.toFixed(2)}%`;
+    if (miniRingFg) {
+      const offset = RING_CIRCUMFERENCE * (1 - pct / 100);
+      miniRingFg.style.strokeDashoffset = offset.toFixed(2);
+    }
     posEl.textContent = formatTime(smoothedPos);
     durEl.textContent = formatTime(smoothedDur);
+
+    // Mid-track gentle reminder peek (~50%) for newly joined TikTok / Twitch viewers
+    if (
+      cfg.midPeek &&
+      (cfg.peek === 'smart' || cfg.peek === 'flash') &&
+      smoothedPlaying &&
+      smoothedDur > 60 &&
+      pct >= 49 &&
+      pct <= 54 &&
+      midPeekFiredFor !== currentTrackKey &&
+      now > peekExpandedUntil
+    ) {
+      midPeekFiredFor = currentTrackKey;
+      peekExpandedUntil = now + 4500;
+      activeMoment = 'mid';
+      momentUntil = now + 4500;
+      triggerPulse();
+    }
 
     // Outro peek (last 12 seconds of track in smart/flash mode)
     if (
@@ -529,7 +618,10 @@
       outroPeekFiredFor !== currentTrackKey
     ) {
       outroPeekFiredFor = currentTrackKey;
-      peekExpandedUntil = now + Math.min(cfg.hold, 9) * 1000;
+      const dur = Math.min(cfg.hold, 10) * 1000;
+      peekExpandedUntil = now + dur;
+      activeMoment = 'outro';
+      momentUntil = now + dur;
       triggerPulse();
     }
 
@@ -634,6 +726,8 @@
     if (cfg.scale !== 1) q.set('scale', cfg.scale.toFixed(2));
     if (cfg.hold !== 8) q.set('hold', String(cfg.hold));
     if (cfg.opacity !== 0.92) q.set('opacity', cfg.opacity.toFixed(2));
+    if (cfg.dpr !== 1) q.set('dpr', String(cfg.dpr));
+    if (!cfg.midPeek) q.set('midPeek', '0');
     if (!cfg.footer) q.set('footer', '0');
     if (!cfg.pauseHide) q.set('pauseHide', '0');
     if (cfg.winter) q.set('winter', '1');
@@ -675,6 +769,8 @@
     document.getElementById('ctrl-opacity').value = String(cfg.opacity);
     document.getElementById('val-opacity').textContent = `${Math.round(cfg.opacity * 100)}%`;
 
+    document.getElementById('ctrl-dpr').checked = cfg.dpr === 2;
+    document.getElementById('ctrl-mid-peek').checked = cfg.midPeek;
     document.getElementById('ctrl-footer').checked = cfg.footer;
     document.getElementById('ctrl-pause-hide').checked = cfg.pauseHide;
     document.getElementById('ctrl-winter').checked = cfg.winter;
@@ -685,9 +781,9 @@
       cfg.source === 'auto' ? 'Источник: Авто' : cfg.source === 'live' ? 'Источник: Live' : 'Источник: Демо';
 
     const [bw, bh] = OBS_DIMS[cfg.layout] || [460, 150];
-    const sw = Math.round(bw * Math.max(1, cfg.scale));
-    const sh = Math.round(bh * Math.max(1, cfg.scale));
-    document.getElementById('obs-dims').textContent = `${sw} × ${sh}`;
+    const sw = Math.round(bw * Math.max(1, cfg.scale) * cfg.dpr);
+    const sh = Math.round(bh * Math.max(1, cfg.scale) * cfg.dpr);
+    document.getElementById('obs-dims').textContent = `${sw} × ${sh}${cfg.dpr === 2 ? ' (2×)' : ''}`;
     document.getElementById('obs-url').textContent = buildOverlayUrl();
   }
 
@@ -752,6 +848,14 @@
       syncStudioUI();
     });
 
+    document.getElementById('ctrl-dpr').addEventListener('change', (e) => {
+      cfg.dpr = e.target.checked ? 2 : 1;
+      syncStudioUI();
+    });
+    document.getElementById('ctrl-mid-peek').addEventListener('change', (e) => {
+      cfg.midPeek = e.target.checked;
+      syncStudioUI();
+    });
     document.getElementById('ctrl-footer').addEventListener('change', (e) => {
       cfg.footer = e.target.checked;
       applyConfigToDom();
@@ -800,10 +904,33 @@
         cfg.peek = 'smart';
         syncStudioUI();
       }
-      triggerPeek(cfg.hold);
+      triggerPeek(cfg.hold, 'new');
+    });
+    document.getElementById('btn-mid').addEventListener('click', () => {
+      if (cfg.peek === 'mini') {
+        cfg.peek = 'smart';
+        syncStudioUI();
+      }
+      const cur = DEMO_TRACKS[demoIdx % DEMO_TRACKS.length];
+      demoPos = Math.round(cur.duration_secs * 0.5);
+      demoPlaying = true;
+      midPeekFiredFor = currentTrackKey;
+      triggerPeek(4.5, 'mid');
+    });
+    document.getElementById('btn-outro').addEventListener('click', () => {
+      if (cfg.peek === 'mini') {
+        cfg.peek = 'smart';
+        syncStudioUI();
+      }
+      const cur = DEMO_TRACKS[demoIdx % DEMO_TRACKS.length];
+      demoPos = Math.max(0, cur.duration_secs - 12);
+      demoPlaying = true;
+      outroPeekFiredFor = currentTrackKey;
+      triggerPeek(9, 'outro');
     });
     document.getElementById('btn-collapse').addEventListener('click', () => {
       peekExpandedUntil = 0;
+      momentUntil = 0;
       syncVisualState();
     });
     document.getElementById('btn-source-mode').addEventListener('click', () => {

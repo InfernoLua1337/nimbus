@@ -46,6 +46,7 @@ html, body {
   background: transparent;
   color: var(--st-text);
   -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
   color-scheme: dark;
 }
 
@@ -53,13 +54,29 @@ html, body {
 [hidden] { display: none !important; }
 
 /* ================================================================
-   PURE OBS OVERLAY MODE
+   PURE OBS OVERLAY MODE (Crisp 2x HiDPI via native zoom)
    ================================================================ */
 html.is-overlay, body.is-overlay {
   width: 100%;
   height: 100%;
   overflow: hidden !important;
   background: rgba(0, 0, 0, 0) !important;
+}
+html.is-overlay[data-dpr="2"] body.is-overlay {
+  zoom: 2;
+}
+/* Inside OBS, background behind the Browser Source is transparent so backdrop-filter
+   cannot blur gameplay AND skipping it avoids CEF offscreen bitmap softening. */
+html.is-overlay .nw {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: linear-gradient(155deg, rgba(24, 26, 35, calc(var(--nw-opacity) + 0.03)), rgba(10, 11, 16, calc(var(--nw-opacity) + 0.06)));
+}
+html.is-overlay .nw[data-theme="stealth"] {
+  background: linear-gradient(155deg, rgba(11, 13, 18, calc(var(--nw-opacity) * 0.72)), rgba(7, 8, 12, calc(var(--nw-opacity) * 0.78)));
+}
+html.is-overlay .nw[data-theme="frosted"] {
+  background: linear-gradient(155deg, rgba(248, 249, 252, calc(var(--nw-opacity) + 0.02)), rgba(230, 234, 242, calc(var(--nw-opacity) + 0.04)));
 }
 
 .overlay-root {
@@ -138,15 +155,84 @@ html.is-overlay, body.is-overlay {
   overflow: hidden;
   transform: scale(var(--nw-scale));
   opacity: 1;
-  will-change: transform, opacity, width, border-radius;
   transition:
     transform 0.48s var(--ease-spring),
-    opacity 0.36s ease,
+    opacity 0.34s ease,
     border-radius 0.46s var(--ease-spring),
     width 0.48s var(--ease-spring),
     box-shadow 0.45s ease,
     background 0.45s ease,
     border-color 0.45s ease;
+}
+
+.nw[data-moment="outro"] {
+  border-color: rgba(255, 204, 112, 0.38);
+  box-shadow: var(--nw-shadow), 0 0 26px rgba(255, 190, 90, 0.16), inset 0 1px 0 var(--nw-rim-inner);
+}
+.nw[data-moment="outro"] .nw-kicker { color: #ffd27a; }
+.nw[data-moment="outro"] .nw-kicker-dot { background: #ffd27a; box-shadow: 0 0 9px rgba(255, 210, 122, 0.8); }
+.nw[data-moment="new"] .nw-cover.is-visible {
+  animation: nwCoverSettle 0.72s var(--ease-spring) forwards;
+}
+@keyframes nwCoverSettle {
+  from { transform: scale(1.09); }
+  to { transform: scale(1); }
+}
+.nw.is-muted .nw-eq i { animation: none !important; height: 3px !important; opacity: 0.28; }
+.nw.is-muted .nw-kicker { color: var(--nw-fg-3); }
+.nw.is-muted .nw-kicker-dot { background: #ff6b7d; box-shadow: none; animation: none; }
+
+.nw-audio-badge {
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: rgba(var(--nw-accent), 0.16);
+  border: 1px solid rgba(var(--nw-accent), 0.28);
+  color: rgb(var(--nw-accent));
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+/* Circular progress ring around the collapsed mini-pill cover */
+.nw-mini-art {
+  overflow: visible !important;
+  border: 0 !important;
+  background: transparent !important;
+  padding: 2px;
+  width: 32px !important;
+  height: 32px !important;
+}
+.nw-mini-ring {
+  position: absolute;
+  inset: -1px;
+  width: 34px;
+  height: 34px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  z-index: 3;
+}
+.nw-ring-bg {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 2;
+}
+.nw-ring-fg {
+  fill: none;
+  stroke: rgb(var(--nw-accent));
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 100.53;
+  stroke-dashoffset: 100.53;
+  transition: stroke-dashoffset 0.16s linear;
+}
+.nw-mini-img {
+  inset: 2px !important;
+  width: calc(100% - 4px) !important;
+  height: calc(100% - 4px) !important;
+  border-radius: 999px;
 }
 
 .nw.is-hidden {
@@ -189,24 +275,22 @@ html.is-overlay, body.is-overlay {
   to { transform: translateX(110%); }
 }
 
-/* Both full & mini sit in the exact same grid cell for buttery morphs */
+/* Both full & mini sit in the exact same grid cell for crisp morphs (no resting blur!) */
 .nw-full, .nw-mini {
   grid-area: 1 / 1;
   position: relative;
   z-index: 1;
-  transition: opacity 0.3s ease, transform 0.44s var(--ease-spring), filter 0.3s ease;
+  transition: opacity 0.28s ease, transform 0.42s var(--ease-spring);
 }
 
 /* Default EXPANDED state */
 .nw[data-state="expanded"] .nw-full {
   opacity: 1;
-  transform: scale(1) translateY(0);
-  filter: blur(0px);
+  transform: translateY(0);
 }
 .nw[data-state="expanded"] .nw-mini {
   opacity: 0;
-  transform: scale(0.94);
-  filter: blur(3px);
+  transform: translateY(3px);
   pointer-events: none;
   position: absolute;
   inset: 0;
@@ -218,16 +302,14 @@ html.is-overlay, body.is-overlay {
 }
 .nw[data-state="mini"] .nw-full {
   opacity: 0;
-  transform: scale(0.94) translateY(-4px);
-  filter: blur(4px);
+  transform: translateY(-4px);
   pointer-events: none;
   position: absolute;
   inset: 0;
 }
 .nw[data-state="mini"] .nw-mini {
   opacity: 1;
-  transform: scale(1) translateY(0);
-  filter: blur(0px);
+  transform: translateY(0);
 }
 
 /* Hide footer option */
@@ -345,6 +427,11 @@ html.is-overlay, body.is-overlay {
   display: grid;
   place-items: center;
   color: rgba(255, 255, 255, 0.9);
+  transition: opacity 0.25s ease;
+}
+.nw-cover-wrap:has(.nw-cover.is-visible) .nw-cover-fallback,
+.nw-mini-art:has(.nw-mini-img.is-visible) .nw-mini-fallback {
+  opacity: 0;
 }
 .nw-cover-fallback .nimbus-mark { width: 30px; height: auto; }
 .nw[data-layout="ribbon"] .nw-cover-fallback .nimbus-mark { width: 22px; }
@@ -681,14 +768,7 @@ html.is-overlay, body.is-overlay {
 }
 
 .nw-mini-bar {
-  position: absolute;
-  left: 16px;
-  right: 16px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 999px;
-  background: transparent;
-  overflow: hidden;
+  display: none;
 }
 .nw-mini-fill {
   height: 100%;

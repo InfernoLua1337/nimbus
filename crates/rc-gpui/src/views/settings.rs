@@ -2371,9 +2371,10 @@ pub fn render_settings(
         let obs_cfg = app.audio.streamer_overlay_config();
         let obs_on = obs_cfg.enabled;
         let obs_port = obs_cfg.port.max(1024);
-        let obs_widget_url = format!("http://127.0.0.1:{obs_port}/?view=overlay");
-        let obs_tiktok_url =
-            format!("http://127.0.0.1:{obs_port}/?view=overlay&ratio=9:16&layout=tiktok&peek=smart&pos=tc");
+        let obs_widget_url = format!("http://127.0.0.1:{obs_port}/?view=overlay&dpr=2");
+        let obs_tiktok_url = format!(
+            "http://127.0.0.1:{obs_port}/?view=overlay&ratio=9:16&layout=tiktok&peek=smart&pos=tc&dpr=2"
+        );
         let obs_studio_url = format!("http://127.0.0.1:{obs_port}/");
 
         let mut obs_group = studio_group_card(
@@ -2495,7 +2496,7 @@ pub fn render_settings(
                             .text_xs()
                             .text_color(pal.text_muted)
                             .child(format!(
-                                "{obs_widget_url}  •  {}: {obs_studio_url}  •  OBS: 460×150 (16:9) / 396×156 (9:16)",
+                                "{obs_widget_url}  •  {}: {obs_studio_url}  •  OBS (2× чётко): 920×300 (16:9) / 792×312 (9:16)",
                                 loc("Studio", "Конструктор")
                             )),
                     ),
