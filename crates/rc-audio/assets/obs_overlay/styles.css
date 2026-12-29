@@ -156,10 +156,10 @@ html.is-overlay .nw[data-theme="frosted"] {
   transform: scale(var(--nw-scale));
   opacity: 1;
   transition:
+    width 0.56s cubic-bezier(0.34, 1.32, 0.64, 1),
     transform 0.48s var(--ease-spring),
     opacity 0.34s ease,
     border-radius 0.46s var(--ease-spring),
-    width 0.48s var(--ease-spring),
     box-shadow 0.45s ease,
     background 0.45s ease,
     border-color 0.45s ease;
@@ -387,9 +387,23 @@ html.is-overlay .nw[data-theme="frosted"] {
 .nw[data-state="mini"][data-layout="tiktok"],
 .nw[data-state="mini"][data-layout="compact"],
 .nw[data-state="mini"][data-layout="ribbon"] {
-  width: 268px;
+  width: 242px;
   max-width: calc(100% - 2px);
   border-radius: 999px;
+}
+/* Dynamic Island elastic stretch when a synced lyric or Nimbus whisper peeks out */
+.nw[data-state="mini"].is-pill-wide[data-layout="card"],
+.nw[data-state="mini"].is-pill-wide[data-layout="island"],
+.nw[data-state="mini"].is-pill-wide[data-layout="tiktok"],
+.nw[data-state="mini"].is-pill-wide[data-layout="compact"],
+.nw[data-state="mini"].is-pill-wide[data-layout="ribbon"] {
+  width: 374px;
+  max-width: calc(100% - 2px);
+  box-shadow: var(--nw-shadow), 0 0 28px rgba(var(--nw-accent), 0.16), inset 0 1px 0 var(--nw-rim-inner);
+}
+.nw[data-state="mini"].is-pill-wide .nw-mini {
+  height: 44px;
+  padding: 6px 15px 6px 7px;
 }
 
 /* Compact layout always stays ultra-slim pill */
@@ -712,6 +726,7 @@ html.is-overlay .nw[data-theme="frosted"] {
   gap: 9px;
   height: 40px;
   padding: 5px 13px 5px 6px;
+  transition: height 0.46s cubic-bezier(0.34, 1.32, 0.64, 1), padding 0.4s ease;
 }
 
 .nw-mini-art {

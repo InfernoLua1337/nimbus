@@ -192,6 +192,9 @@
   let pauseHidden = false;
   let pauseTimer = null;
   let lastLyricLine = '';
+  let activeLyricShown = '';
+  let lyricShownUntil = 0;
+  let nextLyricAllowedAt = 0;
   let demoLyricOverride = '';
   let demoLyricIdx = 0;
   let footIdx = 0;
@@ -425,33 +428,60 @@
     nw.classList.toggle('is-paused', !playing);
     nw.classList.toggle('is-muted', muted);
 
-    // Live synced lyric line from Nimbus /now.json (or demo preview button)
-    const rawLyric = cfg.lyrics && playing && !muted
+    // Dynamic Island lyric pop-out: occasionally stretches the pill to show a synced line,
+    // holds briefly (~5s), then snaps right back into the compact capsule!
+    const incomingLyric = cfg.lyrics && playing && !muted
       ? String((isLiveConnected && cfg.source !== 'demo' ? tr.lyric_line : demoLyricOverride) || '').trim()
       : '';
-    const hasLyric = rawLyric.length > 0;
-    nw.classList.toggle('has-lyric', hasLyric);
 
-    if (rawLyric !== lastLyricLine) {
-      lastLyricLine = rawLyric;
-      if (hasLyric) {
-        if (footLyric) {
-          footLyric.style.animation = 'none';
-          void footLyric.offsetWidth;
-          footLyric.textContent = rawLyric;
-          footLyric.style.animation = '';
-        }
-        if (miniLyric) miniLyric.textContent = rawLyric;
-        if (miniSong) miniSong.classList.remove('is-active');
-        if (miniWhisper) miniWhisper.classList.remove('is-active');
-        if (miniLyric) miniLyric.classList.add('is-active');
-        // In flash mode, briefly glide in on a fresh line when a verse hits
-        if (cfg.peek === 'flash' && now > peekExpandedUntil + 12000) {
-          peekExpandedUntil = now + 4500;
+    if (incomingLyric !== lastLyricLine) {
+      lastLyricLine = incomingLyric;
+      if (incomingLyric) {
+        const isManualDemo = !!demoLyricOverride && !(isLiveConnected && cfg.source !== 'demo');
+        if (isManualDemo || now >= nextLyricAllowedAt) {
+          activeLyricShown = incomingLyric;
+          lyricShownUntil = now + 5200;
+          // Natural breathing room: wait ~12s before popping the next lyric in mini pill
+          nextLyricAllowedAt = now + 12000;
+          if (footLyric) {
+            footLyric.style.animation = 'none';
+            void footLyric.offsetWidth;
+            footLyric.textContent = incomingLyric;
+            footLyric.style.animation = '';
+          }
+          if (miniLyric) miniLyric.textContent = incomingLyric;
+          if (cfg.peek === 'flash' && now > peekExpandedUntil) {
+            peekExpandedUntil = now + 5200;
+          }
         }
       } else {
-        if (miniLyric) miniLyric.classList.remove('is-active');
-        if (!miniWhisperOn && miniSong) miniSong.classList.add('is-active');
+        activeLyricShown = '';
+        lyricShownUntil = 0;
+      }
+    }
+
+    const showLyricNow = cfg.lyrics && playing && !muted && !!activeLyricShown && now < lyricShownUntil;
+    if (!showLyricNow && activeLyricShown && now >= lyricShownUntil) {
+      activeLyricShown = '';
+      demoLyricOverride = '';
+    }
+
+    nw.classList.toggle('has-lyric', showLyricNow);
+    nw.classList.toggle('is-pill-wide', showLyricNow || miniWhisperOn);
+
+    if (miniSong && miniLyric && miniWhisper) {
+      if (showLyricNow) {
+        miniSong.classList.remove('is-active');
+        miniWhisper.classList.remove('is-active');
+        miniLyric.classList.add('is-active');
+      } else if (miniWhisperOn) {
+        miniSong.classList.remove('is-active');
+        miniLyric.classList.remove('is-active');
+        miniWhisper.classList.add('is-active');
+      } else {
+        miniLyric.classList.remove('is-active');
+        miniWhisper.classList.remove('is-active');
+        miniSong.classList.add('is-active');
       }
     }
 
@@ -654,24 +684,21 @@
     }, 340);
   }
 
-  // Alternate mini pill between song name and subtle Nimbus whisper (when no lyric line is active)
+  // Alternate mini pill between compact capsule and stretched Nimbus whisper (when idle)
   function rotateMiniWhisper() {
-    if (!cfg.footer || nw.dataset.state !== 'mini' || lastLyricLine) {
+    if (!cfg.footer || nw.dataset.state !== 'mini' || activeLyricShown) {
       if (miniWhisperOn) {
         miniWhisperOn = false;
-        if (!lastLyricLine) miniSong.classList.add('is-active');
-        miniWhisper.classList.remove('is-active');
+        syncVisualState();
       }
       return;
     }
     miniWhisperOn = true;
-    miniSong.classList.remove('is-active');
-    miniWhisper.classList.add('is-active');
+    syncVisualState();
     setTimeout(() => {
       miniWhisperOn = false;
-      if (!lastLyricLine) miniSong.classList.add('is-active');
-      miniWhisper.classList.remove('is-active');
-    }, 3600);
+      syncVisualState();
+    }, 4200);
   }
 
   // ================================================================
@@ -877,10 +904,10 @@
         cfg.lyrics = true;
         syncStudioUI();
       }
-      if (demoLyricOverride) {
-        demoLyricIdx = (demoLyricIdx + 1) % DEMO_LYRICS.length;
-      }
       demoLyricOverride = DEMO_LYRICS[demoLyricIdx];
+      demoLyricIdx = (demoLyricIdx + 1) % DEMO_LYRICS.length;
+      lastLyricLine = '';
+      nextLyricAllowedAt = 0;
       syncVisualState();
     });
     document.getElementById('btn-collapse').addEventListener('click', () => {
