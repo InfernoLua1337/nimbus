@@ -2368,7 +2368,145 @@ pub fn render_settings(
             true,
         ));
 
-        inner = inner.child(sound_group).child(sys_group).child(social_group);
+        let obs_cfg = app.audio.streamer_overlay_config();
+        let obs_on = obs_cfg.enabled;
+        let obs_port = obs_cfg.port.max(1024);
+        let obs_widget_url = format!("http://127.0.0.1:{obs_port}/?view=overlay");
+        let obs_tiktok_url =
+            format!("http://127.0.0.1:{obs_port}/?view=overlay&ratio=9:16&layout=tiktok&peek=smart&pos=tc");
+        let obs_studio_url = format!("http://127.0.0.1:{obs_port}/");
+
+        let mut obs_group = studio_group_card(
+            loc("OBS & TikTok LIVE", "OBS и TikTok LIVE"),
+            Some(loc(
+                "Built-in «Now Playing» overlay with smart auto-collapse for 16:9 and 9:16 streams",
+                "Встроенный оверлей «Сейчас играет» с умным сворачиванием для 16:9 и 9:16",
+            )),
+            pal,
+        )
+        .child(setting_row(
+            loc("Stream overlay server", "Оверлей для OBS / TikTok"),
+            Some(loc(
+                "Runs locally on 127.0.0.1 only when enabled",
+                "Локальный HTTP-сервер на 127.0.0.1 — работает только когда включён",
+            )),
+            toggle_switch("set_obs_overlay", "set_obs_overlay", obs_on, pal, anim_on, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let mut cfg = this.audio.streamer_overlay_config();
+                    cfg.enabled = !cfg.enabled;
+                    let enabled = cfg.enabled;
+                    let port = cfg.port.max(1024);
+                    this.audio.set_streamer_overlay_config(cfg);
+                    if enabled {
+                        this.hub.push_toast_with_kind(
+                            rc_ui_core::hub::ToastKind::Success,
+                            format!(
+                                "{}: http://127.0.0.1:{port}/?view=overlay",
+                                loc("OBS overlay enabled", "OBS-оверлей включён")
+                            ),
+                        );
+                    } else {
+                        this.hub.push_toast(loc("OBS overlay disabled", "OBS-оверлей выключен"));
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+            pal,
+            false,
+        ));
+
+        if obs_on {
+            let copy_widget = obs_widget_url.clone();
+            let copy_tiktok = obs_tiktok_url.clone();
+            obs_group = obs_group.child(
+                div()
+                    .pt(px(10.0))
+                    .mt(px(4.0))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                action_pill(
+                                    "set_obs_copy_widget",
+                                    loc("Copy widget link", "Скопировать ссылку виджета"),
+                                    act_bg,
+                                    act_fg,
+                                    pal,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_widget.clone(),
+                                    ));
+                                    this.hub.push_toast_with_kind(
+                                        rc_ui_core::hub::ToastKind::Success,
+                                        loc(
+                                            "Widget link copied (OBS / TikTok)",
+                                            "Ссылка виджета скопирована в буфер",
+                                        ),
+                                    );
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                action_pill(
+                                    "set_obs_copy_tiktok",
+                                    loc("Copy 9:16 TikTok link", "Ссылка 9:16 TikTok"),
+                                    pal.surface,
+                                    pal.text_primary,
+                                    pal,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_tiktok.clone(),
+                                    ));
+                                    this.hub.push_toast_with_kind(
+                                        rc_ui_core::hub::ToastKind::Success,
+                                        loc(
+                                            "TikTok 9:16 link copied",
+                                            "Ссылка 9:16 для TikTok скопирована",
+                                        ),
+                                    );
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                action_pill(
+                                    "set_obs_open_studio",
+                                    loc("Open studio", "Открыть конструктор"),
+                                    pal.surface,
+                                    pal.text_primary,
+                                    pal,
+                                )
+                                .on_click(cx.listener(move |_, _, _, _| {
+                                    open_local_overlay_url(obs_port);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child(format!(
+                                "{obs_widget_url}  •  {}: {obs_studio_url}  •  OBS: 460×150 (16:9) / 396×156 (9:16)",
+                                loc("Studio", "Конструктор")
+                            )),
+                    ),
+            );
+        }
+
+        inner = inner
+            .child(sound_group)
+            .child(sys_group)
+            .child(social_group)
+            .child(obs_group);
     }
 
     // 3b. Anti-Garbage filters (hidden channels & blocked tags for My Wave, Feed, Similar)
@@ -3851,6 +3989,43 @@ pub fn render_diagnostics_section(
     }
 
     card.into_any_element()
+}
+
+fn open_local_overlay_url(port: u16) {
+    let url = format!("http://127.0.0.1:{}/", port.max(1024));
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lpoperation: *const u16,
+                lpfile: *const u16,
+                lpparameters: *const u16,
+                lpdirectory: *const u16,
+                nshowcmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                5,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    }
 }
 
 fn open_allowed_link(url: &str) {
