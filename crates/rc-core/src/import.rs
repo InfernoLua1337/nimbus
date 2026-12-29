@@ -263,9 +263,9 @@ async fn youtube_playlist(
         .find(|(key, _)| key == "list")
         .map(|(_, value)| value.into_owned())
         .ok_or_else(|| anyhow!("Скопируй ссылку на весь плейлист YouTube Music"))?;
-    let key = std::env::var("RUSTSOUND_YOUTUBE_API_KEY")
+    let key = std::env::var("NIMBUS_YOUTUBE_API_KEY")
         .ok().filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| anyhow!("Для импорта по ссылке нужен ключ YouTube Data API (RUSTSOUND_YOUTUBE_API_KEY). Можно выбрать CSV с названиями треков."))?;
+        .ok_or_else(|| anyhow!("Для импорта по ссылке нужен ключ YouTube Data API (NIMBUS_YOUTUBE_API_KEY). Можно выбрать CSV с названиями треков."))?;
     let mut tracks = Vec::new();
     let mut page_token = None;
     while tracks.len() < limit {

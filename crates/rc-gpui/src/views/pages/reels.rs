@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{
@@ -30,7 +30,7 @@ fn reels_session() -> &'static Mutex<ReelsSessionState> {
 }
 
 /// Restores the user's original main playback (paused, exact position & queue) when leaving Reels.
-pub fn on_leave_reels(app: &mut RustsoundGpuiApp) {
+pub fn on_leave_reels(app: &mut NimbusGpuiApp) {
     let saved_main = {
         let mut st = reels_session().lock();
         if !st.in_reels && st.saved_main.is_none() {
@@ -55,10 +55,10 @@ pub fn on_leave_reels(app: &mut RustsoundGpuiApp) {
 }
 
 pub fn render_reels(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     // Capture the user's main track/queue once on entering Reels so preview audio NEVER replaces it permanently.
     {

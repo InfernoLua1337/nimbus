@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::text_input::ActiveTextField;
 use crate::theme::{GpuiPalette, rgba_u8};
@@ -16,10 +16,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub fn render_track_detail(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let Some(track_arc) = app.hub.current_track_detail.clone() else {
         return div()
@@ -440,10 +440,10 @@ pub fn render_track_detail(
 }
 
 pub fn render_artist(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     if app.hub.loading_artist && app.hub.current_artist.is_none() {
         return div()
@@ -1563,10 +1563,10 @@ pub fn render_artist(
 }
 
 pub fn render_playlist_detail(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     if app.hub.loading_playlist_detail && app.hub.current_playlist.is_none() {
         return div()
@@ -2007,13 +2007,13 @@ fn format_total_duration(total_ms: u64) -> String {
 /// Completely reimagined Reposts curation showcase («Винил-полка» / Editorial Crate Wall),
 /// shared between Profile → Репосты and Library → Мои репосты.
 pub(crate) fn render_reposts_showcase(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
     tracks: Vec<rc_core::Track>,
     loading: bool,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let acc = pal.accent_rgb;
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();

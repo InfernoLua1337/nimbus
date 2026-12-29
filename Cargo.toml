@@ -3,20 +3,17 @@ resolver = "2"
 members = [
     "crates/rc-net",
     "crates/rc-core",
-    "crates/rc-asr",
     "crates/rc-audio",
     "crates/rc-ui-core",
     "crates/rc-gpui",
     "crates/rc-app",
-    "crates/rc-installer",
-    "crates/rc-jam-server",
 ]
 
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
-authors = ["Rustsound Contributors"]
+authors = ["Nimbus Contributors"]
 
 [workspace.dependencies]
 rc-net = { path = "crates/rc-net" }
@@ -58,9 +55,6 @@ symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac
 cpal = "0.15"
 rustfft = "6"
 
-eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard", "links"] }
-egui = "0.38.0"
-egui-wgpu = "0.38.0"
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 tray-icon = "0.28"

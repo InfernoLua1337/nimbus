@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::{GOLOS_BOLD, GOLOS_MEDIUM, GOLOS_REGULAR, GOLOS_SEMIBOLD, icon_svg};
 use crate::quote_card::{self, QuoteCardRequest};
 use crate::text_input::{ActiveTextField, TextInputState, render_parts};
@@ -47,7 +47,7 @@ fn neutral_tint(is_light: bool, dark_a: u8, light_a: u8) -> gpui::Rgba {
 }
 
 /// Self-contained transient UI state for overlays, Karaoke quote selection, floating comments,
-/// offset expander, and unified open/close animations (keeps `RustsoundGpuiApp` untouched).
+/// offset expander, and unified open/close animations (keeps `NimbusGpuiApp` untouched).
 struct OverlayUiState {
     last_tick: Instant,
     // Karaoke offset expander
@@ -186,7 +186,7 @@ fn step_anim(cur: &mut f32, target_open: bool, dt_s: f32, anim_on: bool) -> bool
     false
 }
 
-fn schedule_overlay_tick(cx: &mut Context<RustsoundGpuiApp>, delay_ms: u64) {
+fn schedule_overlay_tick(cx: &mut Context<NimbusGpuiApp>, delay_ms: u64) {
     if ANIM_TICK_SCHEDULED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -207,7 +207,7 @@ fn schedule_overlay_tick(cx: &mut Context<RustsoundGpuiApp>, delay_ms: u64) {
     .detach();
 }
 
-fn drain_pending_overlay_toasts(app: &mut RustsoundGpuiApp) {
+fn drain_pending_overlay_toasts(app: &mut NimbusGpuiApp) {
     let toasts = {
         let mut st = OVERLAY_UI.lock();
         std::mem::take(&mut st.pending_toasts)
@@ -262,10 +262,10 @@ fn select_quote_line(st: &mut OverlayUiState, track_id: u64, idx: usize, shift: 
 
 /// Spawns off-thread quote card rendering and either clipboard PNG+CF_DIB copy or Save dialog.
 fn launch_quote_card_job(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     req: QuoteCardRequest,
     is_save: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) {
     {
         let mut st = OVERLAY_UI.lock();
@@ -492,7 +492,7 @@ fn render_word_synced_lyric_line(
     adlib_col: gpui::Rgba,
     font_size_px: f32,
     is_light: bool,
-    entity: gpui::Entity<RustsoundGpuiApp>,
+    entity: gpui::Entity<NimbusGpuiApp>,
 ) -> AnyElement {
     let adlib_sz = (font_size_px * 0.78).clamp(12.0, 19.0);
     let dim_alpha = if is_light { 0.34_f32 } else { 0.38_f32 };
@@ -621,13 +621,13 @@ fn playlist_mini_cover(
 /// Single-line text input with visual UTF-8 selection highlight and caret rendered via
 /// `crate::text_input::render_parts`, focusing through `this.focus_text_field(field)`.
 fn render_selectable_text_input(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     id: impl Into<ElementId>,
     field: ActiveTextField,
     value: &str,
     placeholder: &str,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let border_col = if app.active_field == field {
         rgba_u8(pal.accent_rgb[0], pal.accent_rgb[1], pal.accent_rgb[2], 185)
@@ -650,7 +650,7 @@ fn render_selectable_text_input(
 
 #[allow(clippy::too_many_arguments)]
 fn render_selectable_text_input_styled(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     id: impl Into<ElementId>,
     field: ActiveTextField,
     value: &str,
@@ -659,7 +659,7 @@ fn render_selectable_text_input_styled(
     border_col: gpui::Rgba,
     radius_px: f32,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let focused = app.active_field == field;
     let sel_bg = rgba_u8(
@@ -842,7 +842,7 @@ fn apply_fx_preset(current: &DspConfig, preset: DspPreset) -> DspConfig {
     next
 }
 
-fn apply_fx_slider_value(this: &mut RustsoundGpuiApp, slider_id: u8, frac: f32) {
+fn apply_fx_slider_value(this: &mut NimbusGpuiApp, slider_id: u8, frac: f32) {
     let frac = frac.clamp(0.0, 1.0);
     let mut cfg = this.audio.dsp_config();
     match slider_id {
@@ -883,7 +883,7 @@ fn apply_fx_slider_value(this: &mut RustsoundGpuiApp, slider_id: u8, frac: f32) 
 
 /// Resolves synced `TrackLyrics` for `track_id` from live Karaoke state or SQLite lyrics cache.
 fn resolve_track_lyrics_for_snippet(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     track_id: u64,
 ) -> Option<Arc<TrackLyrics>> {
     if let Some(ref cur) = app.hub.current_lyrics
@@ -966,7 +966,7 @@ fn slice_snippet_lyrics(
 }
 
 fn open_snippet_modal_for_track(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     track: Track,
     start_ms: u64,
     end_ms: u64,
@@ -1036,7 +1036,7 @@ fn safe_snippet_filename(artist: &str, title: &str) -> String {
     }
 }
 
-fn launch_ffmpeg_download_job(app: &mut RustsoundGpuiApp, cx: &mut Context<RustsoundGpuiApp>) {
+fn launch_ffmpeg_download_job(app: &mut NimbusGpuiApp, cx: &mut Context<NimbusGpuiApp>) {
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut job = SNIPPET_JOB.lock();
@@ -1088,9 +1088,9 @@ fn launch_ffmpeg_download_job(app: &mut RustsoundGpuiApp, cx: &mut Context<Rusts
 }
 
 fn launch_video_snippet_export(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     req_ui: SnippetModalRequest,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) {
     let ffmpeg_opt = SNIPPET_JOB.lock().ffmpeg_path.clone();
     let Some(ffmpeg_path) = ffmpeg_opt.filter(|p| p.is_file()) else {
@@ -1303,10 +1303,10 @@ fn dirs_video_fallback() -> PathBuf {
 
 /// Reusable Anti-Garbage filter editor shared between the «Настроить волну» popover and Settings.
 pub fn render_antigarbage_controls(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     pal: &GpuiPalette,
     id_prefix: &'static str,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let blocked_tags = app.hub.blocklist.blocked_tags.clone();
     let hidden_channels = app.hub.blocklist.hidden_channels.clone();
@@ -1484,10 +1484,10 @@ pub fn render_antigarbage_controls(
 /// Apple Music–inspired full-window «Караоке» view with smoothly lerped cover pigment,
 /// kinetic synced lyrics, ad-libs, sleek scrubber, and organic audio ribbon.
 pub fn render_karaoke_view(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cur = snap.current_track.clone();
     let cur_tid = cur.as_ref().map(|t| t.id).unwrap_or(0);
@@ -2626,11 +2626,11 @@ pub fn render_karaoke_view(
         .unwrap_or_default();
     track_comments.sort_by_key(|c| c.timestamp_ms);
 
-    let build_manual_search = |app: &RustsoundGpuiApp,
+    let build_manual_search = |app: &NimbusGpuiApp,
                                cur: &Option<rc_core::Track>,
                                max_w_px: f32,
                                pal: &GpuiPalette,
-                               cx: &mut Context<RustsoundGpuiApp>| {
+                               cx: &mut Context<NimbusGpuiApp>| {
         let tr_search = cur.clone();
         let tr_retry = cur.clone();
         div()
@@ -3164,7 +3164,7 @@ pub fn render_karaoke_view(
                 })
                 .unwrap_or_default();
 
-            let build_req = |app: &RustsoundGpuiApp,
+            let build_req = |app: &NimbusGpuiApp,
                              cur: &Option<rc_core::Track>,
                              lines: Vec<String>,
                              pal: &GpuiPalette|
@@ -3591,10 +3591,10 @@ pub fn render_karaoke_view(
 
 /// Animated Liquid Glass Queue side drawer with album covers, artist links, durations & unavailable dimming.
 pub fn render_queue_drawer(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let jam_room_opt = app.hub.jam_room.clone();
     let in_jam = jam_room_opt.is_some();
@@ -3963,10 +3963,10 @@ pub fn render_queue_drawer(
 
 /// Floating popups, modals, Command Palette, Perf HUD, Import Review & Toasts.
 pub fn render_overlays(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> Vec<AnyElement> {
     let mut layers: Vec<AnyElement> = Vec::new();
     let act_bg = pal.pill_active_bg;
@@ -5252,7 +5252,7 @@ pub fn render_overlays(
                             center_tick: bool,
                             bounds_cell: Rc<Cell<(f32, f32)>>,
                             pal: &GpuiPalette,
-                            cx: &mut Context<RustsoundGpuiApp>| {
+                            cx: &mut Context<NimbusGpuiApp>| {
             let b_paint = Rc::clone(&bounds_cell);
             let b_down = Rc::clone(&bounds_cell);
             let b_move = Rc::clone(&bounds_cell);
@@ -7562,7 +7562,7 @@ pub fn render_overlays(
                        fg: gpui::Rgba,
                        row_hover: gpui::Rgba,
                        trailing: CtxTrailing,
-                       cx: &mut Context<RustsoundGpuiApp>| {
+                       cx: &mut Context<NimbusGpuiApp>| {
             let hkey = crate::views::hover_key_str(id);
             let ht = crate::views::hover_progress(hkey, 120.0, anim_on);
             let mut row = div()

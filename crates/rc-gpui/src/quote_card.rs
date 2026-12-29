@@ -98,7 +98,6 @@ pub fn render_quote_card(req: &QuoteCardRequest) -> anyhow::Result<RenderedQuote
 }
 
 /// Convenience helper returning only the encoded PNG bytes.
-#[allow(dead_code)]
 pub fn render_quote_card_png(req: &QuoteCardRequest) -> anyhow::Result<Vec<u8>> {
     Ok(render_quote_card(req)?.png_bytes)
 }

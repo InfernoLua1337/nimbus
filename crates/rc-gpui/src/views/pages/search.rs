@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::text_input::ActiveTextField;
 use crate::theme::{GpuiPalette, rgba_u8};
@@ -603,7 +603,7 @@ fn section_heading_row(
     see_all_id: &'static str,
     target_tab: u8,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let mut row = div()
         .w_full()
@@ -643,7 +643,7 @@ fn section_heading_row(
 }
 
 fn artist_card(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
     idx: usize,
     u: &UserProfile,
@@ -651,7 +651,7 @@ fn artist_card(
     avatar_sz: f32,
     dim_empty: bool,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let uid = u.id;
     let empty = is_empty_artist(u);
@@ -824,12 +824,12 @@ fn artist_card(
 }
 
 fn render_top_result_card(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     best: &BestSearchResult,
     tracks_arc: &Arc<Vec<Track>>,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let sh_alpha = if pal.is_light { 18 } else { 58 };
     let hero_wash = linear_gradient(
@@ -1355,13 +1355,13 @@ fn render_top_result_card(
 }
 
 fn render_compact_track_row(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     idx: usize,
     tr: &Track,
     tracks_arc: &Arc<Vec<Track>>,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let this_playing = snap.current_track.as_ref().is_some_and(|c| c.id == tr.id);
     let is_active = snap.state.is_active();
@@ -1603,10 +1603,10 @@ fn render_compact_track_row(
 }
 
 pub fn render_search(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let query_trimmed = app.hub.search_query.trim().to_string();
     let has_query = !query_trimmed.is_empty();

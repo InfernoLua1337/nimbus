@@ -86,7 +86,7 @@ impl TrackAudioBuffer {
             .as_nanos();
         let id = SPOOL_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "rustsound-pcm-{}-{stamp}-{id}.tmp",
+            "nimbus-pcm-{}-{stamp}-{id}.tmp",
             std::process::id()
         ));
         let mut opts = OpenOptions::new();
@@ -128,7 +128,7 @@ impl TrackAudioBuffer {
         });
         let weak = Arc::downgrade(&buf);
         std::thread::Builder::new()
-            .name("rustsound-pcm-cache".into())
+            .name("nimbus-pcm-cache".into())
             .spawn(move || {
                 loop {
                     let Some(b) = weak.upgrade() else {
@@ -159,45 +159,6 @@ impl TrackAudioBuffer {
         } else {
             None
         }
-    }
-    /// Reads all currently decoded stereo PCM from the spool and downmixes + resamples to 16 kHz mono
-    /// for local Whisper ASR alignment. Returns `(pcm_16k_mono, decoded_duration_secs)`.
-    pub fn read_mono_16k_pcm(&self) -> Result<(Vec<f32>, f64)> {
-        let total_frames = self.highest_frame.load(Ordering::Acquire);
-        anyhow::ensure!(total_frames > 0, "Аудио ещё не декодировано");
-        let sr = self.sample_rate.max(8_000) as f64;
-        let dur_secs = total_frames as f64 / sr;
-        let out_len = ((dur_secs * 16_000.0).ceil() as usize).max(1);
-        let mut out = Vec::with_capacity(out_len);
-
-        let path = self.spool.lock().path.clone();
-        let mut file = File::open(path).context("Cannot open PCM for transcription")?;
-
-        let step = sr / 16_000.0;
-        let mut next_src_pos = 0.0_f64;
-        let mut block_start_frame = 0usize;
-        let mut stereo_buf = vec![0.0_f32; 65_536 * 2];
-
-        while block_start_frame < total_frames {
-            let frames_to_read = (total_frames - block_start_frame).min(65_536);
-            let slice = &mut stereo_buf[..frames_to_read * 2];
-            file.read_exact(bytemuck::cast_slice_mut(slice))?;
-            let block_end = block_start_frame + frames_to_read;
-            while (next_src_pos as usize) < block_end {
-                let idx = next_src_pos as usize - block_start_frame;
-                let frac = (next_src_pos - next_src_pos.floor()) as f32;
-                let m0 = 0.5 * (slice[idx * 2] + slice[idx * 2 + 1]);
-                let m1 = if idx + 1 < frames_to_read {
-                    0.5 * (slice[(idx + 1) * 2] + slice[(idx + 1) * 2 + 1])
-                } else {
-                    m0
-                };
-                out.push(m0 + (m1 - m0) * frac);
-                next_src_pos += step;
-            }
-            block_start_frame = block_end;
-        }
-        Ok((out, dur_secs))
     }
     fn fail(&self, message: String) {
         *self.failure.lock() = Some(message);
@@ -1094,7 +1055,7 @@ async fn prepare_track(
                     .as_nanos();
                 let id = SPOOL_ID.fetch_add(1, Ordering::Relaxed);
                 let audio = TemporaryAudio(std::env::temp_dir().join(format!(
-                    "rustsound-source-{}-{stamp}-{id}.tmp",
+                    "nimbus-source-{}-{stamp}-{id}.tmp",
                     std::process::id()
                 )));
                 tokio::time::timeout(
@@ -2140,7 +2101,7 @@ fn write_download_atomically(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let temp_name = format!(".rustsound-{}-{stamp}-{id}", std::process::id());
+    let temp_name = format!(".nimbus-{}-{stamp}-{id}", std::process::id());
     let part = dest.with_file_name(format!("{temp_name}.part"));
     let backup = dest.with_file_name(format!("{temp_name}.bak"));
     let file = OpenOptions::new()
@@ -2531,20 +2492,6 @@ mod tests {
         assert_eq!(win[2], (0.5, -0.5));
     }
     #[test]
-    fn whisper_reads_full_pcm_without_moving_the_playback_reader() {
-        let buffer = TrackAudioBuffer::new(16_000, 1.0).unwrap();
-        let stereo = [0.2, 0.4, 0.5, 0.25, 0.5, 0.75];
-        buffer.write_stereo_at(0, &stereo).unwrap();
-
-        let (mono, duration) = buffer.read_mono_16k_pcm().unwrap();
-        assert_eq!(mono.len(), 3);
-        assert!((mono[0] - 0.3).abs() < 1e-6);
-        assert_eq!(mono[2], 0.625);
-        assert_eq!(duration, 3.0 / 16_000.0);
-        assert_eq!(buffer.read_stereo_range(1, 3).unwrap(), stereo[2..]);
-    }
-
-    #[test]
     fn pcm_restores_pages_after_95_seconds_and_backward_seek() {
         let buf = TrackAudioBuffer::new(44100, 130.0).unwrap();
         let page = vec![0.125f32; CHUNK_FRAMES * 2];
@@ -2568,7 +2515,7 @@ mod tests {
     async fn atomic_download_replaces_existing_file() {
         let id = SPOOL_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rustsound-download-test-{}-{id}",
+            "nimbus-download-test-{}-{id}",
             std::process::id()
         ));
         tokio::fs::create_dir_all(&dir).await.unwrap();

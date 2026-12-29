@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::text_input::ActiveTextField;
 use crate::theme::{GpuiPalette, chrome_glass, rgba_u8};
@@ -16,9 +16,9 @@ use rc_ui_core::i18n::loc;
 /// Full-stage atmospheric Nimbus sign-in screen — calm centered Liquid Glass monolith
 /// with subtle cover-neutral ambient depth and zero topbar clutter.
 pub fn render_auth_screen(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let waiting = matches!(app.hub.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved);
     let saved_cfg = app.hub.api.net().config();

@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{
@@ -381,10 +381,10 @@ pub(crate) fn step_lava_palette(
 }
 
 pub fn render_home(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let wf = app.wave_filter.clone();
     // High-contrast light-on-dark hero typography & adaptive-tinted controls in BOTH Dark and Light themes.

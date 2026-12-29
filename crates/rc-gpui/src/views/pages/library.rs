@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::text_input::ActiveTextField;
 use crate::theme::GpuiPalette;
 use crate::views::pages::render_virtualized_track_list;
@@ -13,10 +13,10 @@ use rc_ui_core::prefs::{LibraryTab, TrackSortMode};
 use std::sync::Arc;
 
 pub fn render_library(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let tab_labels = [
         SharedString::from(LibraryTab::Likes.title()),

@@ -38,9 +38,9 @@ impl Config {
             // Prefer baked-in release compile-time constants over ambient environment variables
             // so untrusted launchers cannot redirect OAuth tokens to a third-party broker.
             let compiled = match key {
-                "RUSTSOUND_SC_CLIENT_ID" => option_env!("RUSTSOUND_SC_CLIENT_ID"),
-                "RUSTSOUND_OAUTH_BROKER" => option_env!("RUSTSOUND_OAUTH_BROKER"),
-                "RUSTSOUND_OAUTH_REDIRECT" => option_env!("RUSTSOUND_OAUTH_REDIRECT"),
+                "NIMBUS_SC_CLIENT_ID" => option_env!("NIMBUS_SC_CLIENT_ID"),
+                "NIMBUS_OAUTH_BROKER" => option_env!("NIMBUS_OAUTH_BROKER"),
+                "NIMBUS_OAUTH_REDIRECT" => option_env!("NIMBUS_OAUTH_REDIRECT"),
                 _ => None,
             };
             compiled
@@ -49,12 +49,12 @@ impl Config {
                 .ok_or(std::env::VarError::NotPresent)
                 .or_else(|_| std::env::var(key))
         };
-        let client_id = get("RUSTSOUND_SC_CLIENT_ID").context("OAuth: не настроен Client ID")?;
+        let client_id = get("NIMBUS_SC_CLIENT_ID").context("OAuth: не настроен Client ID")?;
         let broker = Url::parse(
-            &get("RUSTSOUND_OAUTH_BROKER").context("OAuth: не настроен сервер авторизации")?,
+            &get("NIMBUS_OAUTH_BROKER").context("OAuth: не настроен сервер авторизации")?,
         )?;
         let redirect = Url::parse(
-            &get("RUSTSOUND_OAUTH_REDIRECT").context("OAuth: не настроен Redirect URI")?,
+            &get("NIMBUS_OAUTH_REDIRECT").context("OAuth: не настроен Redirect URI")?,
         )?;
         ensure!(
             !client_id.is_empty()
@@ -178,9 +178,9 @@ async fn wait_callback(listener: TcpListener, redirect: &Url, state: &str) -> Re
         let (status, msg) = match &result {
             Ok(Some(_)) => (
                 "200 OK",
-                "SoundCloud sign-in received. Return to Rustsound.",
+                "SoundCloud sign-in received. Return to Nimbus.",
             ),
-            Err(_) => ("400 Bad Request", "Sign-in cancelled. Return to Rustsound."),
+            Err(_) => ("400 Bad Request", "Sign-in cancelled. Return to Nimbus."),
             _ => ("400 Bad Request", "Invalid sign-in callback."),
         };
         let reply = format!(

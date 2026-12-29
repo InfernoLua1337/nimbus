@@ -2188,7 +2188,7 @@ impl NetClient {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
             let part_path = dest.with_file_name(format!(
-                ".rustsound-{}-{stamp}-{seq}.part",
+                ".nimbus-{}-{stamp}-{seq}.part",
                 std::process::id()
             ));
             let opened = std::fs::OpenOptions::new()

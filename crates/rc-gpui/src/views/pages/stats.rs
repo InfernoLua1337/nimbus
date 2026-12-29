@@ -1,4 +1,4 @@
-use crate::app::{CachedStatsSummary, RustsoundGpuiApp};
+use crate::app::{CachedStatsSummary, NimbusGpuiApp};
 use crate::assets::icon_svg;
 use crate::quote_card::{QuoteCardRequest, render_quote_card_png};
 use crate::theme::{GpuiPalette, rgba_u8};
@@ -330,7 +330,7 @@ fn resolve_recap_render_image(
     Some(decoded)
 }
 
-pub fn on_leave_recap(app: &mut RustsoundGpuiApp) {
+pub fn on_leave_recap(app: &mut NimbusGpuiApp) {
     let (saved_main, saved_vol, was_in) = {
         let mut st = recap_ui().lock();
         if !st.in_recap && st.saved_main.is_none() && st.saved_volume.is_none() {
@@ -637,7 +637,7 @@ fn slide_featured_track(slide: usize, s: &CachedStatsSummary) -> Option<(u64, St
     }
 }
 
-fn resolve_local_track(app: &RustsoundGpuiApp, track_id: u64) -> Option<Track> {
+fn resolve_local_track(app: &NimbusGpuiApp, track_id: u64) -> Option<Track> {
     if track_id == 0 {
         return None;
     }
@@ -658,7 +658,7 @@ fn recap_offset_secs(tr: &Track, from_start: bool) -> f64 {
     }
 }
 
-pub fn warm_recap_audio(app: &RustsoundGpuiApp, s: &CachedStatsSummary, exclude_tid: u64) {
+pub fn warm_recap_audio(app: &NimbusGpuiApp, s: &CachedStatsSummary, exclude_tid: u64) {
     if s.total_plays == 0 || app.hub.jam_is_guest() {
         return;
     }
@@ -681,7 +681,7 @@ pub fn warm_recap_audio(app: &RustsoundGpuiApp, s: &CachedStatsSummary, exclude_
     }
 }
 
-pub fn maybe_background_warm_recap(app: &RustsoundGpuiApp) {
+pub fn maybe_background_warm_recap(app: &NimbusGpuiApp) {
     let Some(plays) = app.stats_data.lock().as_ref().map(|s| s.total_plays) else {
         return;
     };
@@ -694,7 +694,7 @@ pub fn maybe_background_warm_recap(app: &RustsoundGpuiApp) {
     }
 }
 
-fn switch_track_now(app: &mut RustsoundGpuiApp, track_id: u64, from_start: bool) {
+fn switch_track_now(app: &mut NimbusGpuiApp, track_id: u64, from_start: bool) {
     if track_id == 0 || app.hub.jam_is_guest() {
         return;
     }
@@ -1160,7 +1160,7 @@ fn render_arc_ring(frac: f32, size_px: f32, stroke_w: f32, accent: [u8; 3]) -> A
 fn render_avatar_trio(
     urls: Vec<String>,
     size_px: f32,
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     pal: &GpuiPalette,
 ) -> AnyElement {
     let mut row = div().flex().items_center().justify_center().gap(px(14.0));
@@ -1190,7 +1190,7 @@ fn next_cta_pill(
     label: &'static str,
     bg_rgb: [u8; 3],
     target_slide: usize,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let fg = ink_on(bg_rgb);
     div()
@@ -1230,10 +1230,10 @@ fn next_cta_pill(
 }
 
 pub fn render_stats(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let (in_season, film_year, days_left) = is_year_end_season();
 

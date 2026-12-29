@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const SOUNDCLOUD_SIGNIN_URL: &str = "https://soundcloud.com/signin";
-pub const APP_USER_AGENT: &str = concat!("Rustsound/", env!("CARGO_PKG_VERSION"));
+pub const APP_USER_AGENT: &str = concat!("Nimbus/", env!("CARGO_PKG_VERSION"));
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0";
 
 /// Отдельные этапы браузерного входа для понятного статуса в UI.

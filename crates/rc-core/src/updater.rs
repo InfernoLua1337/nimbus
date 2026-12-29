@@ -15,11 +15,11 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = match option_env!("RUSTSOUND_RELEASE_REPO") {
+const REPO: &str = match option_env!("NIMBUS_RELEASE_REPO") {
     Some(s) => s,
     None => "",
 };
-const KEY: &str = match option_env!("RUSTSOUND_UPDATE_PUBLIC_KEY") {
+const KEY: &str = match option_env!("NIMBUS_UPDATE_PUBLIC_KEY") {
     Some(s) => s,
     None => "",
 };
@@ -120,7 +120,7 @@ pub fn asset_url(repo: &str, version: &str) -> Result<String> {
         "Build metadata is not supported in release tags"
     );
     Ok(format!(
-        "https://github.com/{repo}/releases/download/v{version}/Rustsound-Setup.exe"
+        "https://github.com/{repo}/releases/download/v{version}/Nimbus-Setup.exe"
     ))
 }
 fn verify_envelope(raw: &[u8], repo: &str, key: &[u8]) -> Result<UpdateManifest> {
@@ -208,7 +208,7 @@ struct TempUpdate {
 impl Drop for TempUpdate {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = std::fs::remove_file(self.dir.join("Rustsound-Setup.exe"));
+            let _ = std::fs::remove_file(self.dir.join("Nimbus-Setup.exe"));
             let _ = std::fs::remove_dir(&self.dir);
         }
     }
@@ -232,7 +232,7 @@ pub async fn download_and_launch_update(
     ensure!(
         exe.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("rustsound.exe")),
+            .is_some_and(|s| s.eq_ignore_ascii_case("nimbus.exe")),
         "Неизвестный исполняемый файл"
     );
     let install_dir = exe
@@ -243,10 +243,10 @@ pub async fn download_and_launch_update(
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| anyhow::anyhow!("Не удалось получить случайные данные"))?;
-    let dir = std::env::temp_dir().join(format!("Rustsound-Update-{}", hex(&nonce)));
+    let dir = std::env::temp_dir().join(format!("Nimbus-Update-{}", hex(&nonce)));
     std::fs::create_dir(&dir)?;
     let mut temp = TempUpdate { dir, keep: false };
-    let dest = temp.dir.join("Rustsound-Setup.exe");
+    let dest = temp.dir.join("Nimbus-Setup.exe");
     let payload = update.0;
     net.download_to_file(&payload.download_url, &dest, on_progress)
         .await
@@ -292,7 +292,7 @@ pub async fn download_and_launch_update(
 /// Setup keeps a previous EXE; only a successfully rendered app marks it healthy.
 /// Recovery is performed by Setup --restore-previous, never by overwriting a running EXE.
 pub fn mark_startup_ok(exe_dir: &Path) {
-    let backup = exe_dir.join("rustsound.exe.setup-backup");
+    let backup = exe_dir.join("nimbus.exe.setup-backup");
     if let Ok(meta) = std::fs::symlink_metadata(&backup) {
         #[cfg(target_os = "windows")]
         {
@@ -327,7 +327,7 @@ mod tests {
             format: 1,
             version: "0.2.0".into(),
             target: "windows-x86_64".into(),
-            download_url: asset_url("owner/Rustsound", "0.2.0").unwrap(),
+            download_url: asset_url("owner/Nimbus", "0.2.0").unwrap(),
             sha256: "a".repeat(64),
             size: 10,
             changelog: vec![],
@@ -338,16 +338,16 @@ mod tests {
             signature: STANDARD.encode(pair.sign(&payload).as_ref()),
         };
         let raw = serde_json::to_vec(&env).unwrap();
-        assert!(verify_envelope(&raw, "owner/Rustsound", pair.public_key().as_ref()).is_ok());
-        assert!(verify_envelope(&raw, "other/Rustsound", pair.public_key().as_ref()).is_err());
-        assert!(verify_envelope(&raw, "owner/Rustsound", &[0; 32]).is_err());
+        assert!(verify_envelope(&raw, "owner/Nimbus", pair.public_key().as_ref()).is_ok());
+        assert!(verify_envelope(&raw, "other/Nimbus", pair.public_key().as_ref()).is_err());
+        assert!(verify_envelope(&raw, "owner/Nimbus", &[0; 32]).is_err());
         let mut m = m;
         m.size += 1;
         env.payload = STANDARD.encode(serde_json::to_vec(&m).unwrap());
         assert!(
             verify_envelope(
                 &serde_json::to_vec(&env).unwrap(),
-                "owner/Rustsound",
+                "owner/Nimbus",
                 pair.public_key().as_ref()
             )
             .is_err()

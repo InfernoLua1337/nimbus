@@ -329,7 +329,7 @@ impl PerfTelemetry {
     pub fn build_support_report(&self, ctx: &SupportReportContext) -> String {
         let g = self.inner.lock();
         let mut out = String::with_capacity(2048);
-        out.push_str("=== Rustsound Support & Diagnostics Report ===\n");
+        out.push_str("=== Nimbus Support & Diagnostics Report ===\n");
         out.push_str(&format!(
             "App Version: {} ({})\n",
             sanitize_diagnostic_text(&ctx.app_version),
@@ -607,7 +607,7 @@ mod tests {
         let raw = "Error oauth_token=2-292837-999999-secretXYZ \
                    proxy http://alice:hunter2@proxy.example:8080 \
                    cdn https://cf-hls-media.sndcdn.com/track.m3u8?Policy=abc&Signature=def \
-                   path C:\\Users\\IvanPetrov\\AppData\\Local\\Rustsound\\db.sqlite \
+                   path C:\\Users\\IvanPetrov\\AppData\\Local\\Nimbus\\db.sqlite \
                    cookie: session=xyz123";
         let clean = sanitize_diagnostic_text(raw);
         assert!(!clean.contains("secretXYZ"), "token leaked: {clean}");

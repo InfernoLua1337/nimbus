@@ -27,7 +27,7 @@ pub fn is_soundcloud_url(input: &str) -> bool {
 fn inbox_path() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
         .context("Папка локальных данных Windows недоступна")?
-        .join("Rustsound")
+        .join("Nimbus")
         .join("link-inbox"))
 }
 
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn locked_or_unreadable_first_entry_does_not_block_next_url() {
         let tmp = std::env::temp_dir().join(format!(
-            "rustsound-ipc-test-{}",
+            "nimbus-ipc-test-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

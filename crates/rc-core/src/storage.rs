@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SECRET_JSON_PREFIX: &[u8] = b"Rustsound.DPAPI\0";
+const SECRET_JSON_PREFIX: &[u8] = b"Nimbus.DPAPI\0";
+const LEGACY_SECRET_JSON_PREFIX: &[u8] = b"Rustsound.DPAPI\0";
 const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Quick toggle presets for anti-garbage filtering (all off by default).
@@ -180,7 +181,7 @@ pub enum SocialKind {
     Repost = 2,
 }
 
-/// Пути хранения данных Rustsound (автоматически поддерживает `portable.flag` рядом с `rustsound.exe`).
+/// Пути хранения данных Nimbus (автоматически поддерживает `portable.flag` рядом с `nimbus.exe`).
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,
@@ -205,23 +206,33 @@ impl AppPaths {
             exe_dir.join("data")
         } else {
             let base = dirs::config_dir().unwrap_or(exe_dir);
-            let new_root = base.join("Rustsound");
-            let legacy_root = base.join("RustCloud");
-            if !new_root.exists() && legacy_root.exists() {
-                std::fs::rename(&legacy_root, &new_root).with_context(|| {
-                    format!("Не удалось перенести папку данных {}. Повтори запуск после закрытия старой версии.", legacy_root.display())
-                })?;
+            let new_root = base.join("Nimbus");
+            let legacy_roots = [base.join("Rustsound"), base.join("RustCloud")];
+            if !new_root.exists() {
+                for legacy_root in legacy_roots {
+                    if legacy_root.exists() {
+                        std::fs::rename(&legacy_root, &new_root).with_context(|| {
+                            format!("Не удалось перенести папку данных {}. Повтори запуск после закрытия старой версии.", legacy_root.display())
+                        })?;
+                        break;
+                    }
+                }
             }
             new_root
         };
 
-        let db_path = root.join("rustsound.db");
-        let legacy_db = root.join("rustcloud.db");
-        if !db_path.try_exists()? && legacy_db.try_exists()? {
-            migrate_legacy_database(&legacy_db, &db_path)?;
+        let db_path = root.join("nimbus.db");
+        let legacy_db_rustsound = root.join("rustsound.db");
+        let legacy_db_rustcloud = root.join("rustcloud.db");
+        if !db_path.try_exists()? && legacy_db_rustsound.try_exists()? {
+            migrate_legacy_database(&legacy_db_rustsound, &db_path)?;
+        } else if !db_path.try_exists()? && legacy_db_rustcloud.try_exists()? {
+            migrate_legacy_database(&legacy_db_rustcloud, &db_path)?;
         } else if !db_path.try_exists()?
-            && !legacy_db.try_exists()?
-            && root.join("rustcloud.db-wal").try_exists()?
+            && !legacy_db_rustsound.try_exists()?
+            && !legacy_db_rustcloud.try_exists()?
+            && (root.join("rustsound.db-wal").try_exists()?
+                || root.join("rustcloud.db-wal").try_exists()?)
         {
             anyhow::bail!(
                 "В {} остался журнал старой базы. Создай копию папки перед восстановлением.",
@@ -392,7 +403,7 @@ impl Storage {
         {
             let bak = paths
                 .db_path
-                .with_file_name(format!("rustsound.db.v{old_ver}.bak"));
+                .with_file_name(format!("nimbus.db.v{old_ver}.bak"));
             if !bak.exists()
                 && let Some(bak_str) = bak.to_str()
             {
@@ -512,7 +523,10 @@ impl Storage {
         let Some(data) = data else {
             return Ok(None);
         };
-        let value = if let Some(cipher) = data.strip_prefix(SECRET_JSON_PREFIX) {
+        let value = if let Some(cipher) = data
+            .strip_prefix(SECRET_JSON_PREFIX)
+            .or_else(|| data.strip_prefix(LEGACY_SECRET_JSON_PREFIX))
+        {
             serde_json::from_slice(&dpapi::unprotect_bytes(cipher)?)?
         } else {
             let value = serde_json::from_slice(&data)?;
@@ -1601,12 +1615,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-test-{name}-{}-{time}",
+            "nimbus-test-{name}-{}-{time}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("artwork"),
             waveform_cache: root.join("waveforms"),

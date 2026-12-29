@@ -63,7 +63,6 @@ fn is_graphics_panic_location(loc: &str) -> bool {
         "directx_atlas",
         "d3d11",
         "dxgi",
-        "wgpu",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -151,7 +150,7 @@ fn main() {
         if warp_mode {
             // SAFETY: No background threads have been spawned yet in `main()`.
             unsafe {
-                std::env::set_var("RUSTSOUND_GPUI_WARP", "1");
+                std::env::set_var("NIMBUS_GPUI_WARP", "1");
             }
         }
     }
@@ -358,11 +357,7 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
                 }
             }
             let title_nimbus: Vec<u16> = "Nimbus\0".encode_utf16().collect();
-            let title_legacy: Vec<u16> = "Rustsound\0".encode_utf16().collect();
-            let mut hwnd = FindWindowW(std::ptr::null(), title_nimbus.as_ptr());
-            if hwnd.is_null() {
-                hwnd = FindWindowW(std::ptr::null(), title_legacy.as_ptr());
-            }
+            let hwnd = FindWindowW(std::ptr::null(), title_nimbus.as_ptr());
             if !hwnd.is_null() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);

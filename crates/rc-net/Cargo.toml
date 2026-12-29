@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Lightweight pure-Rust anti-block networking core for Rustsound (DoH + CloudFront Edge + User-Space TLS SNI Desync + Local SOCKS5/HTTP Bridge)"
+description = "Lightweight pure-Rust anti-block networking core for Nimbus (DoH + CloudFront Edge + User-Space TLS SNI Desync + Local SOCKS5/HTTP Bridge)"
 
 [dependencies]
 tokio.workspace = true

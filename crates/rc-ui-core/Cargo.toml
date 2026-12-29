@@ -4,11 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "UI-agnostic shared state, domain controllers, telemetry, animations, i18n, prefs, themes, and Windows helpers for Rustsound (egui & GPUI)"
-
-[features]
-default = ["local-asr"]
-local-asr = []
+description = "UI-agnostic shared state, domain controllers, telemetry, animations, i18n, prefs, themes, and Windows helpers for Nimbus"
 
 [dependencies]
 rc-net.workspace = true

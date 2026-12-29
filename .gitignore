@@ -2,7 +2,6 @@
 /target/
 /target-*/
 /dist/
-/rc-jam-server
 *.exe
 *.msi
 *.zip
@@ -10,18 +9,38 @@
 *.rar
 *.tar.gz
 *.pdb
+*.d
 *.elf
 *.out
 SHA256SUMS.txt
 release-manifest.json
 latest.json
 
-# Local reference materials, screenshots, and media
+# Server binaries, deployments, sockets, and local state
+/crates/rc-jam-server/
+/rc-jam-server
+/rc-jam-server.exe
+/deploy/
+/server-deploy/
+/ptero/
+/ptero-node/
+*-ptero*
+*_ptero*
+*.service
+*.sock
+*.pid
+state.json
+caddyfile.local
+nginx.local.conf
+
+# Local companion apps, website, reference materials, and media
+/nimbus-web/
+/tiktok-widget/
 /_ref/
 /wallpapers-local/
 /docs/images/telegram-avatar.png
-/tiktok-widget/
 /node_modules/
+/promo/
 
 # Local data, databases, and logs
 /data/
@@ -58,6 +77,7 @@ crash.log
 /secrets/
 /release-config.json
 /oauth-broker/config.local.*
+/oauth-broker/*.local.*
 
 # IDE, OS, and editor junk
 /.idea/
@@ -72,3 +92,4 @@ Desktop.ini
 # Python cache (oauth-broker / helper scripts)
 __pycache__/
 *.pyc
+*.pyo

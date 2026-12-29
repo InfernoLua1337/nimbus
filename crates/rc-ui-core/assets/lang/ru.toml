@@ -1,4 +1,4 @@
-# Rustsound Russian translation
+# Nimbus Russian translation
 
 # Навигация
 nav.home = "Главная"
@@ -94,7 +94,7 @@ layout.done = "Готово"
 
 # Виджеты на рабочем столе
 widgets.title = "Виджеты на рабочем столе"
-widgets.desc = "Прозрачные безрамочные окна поверх рабочего стола внутри процесса Rustsound без лишней нагрузки."
+widgets.desc = "Прозрачные безрамочные окна поверх рабочего стола внутри процесса Nimbus без лишней нагрузки."
 widgets.now_playing = "Виджет «Сейчас играет»"
 widgets.visualizer = "Виджет «Визуализатор»"
 widgets.stats = "Виджет «Статистика месяца»"

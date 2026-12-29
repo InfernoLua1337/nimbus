@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$Repository,
-    [string]$KeyPath = (Join-Path $env:USERPROFILE '.rustsound-release-keys\release.pk8')
+    [string]$KeyPath = (Join-Path $env:USERPROFILE '.nimbus-release-keys\release.pk8')
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

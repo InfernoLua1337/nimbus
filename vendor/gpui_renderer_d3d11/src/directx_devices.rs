@@ -104,7 +104,7 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 
 #[inline]
 fn warp_requested() -> bool {
-    ["RUSTSOUND_GPUI_WARP", "GPUI_FORCE_WARP"]
+    ["NIMBUS_GPUI_WARP", "GPUI_FORCE_WARP"]
         .into_iter()
         .any(|var| {
             std::env::var(var)

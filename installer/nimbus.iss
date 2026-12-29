@@ -1,7 +1,7 @@
 #define AppName "Nimbus"
 #define AppVersion "1.0.0"
 #define AppPublisher "Nimbus"
-#define AppURL "https://github.com/InfernoLua1337/nimbus"
+#define AppURL "https://github.com/NimbusMusic/nimbus"
 #define AppExeName "nimbus.exe"
 
 [Setup]

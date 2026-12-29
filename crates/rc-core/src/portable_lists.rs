@@ -60,7 +60,7 @@ pub fn export_tracks_m3u8(tracks: &[Track]) -> String {
             out.push_str(link);
             out.push('\n');
         } else {
-            out.push_str(&format!("rustsound://track/{}\n", tr.id));
+            out.push_str(&format!("nimbus://track/{}\n", tr.id));
         }
     }
     out

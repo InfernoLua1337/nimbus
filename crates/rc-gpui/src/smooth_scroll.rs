@@ -182,32 +182,6 @@ impl SmoothScrollBank {
         });
     }
 
-    /// Smoothly scrolls vertically to an exact absolute offset (`target_y <= 0.0`).
-    /// Idempotent: calling repeatedly with the same target never drifts further down.
-    pub fn scroll_to_y(&mut self, key: impl Into<ScrollKey>, target_y: f32) {
-        let entry = self.axes.entry(key.into()).or_default();
-        let cur = f32::from(entry.handle.offset().y);
-        let max_off = f32::from(entry.handle.max_offset().y);
-        let max_neg = if max_off > 0.5 { -max_off } else { -160_000.0 };
-        let clamped = target_y.clamp(max_neg, 0.0);
-        if !entry.active_y {
-            entry.current_y = cur;
-            entry.just_started_y = true;
-        }
-        entry.target_y = clamped;
-        if (entry.target_y - entry.current_y).abs() > 0.45 {
-            entry.active_y = true;
-        } else {
-            entry.current_y = clamped.round();
-            entry.target_y = entry.current_y;
-            entry.active_y = false;
-            entry.handle.set_offset(Point {
-                x: entry.handle.offset().x,
-                y: px(entry.current_y),
-            });
-        }
-    }
-
     pub fn push_wheel_y(
         &mut self,
         key: impl Into<ScrollKey>,
@@ -265,11 +239,6 @@ impl SmoothScrollBank {
 
     /// Advances all active smooth scroll springs. Keeps subpixel continuity while moving
     /// (avoiding integer-rounding staircase judder at high Hz) and snaps to whole pixels on settle.
-    #[allow(dead_code)]
-    pub fn step(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
-        self.step_with_hz(dt_secs, 60, animations_enabled)
-    }
-
     pub fn step_with_hz(&mut self, dt_secs: f32, monitor_hz: u32, animations_enabled: bool) -> bool {
         let first_frame_max_dt = (1.0 / monitor_hz.clamp(30, 360) as f32).clamp(0.004, 1.0 / 60.0);
         let mut any_active = false;

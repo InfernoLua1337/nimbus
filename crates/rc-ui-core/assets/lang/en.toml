@@ -1,4 +1,4 @@
-# Rustsound English (default) translation
+# Nimbus English (default) translation
 
 # Navigation
 nav.home = "Home"
@@ -94,7 +94,7 @@ layout.done = "Done"
 
 # Desktop Widgets
 widgets.title = "Desktop Widgets"
-widgets.desc = "Frameless transparent overlay windows running inside Rustsound with minimal overhead."
+widgets.desc = "Frameless transparent overlay windows running inside Nimbus with minimal overhead."
 widgets.now_playing = "Now Playing Widget"
 widgets.visualizer = "Spectrum Visualizer Widget"
 widgets.stats = "Monthly Stats Widget"

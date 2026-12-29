@@ -6,23 +6,16 @@ function Invoke-CheckedCargo([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed: $($Arguments -join ' ')" }
 }
 
-Write-Host "[1/6] Workspace check (egui-ui)..."
+Write-Host "[1/4] Workspace check..."
 Invoke-CheckedCargo @('check', '--workspace', '--all-targets', '--locked')
 
-Write-Host "[2/6] Workspace tests..."
+Write-Host "[2/4] Workspace tests..."
 Invoke-CheckedCargo @('test', '--workspace', '--locked')
 
-Write-Host "[3/6] Strict Clippy (egui-ui)..."
+Write-Host "[3/4] Strict Clippy..."
 Invoke-CheckedCargo @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
 
-Write-Host "[4/6] GPUI check & strict Clippy..."
-Invoke-CheckedCargo @('check', '-p', 'rc-app', '--no-default-features', '--features', 'gpui-ui', '--all-targets', '--locked')
-Invoke-CheckedCargo @('clippy', '-p', 'rc-app', '-p', 'rc-gpui', '--no-default-features', '--features', 'gpui-ui', '--all-targets', '--locked', '--', '-D', 'warnings')
-
-Write-Host "[5/6] Installer strict Clippy..."
-Invoke-CheckedCargo @('clippy', '-p', 'rc-installer', '--all-targets', '--locked', '--', '-D', 'warnings')
-
-Write-Host "[6/6] OAuth broker Python unit tests..."
+Write-Host "[4/4] OAuth broker Python unit tests..."
 & python -m unittest discover -s oauth-broker -v
 if ($LASTEXITCODE -ne 0) { throw "OAuth broker unit tests failed" }
 

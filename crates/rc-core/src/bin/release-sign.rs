@@ -40,7 +40,7 @@ fn main() -> Result<()> {
             );
             ensure!(
                 Path::new(setup).file_name().and_then(|n| n.to_str())
-                    == Some("Rustsound-Setup.exe"),
+                    == Some("Nimbus-Setup.exe"),
                 "Unexpected installer name"
             );
             let file = std::fs::File::open(setup)?;
@@ -78,7 +78,7 @@ fn main() -> Result<()> {
             std::fs::write(output, json)?;
         }
         _ => bail!(
-            "Usage: release-sign keygen <key> | public-key <key> | sign <key> <owner/repo> <public-base64> <Rustsound-Setup.exe> <latest.json> <notes.txt>"
+            "Usage: release-sign keygen <key> | public-key <key> | sign <key> <owner/repo> <public-base64> <Nimbus-Setup.exe> <latest.json> <notes.txt>"
         ),
     }
     Ok(())

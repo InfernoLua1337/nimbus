@@ -18,4 +18,4 @@
 ### Ограничения
 Доступность треков, лайков и входа зависит от SoundCloud. Для экспорта MP4 нужен установленный `ffmpeg`. Внешний вид Discord RPC зависит от клиента Discord.
 
-[Telegram](https://t.me/nimbusclient) · [Сообщить о проблеме](https://github.com/InfernoLua1337/nimbus/issues) · [Исходный код (GPL-3.0-only)](https://github.com/InfernoLua1337/nimbus)
+[Telegram](https://t.me/nimbusclient) · [Сообщить о проблеме](https://github.com/NimbusMusic/nimbus/issues) · [Исходный код (GPL-3.0-only)](https://github.com/NimbusMusic/nimbus)

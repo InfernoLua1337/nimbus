@@ -103,7 +103,7 @@ impl WindowsSmtc {
             if let Ok(music) = updater.MusicProperties() {
                 let _ = music.SetTitle(&HSTRING::from(track.title.as_str()));
                 let _ = music.SetArtist(&HSTRING::from(track.user.display_name()));
-                let _ = music.SetAlbumTitle(&HSTRING::from("Rustsound · SoundCloud"));
+                let _ = music.SetAlbumTitle(&HSTRING::from("Nimbus · SoundCloud"));
             }
             let _ = updater.Update();
         }

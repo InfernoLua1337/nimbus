@@ -4,7 +4,7 @@ pub mod pages;
 pub mod settings;
 pub mod shell;
 
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::smooth_scroll::ScrollKey;
 use crate::theme::{GpuiPalette, rgba_u8};
@@ -235,12 +235,6 @@ pub fn tab_transition_progress(key: &'static str, current_value: u64, animated: 
 pub fn has_active_tab_transitions() -> bool {
     let map = tab_anim_store().lock();
     map.values().any(|e| e.progress < 0.998)
-}
-
-#[inline]
-#[allow(dead_code)]
-pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -485,7 +479,7 @@ fn scrub_active_drag_key() -> &'static Mutex<Option<u64>> {
 /// - Soft silky shimmer sweep when `is_loading` is `true` (never shows stale previous progress).
 #[allow(clippy::too_many_arguments)]
 pub fn render_timeline_scrubber(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     id: &'static str,
     prog: f32,
     buf_frac: f32,
@@ -494,7 +488,7 @@ pub fn render_timeline_scrubber(
     locked: bool,
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let hkey = hover_key_str(id);
     if !app.scrub_dragging {
@@ -842,7 +836,7 @@ pub fn render_timeline_scrubber(
 /// playback position NEVER moves or sticks to the cursor unless Left mouse button is held down.
 #[allow(clippy::too_many_arguments)]
 pub fn render_dock_rail_scrubber(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     id: &'static str,
     prog: f32,
     buf_frac: f32,
@@ -851,7 +845,7 @@ pub fn render_dock_rail_scrubber(
     locked: bool,
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let hkey = hover_key_str(id);
     if !app.scrub_dragging {
@@ -1277,12 +1271,12 @@ pub fn pick_spaced_comments<'a>(
 /// - Horizontal scrolling triggers via Shift+Wheel, native horizontal wheel/trackpad swipe
 ///   (`dx.abs() > 0.5 && dx.abs() >= dy.abs()`), or the header `< >` buttons.
 pub fn horizontal_shelf_scroll<I>(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id: impl Into<ElementId>,
     key: impl Into<ScrollKey>,
     gap_px: f32,
     pad_bottom: f32,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
     children: I,
 ) -> AnyElement
 where
@@ -1341,7 +1335,7 @@ pub fn shelf_scroll_arrows(
     arrow_id: &'static str,
     arrow_idx: usize,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let scroll_key: ScrollKey = key.into();
     let transp = rgba_u8(0, 0, 0, 0);
@@ -1397,7 +1391,7 @@ pub fn shelf_header_with_arrows(
     arrow_id: &'static str,
     arrow_idx: usize,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     div()
         .w_full()
@@ -1593,7 +1587,7 @@ pub fn icon_btn_smooth(
     hover_bg: Rgba,
     scale_boost: f32,
     animated: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let hkey = hover_key_str(hover_tag);
     let t = hover_progress(hkey, 140.0, animated);
@@ -1762,7 +1756,7 @@ pub fn artist_name_link(
     hover_color: Rgba,
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     artist_name_link_with(
         id,
@@ -1799,11 +1793,11 @@ pub fn artist_name_link_with<F>(
     hover_color: Rgba,
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
     on_click: F,
 ) -> AnyElement
 where
-    F: Fn(&mut RustsoundGpuiApp, &mut Context<RustsoundGpuiApp>) + 'static,
+    F: Fn(&mut NimbusGpuiApp, &mut Context<NimbusGpuiApp>) + 'static,
 {
     let text = name.into();
     if !enabled {
@@ -1885,7 +1879,7 @@ pub fn action_pill_smooth(
     hover_fg: Rgba,
     pal: &GpuiPalette,
     animated: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let hkey = hover_key_str(hover_tag);
     let t = hover_progress(hkey, 135.0, animated);
@@ -1945,7 +1939,7 @@ pub fn glass_capsule(pal: &GpuiPalette, radius: f32) -> gpui::Div {
 
 /// Animated gliding Liquid Glass pill bar using critically-damped spring physics (`k=320, damp=35.8`).
 pub fn sliding_pill_bar<F>(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     key: &'static str,
     labels: &[SharedString],
     active_idx: Option<usize>,
@@ -1955,11 +1949,11 @@ pub fn sliding_pill_bar<F>(
     active_bg: Rgba,
     pal: &GpuiPalette,
     is_glass: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
     on_select: F,
 ) -> AnyElement
 where
-    F: Fn(&mut RustsoundGpuiApp, usize, &mut Context<RustsoundGpuiApp>) + Clone + 'static,
+    F: Fn(&mut NimbusGpuiApp, usize, &mut Context<NimbusGpuiApp>) + Clone + 'static,
 {
     let transp = rgba_u8(0, 0, 0, 0);
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();
@@ -2221,7 +2215,7 @@ pub fn text_box_display_with_state(
 
 /// Borderless track tile with hover play overlay, active indicator, quick-like heart & Mood Lens trigger.
 pub fn borderless_track_tile(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
     idx: usize,
     track: &Track,
@@ -2230,7 +2224,7 @@ pub fn borderless_track_tile(
     is_playing_track: bool,
     unavailable: bool,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let art_url = track
         .small_artwork_url()
@@ -2505,14 +2499,14 @@ pub fn borderless_track_tile(
 
 /// Borderless playlist / mix tile with hover Mood Lens & crisp typography.
 pub fn borderless_playlist_tile(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
     idx: usize,
     pl: &Playlist,
     subtitle: String,
     tile_w: f32,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let art_url = pl
         .small_artwork_url()
@@ -2729,11 +2723,11 @@ pub fn interactive_waveform<F>(
     height_px: f32,
     segs: usize,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
     on_seek: F,
 ) -> AnyElement
 where
-    F: Fn(&mut RustsoundGpuiApp, f32, &mut Context<RustsoundGpuiApp>) + 'static,
+    F: Fn(&mut NimbusGpuiApp, f32, &mut Context<NimbusGpuiApp>) + 'static,
 {
     let segs = segs.max(8);
     let upper_max = (height_px * 0.66).max(12.0);

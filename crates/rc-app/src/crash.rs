@@ -41,7 +41,7 @@ fn detect_crash_dir() -> PathBuf {
     } else {
         dirs::config_dir()
             .unwrap_or(exe_dir)
-            .join("Rustsound")
+            .join("Nimbus")
             .join("crashes")
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Standard transition presets matching the Rustsound motion specification.
+/// Standard transition presets matching the Nimbus motion specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnimKind {
     /// Main interface reveal after first frame is ready (280 ms).

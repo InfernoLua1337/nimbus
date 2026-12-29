@@ -576,8 +576,8 @@ impl LyricCrossfade {
         (&self.previous, out_a, &self.current, in_a)
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     fn is_animating(&self) -> bool {
         self.progress < 1.0
     }

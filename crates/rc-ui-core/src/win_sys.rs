@@ -128,12 +128,11 @@ mod win_reg {
     }
 }
 
-/// Checks `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rustsound` via native Win32 Registry API
-/// (zero synchronous `reg.exe` subprocess spawns).
+/// Checks `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Nimbus` (or legacy `Rustsound`)
+/// via native Win32 Registry API (zero synchronous `reg.exe` subprocess spawns).
 #[cfg(target_os = "windows")]
 pub fn is_windows_autostart_enabled() -> bool {
     let subkey = win_reg::to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = win_reg::to_wide("Rustsound");
     let mut hkey: isize = 0;
     unsafe {
         if win_reg::RegOpenKeyExW(
@@ -146,18 +145,26 @@ pub fn is_windows_autostart_enabled() -> bool {
         {
             return false;
         }
-        let mut reg_type: u32 = 0;
-        let mut size: u32 = 0;
-        let status = win_reg::RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut reg_type,
-            std::ptr::null_mut(),
-            &mut size,
-        );
+        let mut found = false;
+        for name in ["Nimbus", "Rustsound"] {
+            let value_name = win_reg::to_wide(name);
+            let mut reg_type: u32 = 0;
+            let mut size: u32 = 0;
+            let status = win_reg::RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            if status == win_reg::ERROR_SUCCESS && size > 0 {
+                found = true;
+                break;
+            }
+        }
         win_reg::RegCloseKey(hkey);
-        status == win_reg::ERROR_SUCCESS && size > 0
+        found
     }
 }
 
@@ -166,11 +173,13 @@ pub fn is_windows_autostart_enabled() -> bool {
     false
 }
 
-/// Enables or disables autostart via native Win32 Registry API (`advapi32`).
+/// Enables or disables autostart via native Win32 Registry API (`advapi32`),
+/// automatically migrating away from legacy `Rustsound` registry entries.
 #[cfg(target_os = "windows")]
 pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> bool {
     let subkey = win_reg::to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = win_reg::to_wide("Rustsound");
+    let value_name = win_reg::to_wide("Nimbus");
+    let legacy_name = win_reg::to_wide("Rustsound");
     let mut hkey: isize = 0;
     unsafe {
         if win_reg::RegOpenKeyExW(
@@ -192,19 +201,24 @@ pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> bool {
                 };
                 let wide_val = win_reg::to_wide(&cmd);
                 let byte_len = (wide_val.len() * std::mem::size_of::<u16>()) as u32;
-                win_reg::RegSetValueExW(
+                let wrote = win_reg::RegSetValueExW(
                     hkey,
                     value_name.as_ptr(),
                     0,
                     win_reg::REG_SZ,
                     wide_val.as_ptr().cast(),
                     byte_len,
-                ) == win_reg::ERROR_SUCCESS
+                ) == win_reg::ERROR_SUCCESS;
+                if wrote {
+                    let _ = win_reg::RegDeleteValueW(hkey, legacy_name.as_ptr());
+                }
+                wrote
             } else {
                 false
             }
         } else {
             let res = win_reg::RegDeleteValueW(hkey, value_name.as_ptr());
+            let _ = win_reg::RegDeleteValueW(hkey, legacy_name.as_ptr());
             res == win_reg::ERROR_SUCCESS || res == 2
         };
         win_reg::RegCloseKey(hkey);

@@ -5,8 +5,9 @@ use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
-const ENTROPY: &[u8] = b"Rustsound.Windows.DPAPI.Session.v1";
-const LEGACY_ENTROPY: &[u8] = b"RustCloud.Windows.DPAPI.Session.v1";
+const ENTROPY: &[u8] = b"Nimbus.Windows.DPAPI.Session.v1";
+const LEGACY_RUSTSOUND_ENTROPY: &[u8] = b"Rustsound.Windows.DPAPI.Session.v1";
+const LEGACY_RUSTCLOUD_ENTROPY: &[u8] = b"RustCloud.Windows.DPAPI.Session.v1";
 
 /// Шифрует произвольные байты (например `oauth_token`) через нативный Windows DPAPI
 /// с привязкой к текущему пользователю Windows.
@@ -59,7 +60,8 @@ pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     unprotect_with_entropy(cipher, ENTROPY)
-        .or_else(|_| unprotect_with_entropy(cipher, LEGACY_ENTROPY))
+        .or_else(|_| unprotect_with_entropy(cipher, LEGACY_RUSTSOUND_ENTROPY))
+        .or_else(|_| unprotect_with_entropy(cipher, LEGACY_RUSTCLOUD_ENTROPY))
 }
 
 fn unprotect_with_entropy(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {

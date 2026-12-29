@@ -9,7 +9,7 @@ mod text_input;
 mod theme;
 mod views;
 
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::images::GpuiImageStore;
 use crate::theme::backdrop_appearance;
 use gpui::{
@@ -156,7 +156,7 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             let entity = cx.new(|_| {
-                RustsoundGpuiApp::new(
+                NimbusGpuiApp::new(
                     hub,
                     audio,
                     images,
@@ -202,7 +202,7 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                                     // Drain tray commands even while hidden (SW_HIDE suppresses WM_PAINT).
                                     app.drain_tray_and_ipc(window, cx);
                                     let _ = app.process_global_hotkey_likes(cx);
-                                    let hwnd = RustsoundGpuiApp::window_hwnd(window);
+                                    let hwnd = NimbusGpuiApp::window_hwnd(window);
                                     if !rc_ui_core::win_sys::is_window_effectively_hidden(hwnd) {
                                         window.refresh();
                                     }

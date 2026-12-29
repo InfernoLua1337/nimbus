@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::text_input::ActiveTextField;
 use crate::theme::{GpuiPalette, rgba_u8};
@@ -167,12 +167,12 @@ pub fn pause_ambient_canvas() {
 /// Uses its own isolated hover/parallax store and calm low-amplitude breathing so it never
 /// fights the Now Playing sidebar or jitters on large cover sizes.
 pub fn render_karaoke_ambient_cover(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     size_px: f32,
     radius_px: f32,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();
     let is_lite = app.hub.prefs.performance_profile.is_lite();
@@ -583,7 +583,7 @@ pub fn is_topbar_collapse_animating() -> bool {
     st.collapse_t > 0.002 && st.collapse_t < 0.998
 }
 
-fn active_page_scroll_y(app: &mut RustsoundGpuiApp) -> f32 {
+fn active_page_scroll_y(app: &mut NimbusGpuiApp) -> f32 {
     match app.hub.page {
         NavPage::Home => app.smooth_scroll.current_y("home_scroll"),
         NavPage::Feed => app.smooth_scroll.current_y("feed_cards_scroll"),
@@ -610,11 +610,11 @@ fn active_page_scroll_y(app: &mut RustsoundGpuiApp) -> f32 {
 }
 
 fn render_win_controls_cluster(
-    app: &RustsoundGpuiApp,
+    app: &NimbusGpuiApp,
     pal: &GpuiPalette,
     anim_on: bool,
     pill_chrome: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let transp = rgba_u8(0, 0, 0, 0);
     let inner = div()
@@ -700,9 +700,9 @@ fn render_win_controls_cluster(
 
 /// Ultra-minimal frameless window controls bar for Auth screen (no logo, search, or nav).
 pub fn render_window_controls_only(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();
     div()
@@ -730,9 +730,9 @@ pub fn render_window_controls_only(
 /// Borderless Nimbus top bar with floating Liquid Glass capsules, auto-collapse on deep scroll,
 /// and responsive breakpoints.
 pub fn render_topbar(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cur_page = app.hub.page;
     let can_back = app.hub.can_go_back();
@@ -1652,7 +1652,6 @@ pub fn render_lyric_line_with_adlibs(
 
 /// Apple Music–style word-by-word time-sync glow renderer for the active Karaoke line.
 /// Smoothly illuminates each word from dimmed to full brightness (and warm accent for parenthesized ad-libs).
-#[allow(dead_code)]
 pub fn render_karaoke_word_sync_line(
     text: &str,
     word_fills: Option<&[f32]>,
@@ -1715,10 +1714,10 @@ pub fn render_karaoke_word_sync_line(
 
 /// Spotify-style Liquid Glass «Сейчас играет» side panel (Right default / Left / Hidden).
 pub fn render_now_playing_panel(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cur = app
         .visual_track_override
@@ -3648,10 +3647,10 @@ pub fn render_now_playing_panel(
 /// full-width top progress rail (tooltip floats cleanly in open air above the deck, zero overlap!),
 /// sculptural luminous Play key, unified recessed tool capsule, and live cover-reactive glass.
 pub fn render_bottom_player(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cur = snap.current_track.clone();
     let art = app

@@ -4,11 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "GPUI 0.3.0 hardware-accelerated desktop UI for Rustsound (Direct3D 11 + DirectComposition + WARP fallback)"
-
-[features]
-default = ["local-asr"]
-local-asr = ["rc-ui-core/local-asr"]
+description = "GPUI 0.3.0 hardware-accelerated desktop UI for Nimbus (Direct3D 11 + DirectComposition + WARP fallback)"
 
 [dependencies]
 rc-net.workspace = true

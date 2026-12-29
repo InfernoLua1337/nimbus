@@ -446,7 +446,7 @@ struct SharedBuffers {
     desired_device: Option<String>,
 }
 
-/// Переписанный потокобезопасный аудиодвижок Rustsound:
+/// Переписанный потокобезопасный аудиодвижок Nimbus:
 /// lock-free real-time путь, кубический ресемплинг Catmull-Rom, чанковый буфер, предзагрузка (gapless),
 /// горячее переключение устройств вывода и сохранение сессии (без кроссфейда).
 pub struct AudioEngine {
@@ -736,7 +736,7 @@ impl AudioEngine {
         let atomics_bg = atomics;
         let alive_bg = alive;
         let _ = std::thread::Builder::new()
-            .name("rustsound-audio-events".into())
+            .name("nimbus-audio-events".into())
             .spawn(move || {
                 let _ = atomics_bg.event_thread.set(std::thread::current());
                 while alive_bg.load(Ordering::Relaxed) {
@@ -1098,22 +1098,6 @@ impl AudioEngine {
             anyhow::bail!("{error}");
         }
         Ok(buffer.fully_loaded.load(Ordering::Acquire).then(|| buffer.clone()))
-    }
-
-    /// Extracts currently decoded PCM as 16 kHz mono for local Whisper ASR alignment.
-    pub fn extract_current_track_pcm_16k(&self) -> anyhow::Result<(u64, Vec<f32>, f64)> {
-        let track_id = self
-            .current_track()
-            .map(|t| t.id)
-            .ok_or_else(|| anyhow::anyhow!("Сначала включите трек"))?;
-        let buf = self
-            .shared
-            .lock()
-            .buffer
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Буфер аудио ещё не готов — подождите 1–2 секунды"))?;
-        let (pcm, dur) = buf.read_mono_16k_pcm()?;
-        Ok((track_id, pcm, dur))
     }
 
     /// Monotonic generation token incremented on every track switch or new play request.
@@ -4494,7 +4478,7 @@ async fn submit_listenbrainz_scrobble(
                 "artist_name": track.user.display_name(),
                 "track_name": track.title,
                 "additional_info": {
-                    "media_player": "Rustsound",
+                    "media_player": "Nimbus",
                     "origin_url": track.permalink_url.as_deref().unwrap_or("https://soundcloud.com")
                 }
             }
@@ -4582,12 +4566,12 @@ fn hidden_window_background_loop_advances_once_and_handles_repeat_and_sleep() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "rustsound-hidden-bg-loop-{}-{tick}",
+        "nimbus-hidden-bg-loop-{}-{tick}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
     let paths = rc_core::AppPaths {
-        db_path: root.join("rustsound.db"),
+        db_path: root.join("nimbus.db"),
         is_portable: true,
         artwork_cache: root.join("art"),
         waveform_cache: root.join("wave"),
@@ -4714,12 +4698,12 @@ fn stress_100_rapid_track_switches_clear_ab_loop_and_preserve_session() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "rustsound-switch100-{}-{tick}",
+        "nimbus-switch100-{}-{tick}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
     let paths = rc_core::AppPaths {
-        db_path: root.join("rustsound.db"),
+        db_path: root.join("nimbus.db"),
         is_portable: true,
         artwork_cache: root.join("art"),
         waveform_cache: root.join("wave"),
@@ -4830,12 +4814,12 @@ fn seek_clears_stale_mix_state_and_bumps_generation() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "rustsound-seek-mix-reset-{}-{tick}",
+        "nimbus-seek-mix-reset-{}-{tick}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
     let paths = rc_core::AppPaths {
-        db_path: root.join("rustsound.db"),
+        db_path: root.join("nimbus.db"),
         is_portable: true,
         artwork_cache: root.join("art"),
         waveform_cache: root.join("wave"),
@@ -4897,12 +4881,12 @@ mod regression_tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-{prefix}-{}-{tick}",
+            "nimbus-{prefix}-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let paths = rc_core::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),
@@ -5278,12 +5262,12 @@ mod regression_tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-restore-pos-{}-{tick}",
+            "nimbus-restore-pos-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let paths = rc_core::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),

@@ -143,7 +143,6 @@ fn spawn_global_like_hotkey_thread(
 ) {
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct CachedStatsTrack {
     pub track_id: u64,
@@ -154,7 +153,6 @@ pub struct CachedStatsTrack {
     pub secs: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct CachedStatsArtist {
     pub artist: String,
@@ -188,7 +186,6 @@ pub struct CachedStatsSummary {
     pub avg_listen_secs: u64,
     pub top_artist_track_count: usize,
     pub likes_count: usize,
-    pub playlists_count: usize,
     pub total_replays: u64,
     pub hour_counts: [u64; 24],
     pub weekday_counts: [u64; 7],
@@ -200,12 +197,8 @@ pub struct CachedStatsSummary {
     pub peak_hour_track: Option<CachedStatsTrack>,
     pub peak_month_top_track: Option<CachedStatsTrack>,
     pub user_display_name: String,
-    pub period_label: String,
-    pub top_artists: Vec<(String, u64, u64)>,
-    pub top_tracks: Vec<(String, String, u64, u64)>,
     pub top_artists_rich: Vec<CachedStatsArtist>,
     pub top_tracks_rich: Vec<CachedStatsTrack>,
-    pub axes: [f32; 5],
     // Real taste, era, and listening age derived from SoundCloud track metadata weighted by plays
     pub top_genre: String,
     pub top_genres: Vec<(String, u64)>,
@@ -235,7 +228,7 @@ pub struct AppContextMenu {
     pub pos: [f32; 2],
 }
 
-pub struct RustsoundGpuiApp {
+pub struct NimbusGpuiApp {
     pub hub: CoreHub,
     pub audio: Arc<AudioEngine>,
     pub images: GpuiImageStore,
@@ -415,7 +408,7 @@ pub struct RustsoundGpuiApp {
     ticker_gen: u64,
 }
 
-impl RustsoundGpuiApp {
+impl NimbusGpuiApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hub: CoreHub,
@@ -1586,16 +1579,8 @@ impl RustsoundGpuiApp {
             AuthPhase::Authenticated(m) => m.display_name().to_string(),
             _ => String::new(),
         };
-        let period_label = match period {
-            1 => "Сегодня".to_string(),
-            2 => "7 дней".to_string(),
-            3 => "30 дней".to_string(),
-            4 => chrono::Datelike::year(&chrono::Local::now()).to_string(),
-            _ => "Всё время".to_string(),
-        };
         let st = self.hub.api.storage();
         let liked_len = self.hub.liked_ids.len();
-        let playlists_len = self.hub.playlists.len() + self.hub.local_playlists.len();
         let mut fallback_meta: HashMap<u64, (String, String, Option<String>)> = HashMap::new();
         let mut artist_art_fallback: HashMap<String, (Option<String>, u64)> = HashMap::new();
         let mut artist_avatar_map: HashMap<String, String> = HashMap::new();
@@ -1936,10 +1921,6 @@ impl RustsoundGpuiApp {
                     .then_with(|| b.secs.cmp(&a.secs))
                     .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
             });
-            let top_artists: Vec<(String, u64, u64)> = top_artists_rich
-                .iter()
-                .map(|a| (a.artist.clone(), a.plays, a.secs))
-                .collect();
 
             let mut top_tracks_rich: Vec<CachedStatsTrack> = track_map.into_values().collect();
             top_tracks_rich.sort_by(|a, b| {
@@ -1948,10 +1929,6 @@ impl RustsoundGpuiApp {
                     .then_with(|| b.secs.cmp(&a.secs))
                     .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             });
-            let top_tracks: Vec<(String, String, u64, u64)> = top_tracks_rich
-                .iter()
-                .map(|t| (t.title.clone(), t.artist.clone(), t.plays, t.secs))
-                .collect();
 
             let mut streak_days = 0u32;
             let mut cur_streak = 0u32;
@@ -2003,17 +1980,11 @@ impl RustsoundGpuiApp {
                 .map(|s| s.len())
                 .unwrap_or(0);
 
-            let max_cnt = top_artists.first().map(|a| a.1).unwrap_or(1).max(1) as f32;
+            let max_cnt = top_artists_rich.first().map(|a| a.plays).unwrap_or(1).max(1) as f32;
             let top_artist_share = (max_cnt / (total_plays.max(1) as f32)).clamp(0.0, 1.0);
             let variety_ratio =
                 ((unique_tracks.len() as f32) / (total_plays.max(1) as f32)).clamp(0.0, 1.0);
             let night_ratio = (night_count as f32 / (total_plays.max(1) as f32)).clamp(0.0, 1.0);
-
-            let diversity = variety_ratio.clamp(0.18, 1.0);
-            let loyalty = (top_artist_share * 3.5).clamp(0.20, 1.0);
-            let night = (night_ratio * 1.8).clamp(0.22, 1.0);
-            let likes_ratio = ((liked_len as f32) / 120.0).clamp(0.24, 1.0);
-            let marathon = ((total_hours as f32) / 40.0).clamp(0.20, 1.0);
 
             // Real Genre / Style, Music Eras, and Listening Age from SoundCloud track metadata
             let normalize_genre = |raw: &str| -> Option<&'static str> {
@@ -2207,7 +2178,6 @@ impl RustsoundGpuiApp {
                 avg_listen_secs,
                 top_artist_track_count,
                 likes_count: liked_len,
-                playlists_count: playlists_len,
                 total_replays,
                 hour_counts,
                 weekday_counts,
@@ -2219,12 +2189,8 @@ impl RustsoundGpuiApp {
                 peak_hour_track,
                 peak_month_top_track,
                 user_display_name,
-                period_label,
-                top_artists,
-                top_tracks,
                 top_artists_rich,
                 top_tracks_rich,
-                axes: [diversity, loyalty, night, likes_ratio, marathon],
                 top_genre,
                 top_genres,
                 genre_total,
@@ -2237,72 +2203,6 @@ impl RustsoundGpuiApp {
             });
             loading_flag.store(false, std::sync::atomic::Ordering::Release);
         });
-    }
-
-    #[allow(dead_code)]
-    pub fn save_audio_snapshot(&mut self, tr: &rc_core::Track, accent: [u8; 3]) {
-        let title = tr.title.clone();
-        let artist = tr.user.display_name().to_string();
-        let tid = tr.id;
-        let peaks = self.hub.waveforms.get(&tid).cloned().unwrap_or_default();
-        let rt = self.hub.rt.clone();
-        let art_bytes = self
-            .images
-            .get_or_load_current_track(tr.best_artwork_url().as_deref())
-            .map(|i| i.bytes().to_vec());
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("nimbus_snapshot_{tid}.png"))
-            .add_filter("PNG Image", &["png"])
-            .save_file()
-        {
-            self.hub.push_toast_with_kind(
-                rc_ui_core::hub::ToastKind::Save,
-                loc("Rendering snapshot…", "Сохраняем Audio Snapshot…"),
-            );
-            rt.spawn_blocking(move || {
-                let w = 960u32;
-                let h = 420u32;
-                let mut img = image::RgbaImage::new(w, h);
-                for y in 0..h {
-                    let fy = y as f32 / h as f32;
-                    for x in 0..w {
-                        let fx = x as f32 / w as f32;
-                        let glow = (1.0 - ((fx - 0.25).powi(2) + (fy - 0.5).powi(2)).sqrt() * 1.4)
-                            .clamp(0.0, 1.0);
-                        let r = (14.0 + glow * accent[0] as f32 * 0.35).min(255.0) as u8;
-                        let g = (16.0 + glow * accent[1] as f32 * 0.35).min(255.0) as u8;
-                        let b = (24.0 + glow * accent[2] as f32 * 0.35).min(255.0) as u8;
-                        img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
-                    }
-                }
-                if let Some(bytes) = art_bytes
-                    && let Ok(dec) = image::load_from_memory(&bytes)
-                {
-                    let cov = dec
-                        .resize_exact(260, 260, image::imageops::FilterType::Triangle)
-                        .to_rgba8();
-                    image::imageops::overlay(&mut img, &cov, 56, 80);
-                }
-                let bars = 64usize;
-                for i in 0..bars {
-                    let amp = peaks
-                        .get((i * peaks.len()) / bars.max(1))
-                        .copied()
-                        .unwrap_or(0.45)
-                        .clamp(0.15, 1.0);
-                    let bh = (amp * 130.0) as u32;
-                    let bx = 360 + (i as u32) * 8;
-                    let by = 240u32.saturating_sub(bh / 2);
-                    for yy in by..(by + bh).min(h) {
-                        for xx in bx..(bx + 5).min(w) {
-                            img.put_pixel(xx, yy, image::Rgba([accent[0], accent[1], accent[2], 235]));
-                        }
-                    }
-                }
-                let _ = (title, artist);
-                let _ = img.save(&path);
-            });
-        }
     }
 
     pub fn toggle_dynamic_island(&mut self, _cx: &mut Context<Self>) {
@@ -3727,13 +3627,13 @@ impl RustsoundGpuiApp {
     }
 }
 
-impl Drop for RustsoundGpuiApp {
+impl Drop for NimbusGpuiApp {
     fn drop(&mut self) {
         self.audio.flush_playback_storage();
     }
 }
 
-impl gpui::Render for RustsoundGpuiApp {
+impl gpui::Render for NimbusGpuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
         let hwnd = Self::window_hwnd(window);

@@ -7,7 +7,7 @@ pub(crate) mod reels;
 mod search;
 pub(crate) mod stats;
 
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{artist_name_link, artwork_box, format_time_ms, readable_accent, unavailable_badge};
@@ -29,10 +29,10 @@ pub enum TrackListStyle {
 }
 
 pub fn render_active_page(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     match app.hub.page {
         NavPage::Home => home::render_home(app, snap, pal, cx),
@@ -52,14 +52,14 @@ pub fn render_active_page(
 /// Shared virtualized track list with proper bottom dock clearance (`+122px`) so the last rows
 /// scroll completely above the floating centered bottom player dock.
 pub fn render_virtualized_track_list(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id: &'static str,
     tracks: Arc<Vec<Track>>,
     file_sizes: Option<Arc<Vec<u64>>>,
     allow_offline_delete: bool,
     snap: &PlaybackSnapshot,
     pal: GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     render_virtualized_track_list_styled(
         app,
@@ -78,7 +78,7 @@ pub fn render_virtualized_track_list(
 /// `Editorial`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_virtualized_track_list_styled(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     id: &'static str,
     tracks: Arc<Vec<Track>>,
     file_sizes: Option<Arc<Vec<u64>>>,
@@ -86,7 +86,7 @@ pub fn render_virtualized_track_list_styled(
     style: TrackListStyle,
     snap: &PlaybackSnapshot,
     pal: GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let count = tracks.len();
     if count == 0 {

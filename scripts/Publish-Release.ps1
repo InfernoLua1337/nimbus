@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Notes,
     [string]$SourceArchive,
-    [string]$KeyPath = (Join-Path $env:USERPROFILE '.rustsound-release-keys\release.pk8'),
+    [string]$KeyPath = (Join-Path $env:USERPROFILE '.nimbus-release-keys\release.pk8'),
     [ValidateSet('release','dist')][string]$Profile = 'release',
     [switch]$DistributionApproved
 )
@@ -20,9 +20,11 @@ $version = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"\r\n]+)"').Groups[
 if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$') { throw 'Unsupported release version' }
 if ($manifest -match 'GPL-3\.0' -and -not $SourceArchive) { throw 'GPL release requires a corresponding source archive.' }
 if ($SourceArchive -and ([IO.Path]::GetExtension($SourceArchive) -ne '.zip' -or (Get-Item -LiteralPath $SourceArchive).Length -eq 0)) { throw 'Provide a nonempty corresponding-source ZIP.' }
-& (Join-Path $root 'build-v110.ps1') -Profile $Profile
-$setup = Join-Path $root "target\$Profile\Rustsound-Setup.exe"
-$app = Join-Path $root "target\$Profile\rustsound.exe"
+& cargo build --profile $Profile -p rc-app --locked
+if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
+& (Join-Path $root 'scripts\build_inno.ps1')
+$setup = Join-Path $root 'dist\Nimbus-Setup.exe'
+$app = Join-Path $root "target\$Profile\nimbus.exe"
 $out = Join-Path $root "target\$Profile\latest.json"
 & cargo run --quiet --locked -p rc-core --bin release-sign -- sign $KeyPath $config.repository $config.public_key $setup $out $Notes
 if ($LASTEXITCODE -ne 0) { throw 'Manifest signing failed' }
@@ -34,7 +36,7 @@ if (@($names | Select-Object -Unique).Count -ne $assets.Count -or 'SHA256SUMS.tx
 $lines = $assets | ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path -Leaf $_) }
 [IO.File]::WriteAllLines($hash, [string[]]$lines, [Text.UTF8Encoding]::new($false))
 $assets += $hash
-$ghArgs = @('release','create',"v$version",'--repo',$config.repository,'--draft','--title',"Rustsound $version",'--notes-file',$Notes)
+$ghArgs = @('release','create',"v$version",'--repo',$config.repository,'--draft','--title',"Nimbus $version",'--notes-file',$Notes)
 if ($version.Contains('-')) { $ghArgs += '--prerelease' }
 $ghArgs += $assets
 & gh @ghArgs

@@ -298,9 +298,6 @@ pub struct TrackLyrics {
     /// Alternative lyric versions (5–8 candidates) user can switch between in 1 click.
     #[serde(default)]
     pub alternatives: Vec<LyricCandidate>,
-    /// True once Whisper-base has aligned or transcribed this track directly from audio.
-    #[serde(default)]
-    pub whisper_aligned: bool,
     #[serde(default)]
     pub alignment_revision: u8,
 }
@@ -325,7 +322,6 @@ impl TrackLyrics {
             time_scale: 1.0,
             offset_secs: 0.0,
             alternatives: Vec::new(),
-            whisper_aligned: false,
             alignment_revision: 0,
         }
     }
@@ -362,7 +358,6 @@ impl TrackLyrics {
         self.offset_secs = 0.0;
         self.found = !self.synced.is_empty() || self.plain.is_some();
         self.alignment_revision = 0;
-        self.whisper_aligned = self.source == "Синхронный текст" || self.source.contains("Whisper");
         true
     }
 
@@ -2413,8 +2408,6 @@ struct LrcLibResponse {
     #[serde(rename = "artistName")]
     artist_name: Option<String>,
     duration: Option<f64>,
-    #[allow(dead_code)]
-    instrumental: Option<bool>,
     #[serde(rename = "plainLyrics")]
     plain_lyrics: Option<String>,
     #[serde(rename = "syncedLyrics")]
@@ -4044,7 +4037,6 @@ pub async fn fetch_track_lyrics_with_override(
             time_scale: winner.time_scale,
             offset_secs: prev_offset,
             alternatives,
-            whisper_aligned: false,
             alignment_revision: 0,
         };
         cache_lyrics(storage, track.id, &res);
@@ -4228,7 +4220,6 @@ async fn fetch_netease_synced_lyrics(
         time_scale,
         offset_secs: 0.0,
         alternatives: Vec::new(),
-        whisper_aligned: false,
             alignment_revision: 0,
     })
 }
@@ -5021,64 +5012,6 @@ fn apply_tempo_scaling_if_needed(
     ratio
 }
 
-#[allow(dead_code)]
-fn build_lyrics_from_lrclib(
-    track_id: u64,
-    item: LrcLibResponse,
-    track_dur_secs: f64,
-    mut identified: Option<TrackIdentification>,
-    is_tempo_modified: bool,
-) -> TrackLyrics {
-    let mut synced = item
-        .synced_lyrics
-        .as_deref()
-        .map(parse_lrc)
-        .unwrap_or_default();
-
-    let mut time_scale = 1.0_f64;
-    if let Some(orig_dur) = item.duration {
-        time_scale =
-            apply_tempo_scaling_if_needed(&mut synced, orig_dur, track_dur_secs, is_tempo_modified);
-        if (time_scale - 1.0).abs() > 0.04
-            && let Some(ref mut idf) = identified
-        {
-            idf.original_duration_secs = Some(orig_dur);
-            idf.speed_ratio = orig_dur / track_dur_secs;
-            idf.variant = infer_variant_from_ratio(idf.variant, idf.speed_ratio);
-        }
-    }
-
-    let plain = item
-        .plain_lyrics
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let instrumental = item.instrumental.unwrap_or(false);
-    let found = !synced.is_empty() || plain.is_some() || instrumental;
-    let source = if (time_scale - 1.0).abs() > 0.04 {
-        format!("LRCLIB (sync x{:.2})", 1.0 / time_scale)
-    } else {
-        "LRCLIB".to_string()
-    };
-
-    TrackLyrics {
-        schema_version: LYRICS_SCHEMA_VERSION,
-        track_id,
-        synced,
-        plain,
-        source,
-        matched_title: item.track_name,
-        matched_artist: item.artist_name,
-        instrumental,
-        found,
-        identified,
-        time_scale,
-        offset_secs: 0.0,
-        alternatives: Vec::new(),
-        whisper_aligned: false,
-            alignment_revision: 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5131,7 +5064,6 @@ mod tests {
             time_scale: 1.0,
             offset_secs: 0.0,
             alternatives: Vec::new(),
-            whisper_aligned: false,
             alignment_revision: 0,
         };
         // Intro at 2.0s -> BeforeFirstLine (not marching!)
@@ -5330,7 +5262,6 @@ mod tests {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(185.0),
-            instrumental: Some(false),
             plain_lyrics: Some("До утра горит свет".into()),
             synced_lyrics: Some("[00:10.00]До утра горит свет".into()),
         };
@@ -5358,7 +5289,6 @@ mod tests {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(185.0),
-            instrumental: Some(false),
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:10.00]До утра".into()),
         };
@@ -5366,7 +5296,6 @@ mod tests {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(136.0),
-            instrumental: Some(false),
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:10.00]До утра".into()),
         };
@@ -5412,7 +5341,6 @@ mod tests {
             time_scale: 1.0,
             offset_secs: 0.0,
             alternatives: Vec::new(),
-            whisper_aligned: false,
             alignment_revision: 0,
         };
         match plain_lrc.playback_cursor(12.0, 60.0) {
@@ -5509,7 +5437,6 @@ mod tests {
             track_name: Some("До утры".into()),
             artist_name: Some("LIL KRISTALLL".into()),
             duration: Some(180.0),
-            instrumental: Some(false),
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:12.00]До утра".into()),
         };
@@ -5760,7 +5687,6 @@ mod tests {
             track_name: Some("Расстояние".into()),
             artist_name: Some("Вася Пупкин".into()),
             duration: Some(150.0),
-            instrumental: Some(false),
             plain_lyrics: Some("чужой текст про расстояние".into()),
             synced_lyrics: Some("[00:10.00]чужой текст про расстояние".into()),
         };

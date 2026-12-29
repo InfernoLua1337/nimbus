@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rustsound OAuth token broker; bind to loopback behind a trusted HTTPS proxy.
+"""Nimbus OAuth token broker; bind to loopback behind a trusted HTTPS proxy.
 
 No tokens, request bodies, or credentials are logged or stored by the broker.
 The host operator must secure and rate-limit the public endpoint.
@@ -122,7 +122,7 @@ def handler_factory(client_id, secret, redirect, exchange=upstream):
     active = threading.BoundedSemaphore(8)
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "RustsoundOAuth"
+        server_version = "NimbusOAuth"
         sys_version = ""
 
         def setup(self):
@@ -180,20 +180,20 @@ def handler_factory(client_id, secret, redirect, exchange=upstream):
 
 
 def main():
-    client_id = os.environ.get("RUSTSOUND_SC_CLIENT_ID", "")
-    secret = os.environ.get("RUSTSOUND_SC_CLIENT_SECRET", "")
-    redirect = os.environ.get("RUSTSOUND_OAUTH_REDIRECT", "")
+    client_id = os.environ.get("NIMBUS_SC_CLIENT_ID", "")
+    secret = os.environ.get("NIMBUS_SC_CLIENT_SECRET", "")
+    redirect = os.environ.get("NIMBUS_OAUTH_REDIRECT", "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", client_id) or not secret or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/oauth/callback", redirect):
         raise SystemExit("Configure client ID, secret and registered loopback URI via environment")
     try:
         port = urllib.parse.urlsplit(redirect).port
-        broker_port = int(os.environ.get("RUSTSOUND_BROKER_PORT", "8787"))
+        broker_port = int(os.environ.get("NIMBUS_BROKER_PORT", "8787"))
     except ValueError:
         raise SystemExit("Invalid port number")
     if not port or port == 80 or not (1 <= broker_port <= 65535):
         raise SystemExit("Choose a valid non-default loopback port")
     server = ThreadingHTTPServer(("127.0.0.1", broker_port), handler_factory(client_id, secret, redirect))
-    print("Rustsound OAuth broker listening on loopback; configure HTTPS reverse proxy.", flush=True)
+    print("Nimbus OAuth broker listening on loopback; configure HTTPS reverse proxy.", flush=True)
     server.serve_forever()
 
 

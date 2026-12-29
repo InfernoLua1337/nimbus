@@ -187,7 +187,7 @@ enum CoreMsg {
     Toast(String),
 }
 
-/// UI-agnostic shared application controller for Rustsound (used by GPUI and testable headlessly).
+/// UI-agnostic shared application controller for Nimbus (used by GPUI and testable headlessly).
 /// Separates session-scoped messages (`inbox`) from app-global messages (`global_inbox`) so logging
 /// out mid-config-save or mid-cache-clear never freezes UI flags.
 pub struct CoreHub {
@@ -3914,12 +3914,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-corehub-test-{}-{tick}-{seq}",
+            "nimbus-corehub-test-{}-{tick}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         let paths = rc_core::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),

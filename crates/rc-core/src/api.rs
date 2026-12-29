@@ -3879,12 +3879,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-refresh-test-{}-{tick}",
+            "nimbus-refresh-test-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         let paths = crate::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),
@@ -4072,12 +4072,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-token-local-test-{}-{tick}",
+            "nimbus-token-local-test-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         let paths = crate::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),
@@ -4135,12 +4135,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-relay-empty-cid-{}-{tick}",
+            "nimbus-relay-empty-cid-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         let paths = crate::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),
@@ -4191,12 +4191,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-headers-test-{}-{tick}",
+            "nimbus-headers-test-{}-{tick}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
         let paths = crate::AppPaths {
-            db_path: root.join("rustsound.db"),
+            db_path: root.join("nimbus.db"),
             is_portable: true,
             artwork_cache: root.join("art"),
             waveform_cache: root.join("wave"),

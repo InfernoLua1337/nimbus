@@ -27,9 +27,9 @@ $outDir = Join-Path $root $DistDir
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $specs = @(
-    @{ Name = "rustsound.exe"; Features = @("egui-ui", "local-asr"); Role = "Primary egui/wgpu desktop app" },
-    @{ Name = "rustsound-gpui.exe"; Features = @("gpui-ui", "local-asr"); Role = "GPUI 0.3.0 D3D11/DirectComposition desktop app" },
-    @{ Name = "Rustsound-Setup.exe"; Features = @("installer"); Role = "Windows standalone installer" }
+    @{ Name = "nimbus.exe"; Features = @("gpui-ui"); Role = "Nimbus GPUI 0.3.0 D3D11/DirectComposition desktop app" },
+    @{ Name = "Nimbus-Setup.exe"; Features = @("inno-setup"); Role = "Windows classic installer (Inno Setup)" },
+    @{ Name = "Nimbus-Portable.zip"; Features = @("portable"); Role = "Windows portable archive (with portable.flag)" }
 )
 
 $artifacts = @()
@@ -53,7 +53,7 @@ foreach ($spec in $specs) {
 }
 
 $manifestObj = [ordered]@{
-    product = "Rustsound"
+    product = "Nimbus"
     version = $version
     source_commit = $commit
     build_profile = $Profile

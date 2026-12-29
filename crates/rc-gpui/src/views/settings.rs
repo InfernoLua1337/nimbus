@@ -1,4 +1,4 @@
-use crate::app::RustsoundGpuiApp;
+use crate::app::NimbusGpuiApp;
 use crate::season::SeasonMode;
 use crate::text_input::ActiveTextField;
 use crate::theme::{GpuiPalette, backdrop_appearance, rgba_u8};
@@ -29,12 +29,6 @@ static GAME_MODE_REPORTED: AtomicBool = AtomicBool::new(false);
 pub fn set_game_mode_active(active: bool) {
     GAME_MODE_ACTIVE.store(active, Ordering::Relaxed);
     GAME_MODE_REPORTED.store(true, Ordering::Relaxed);
-}
-
-/// Returns the last reported live Game Mode activity state.
-#[allow(dead_code)]
-pub fn is_game_mode_active() -> bool {
-    GAME_MODE_ACTIVE.load(Ordering::Relaxed)
 }
 
 fn game_mode_status(mode: GameMode) -> (bool, bool, &'static str) {
@@ -100,10 +94,10 @@ fn y_norm_to_db(y: f32) -> f32 {
 /// 0 = Pro-Q 4 visual frequency-response curve with live FFT & draggable nodes
 /// 1 = Classic 10-band vertical sliders
 fn render_equalizer_section(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cfg = app.audio.dsp_config();
     let act_bg = pal.pill_active_bg;
@@ -1206,7 +1200,7 @@ fn toggle_switch(
     checked: bool,
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let sw_key = crate::views::hover_key_str(hover_tag);
     // Dedicated track key animates left↔right cleanly when toggled!
@@ -1417,8 +1411,8 @@ fn studio_segmented<const N: usize>(
     options: [(&'static str, bool); N],
     pal: &GpuiPalette,
     anim_on: bool,
-    cx: &mut Context<RustsoundGpuiApp>,
-    on_pick: impl Fn(&mut RustsoundGpuiApp, usize, &mut gpui::Window, &mut Context<RustsoundGpuiApp>)
+    cx: &mut Context<NimbusGpuiApp>,
+    on_pick: impl Fn(&mut NimbusGpuiApp, usize, &mut gpui::Window, &mut Context<NimbusGpuiApp>)
         + Clone
         + 'static,
 ) -> AnyElement {
@@ -1510,10 +1504,10 @@ pub fn is_settings_animating() -> bool {
 }
 
 pub fn render_settings(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let scroll_h = app.smooth_scroll.handle("settings_scroll");
     let anim_on = app.hub.prefs.animations_enabled && !app.hub.prefs.performance_profile.is_lite();
@@ -3332,10 +3326,10 @@ pub fn render_settings(
 }
 
 pub fn render_diagnostics_section(
-    app: &mut RustsoundGpuiApp,
+    app: &mut NimbusGpuiApp,
     snap: &PlaybackSnapshot,
     pal: &GpuiPalette,
-    cx: &mut Context<RustsoundGpuiApp>,
+    cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let show_details = app.settings_show_diag_details;
     let snap_for_copy = snap.clone();
