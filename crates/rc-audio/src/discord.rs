@@ -183,6 +183,10 @@ fn valid_discord_image_url(url: &str) -> bool {
     url.starts_with("https://") && url.len() <= 256 && !url.chars().any(char::is_whitespace)
 }
 
+/// Public HTTPS bridge that opens the track in Nimbus via `nimbus://open?url=...`
+/// (Discord Rich Presence buttons reject custom URI schemes directly).
+pub const NIMBUS_OPEN_BRIDGE_URL: &str = "https://allah-agency.lol/open";
+
 fn valid_soundcloud_button_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
@@ -192,6 +196,15 @@ fn valid_soundcloud_button_url(url: &str) -> bool {
             )
             && url.len() <= 512
     })
+}
+
+fn nimbus_listen_button_url(permalink: &str) -> Option<String> {
+    if !valid_soundcloud_button_url(permalink) {
+        return None;
+    }
+    let built = url::Url::parse_with_params(NIMBUS_OPEN_BRIDGE_URL, &[("url", permalink)]).ok()?;
+    let s = built.to_string();
+    (s.len() <= 512).then_some(s)
 }
 
 fn resolve_large_text(
@@ -315,19 +328,27 @@ fn track_activity(
     if let Some(ref permalink) = track.permalink_url
         && valid_soundcloud_button_url(permalink)
     {
-        let btn_label = if let Some(jam) = jam {
-            clamp_discord_field(
-                &format!("SoundCloud · Jam {}", jam.code),
-                32,
-                "Открыть в SoundCloud",
-            )
-        } else {
-            "Открыть в SoundCloud".to_string()
-        };
-        activity["buttons"] = json!([{
-            "label": btn_label,
+        let mut buttons = Vec::with_capacity(2);
+        if let Some(nimbus_url) = nimbus_listen_button_url(permalink) {
+            let nimbus_label = if let Some(jam) = jam {
+                clamp_discord_field(
+                    &format!("Слушать · Jam {}", jam.code),
+                    32,
+                    "Слушать в Nimbus",
+                )
+            } else {
+                "Слушать в Nimbus".to_string()
+            };
+            buttons.push(json!({
+                "label": nimbus_label,
+                "url": nimbus_url,
+            }));
+        }
+        buttons.push(json!({
+            "label": "Открыть в SoundCloud",
             "url": permalink,
-        }]);
+        }));
+        activity["buttons"] = Value::Array(buttons);
     }
 
     Some(activity)
@@ -571,9 +592,14 @@ mod tests {
             act["timestamps"],
             json!({ "start": now_ms - 60_000, "end": now_ms + 150_000 })
         );
-        assert_eq!(act["buttons"][0]["label"], "Открыть в SoundCloud");
+        assert_eq!(act["buttons"][0]["label"], "Слушать в Nimbus");
         assert_eq!(
             act["buttons"][0]["url"],
+            "https://allah-agency.lol/open?url=https%3A%2F%2Fsoundcloud.com%2Fm83%2Fmidnight-city"
+        );
+        assert_eq!(act["buttons"][1]["label"], "Открыть в SoundCloud");
+        assert_eq!(
+            act["buttons"][1]["url"],
             "https://soundcloud.com/m83/midnight-city"
         );
 
