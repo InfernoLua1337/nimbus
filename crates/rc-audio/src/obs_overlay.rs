@@ -196,7 +196,7 @@ impl ObsOverlayServer {
                                 snap_cfg.control_enabled,
                                 snap_cfg.token.as_deref(),
                             );
-                            let _ = tokio::time::timeout(io_timeout, sock.write_all(resp.as_bytes())).await;
+                            let _ = tokio::time::timeout(io_timeout, sock.write_all(&resp)).await;
                         });
                     }
                 }
@@ -341,16 +341,42 @@ fn is_authorized(req_headers: &str, query: &str, expected: Option<&str>) -> bool
     false
 }
 
-fn format_http_response(status: &str, content_type: &str, body: &str, allow_cors: bool) -> String {
+fn format_http_bytes_response(
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    allow_cors: bool,
+    cache_control: &str,
+) -> Vec<u8> {
     let cors_headers = if allow_cors {
         "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n"
     } else {
         ""
     };
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cors_headers}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cors_headers}Cache-Control: {cache_control}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn format_http_response(status: &str, content_type: &str, body: &str, allow_cors: bool) -> Vec<u8> {
+    format_http_bytes_response(status, content_type, body.as_bytes(), allow_cors, "no-store")
+}
+
+fn embedded_font(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "/fonts/GolosText-Regular.ttf" => Some(FONT_GOLOS_REGULAR),
+        "/fonts/GolosText-Medium.ttf" => Some(FONT_GOLOS_MEDIUM),
+        "/fonts/GolosText-SemiBold.ttf" => Some(FONT_GOLOS_SEMIBOLD),
+        "/fonts/GolosText-Bold.ttf" => Some(FONT_GOLOS_BOLD),
+        "/fonts/Unbounded-Bold.ttf" => Some(FONT_UNBOUNDED_BOLD),
+        "/fonts/Unbounded-ExtraBold.ttf" => Some(FONT_UNBOUNDED_EXTRABOLD),
+        _ => None,
+    }
 }
 
 fn handle_local_http_request(
@@ -359,7 +385,7 @@ fn handle_local_http_request(
     tx: &mpsc::SyncSender<ObsControlCommand>,
     control_enabled: bool,
     expected_token: Option<&str>,
-) -> String {
+) -> Vec<u8> {
     let (headers_part, body_part) = raw_req.split_once("\r\n\r\n").unwrap_or((raw_req, ""));
     let first_line = headers_part.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
@@ -368,13 +394,36 @@ fn handle_local_http_request(
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
     if method.eq_ignore_ascii_case("OPTIONS") {
-        let is_public_obs = matches!(path, "/" | "/overlay" | "/now.json");
+        let is_public_obs = matches!(
+            path,
+            "/" | "/overlay" | "/styles.css" | "/app.js" | "/now.json"
+        ) || embedded_font(path).is_some();
         return format_http_response("204 No Content", "text/plain", "", is_public_obs);
     }
 
-    // OBS Overlay HTML & read-only now-playing JSON
+    // Embedded OBS Studio & TikTok LIVE Overlay (16:9 / 9:16 + Safe-Zone Studio)
     if path == "/" || path == "/overlay" {
         return format_http_response("200 OK", "text/html; charset=utf-8", OBS_OVERLAY_HTML, true);
+    }
+    if path == "/styles.css" {
+        return format_http_response("200 OK", "text/css; charset=utf-8", OBS_OVERLAY_CSS, true);
+    }
+    if path == "/app.js" {
+        return format_http_response(
+            "200 OK",
+            "application/javascript; charset=utf-8",
+            OBS_OVERLAY_JS,
+            true,
+        );
+    }
+    if let Some(font_bytes) = embedded_font(path) {
+        return format_http_bytes_response(
+            "200 OK",
+            "font/ttf",
+            font_bytes,
+            true,
+            "public, max-age=604800",
+        );
     }
     if path == "/now.json" {
         let json = serde_json::to_string(&*state.read()).unwrap_or_else(|_| "{}".to_string());
@@ -498,43 +547,25 @@ impl Drop for ObsOverlayServer {
     }
 }
 
-pub const OBS_OVERLAY_HTML: &str = r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>Nimbus OBS Overlay</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0;font-family:Inter,Segoe UI,sans-serif}
-body{background:transparent;overflow:hidden;padding:12px}
-#card{display:flex;align-items:center;gap:14px;width:420px;padding:12px 16px;border-radius:18px;
-background:rgba(14,15,20,.86);border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(14px);
-box-shadow:0 12px 32px rgba(0,0,0,.45);color:#fff;transition:opacity .35s,transform .35s}
-#card.hidden{opacity:0;transform:translateY(10px)}
-#art{width:58px;height:58px;border-radius:12px;object-fit:cover;background:#222;flex-shrink:0}
-#meta{flex:1;min-width:0}
-#title{font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#artist{font-size:12.5px;color:#aeb4c4;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#bar{height:4px;border-radius:3px;background:rgba(255,255,255,.18);margin-top:9px;overflow:hidden}
-#fill{height:100%;width:0;background:#ff5500;transition:width .4s linear}
-</style></head><body>
-<div id="card" class="hidden"><img id="art" src="" alt=""><div id="meta"><div id="title">Nimbus</div><div id="artist"></div><div id="bar"><div id="fill"></div></div></div></div>
-<script>
-async function tick(){
-  try{
-    const r=await fetch('/now.json',{cache:'no-store'}); const d=await r.json();
-    const card=document.getElementById('card');
-    if(!d.title || !d.playing){ card.classList.add('hidden'); return; }
-    card.classList.remove('hidden');
-    document.getElementById('title').textContent=d.title;
-    document.getElementById('artist').textContent=d.artist;
-    const art=document.getElementById('art');
-    if(d.artwork_url && /^https:\/\//i.test(d.artwork_url)){ art.src=d.artwork_url; } else { art.removeAttribute('src'); }
-    document.getElementById('fill').style.width=(Math.max(0,Math.min(1,d.progress||0))*100).toFixed(1)+'%';
-  }catch(_){}
-}
-setInterval(tick,800); tick();
-</script></body></html>"#;
+pub const OBS_OVERLAY_HTML: &str = include_str!("../assets/obs_overlay/index.html");
+pub const OBS_OVERLAY_CSS: &str = include_str!("../assets/obs_overlay/styles.css");
+pub const OBS_OVERLAY_JS: &str = include_str!("../assets/obs_overlay/app.js");
+
+const FONT_GOLOS_REGULAR: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Regular.ttf");
+const FONT_GOLOS_MEDIUM: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Medium.ttf");
+const FONT_GOLOS_SEMIBOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-SemiBold.ttf");
+const FONT_GOLOS_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Bold.ttf");
+const FONT_UNBOUNDED_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/Unbounded-Bold.ttf");
+const FONT_UNBOUNDED_EXTRABOLD: &[u8] =
+    include_bytes!("../../rc-app/assets/fonts/Unbounded-ExtraBold.ttf");
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resp_str(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).expect("utf-8 response")
+    }
 
     #[test]
     fn streamer_mode_is_off_by_default() {
@@ -543,7 +574,56 @@ mod tests {
         assert_eq!(cfg.port, 17895);
         assert!(cfg.enable_control_api);
         assert!(cfg.api_token.is_none());
-        assert!(OBS_OVERLAY_HTML.contains("/now.json"));
+        assert!(OBS_OVERLAY_JS.contains("/now.json"));
+        assert!(OBS_OVERLAY_HTML.contains("/styles.css"));
+        assert!(OBS_OVERLAY_HTML.contains("/app.js"));
+    }
+
+    #[test]
+    fn embedded_overlay_assets_and_fonts_are_served() {
+        let state = RwLock::new(ObsNowPlaying::default());
+        let (tx, _rx) = mpsc::sync_channel(4);
+
+        let r_html = resp_str(handle_local_http_request(
+            "GET /overlay?layout=island&ratio=9:16 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            None,
+        ));
+        assert!(r_html.starts_with("HTTP/1.1 200 OK"));
+        assert!(r_html.contains("text/html; charset=utf-8"));
+        assert!(r_html.contains("Nimbus Now Playing"));
+
+        let r_css = resp_str(handle_local_http_request(
+            "GET /styles.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            None,
+        ));
+        assert!(r_css.starts_with("HTTP/1.1 200 OK"));
+        assert!(r_css.contains("text/css; charset=utf-8"));
+
+        let r_js = resp_str(handle_local_http_request(
+            "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            None,
+        ));
+        assert!(r_js.starts_with("HTTP/1.1 200 OK"));
+        assert!(r_js.contains("application/javascript; charset=utf-8"));
+
+        let r_font = handle_local_http_request(
+            "GET /fonts/GolosText-Bold.ttf HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &state,
+            &tx,
+            true,
+            None,
+        );
+        assert!(r_font.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(r_font.len() > 60_000);
     }
 
     #[test]
@@ -560,68 +640,68 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(64);
 
         // Mutating GET requests must be rejected with 405 Method Not Allowed (CSRF protection)
-        let r_get = handle_local_http_request(
+        let r_get = resp_str(handle_local_http_request(
             "GET /api/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-123\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_get.starts_with("HTTP/1.1 405 Method Not Allowed"));
         assert!(rx.try_recv().is_err());
 
         // Non-finite volume (NaN) must be rejected with 400 Bad Request
-        let r_nan = handle_local_http_request(
+        let r_nan = resp_str(handle_local_http_request(
             "POST /api/volume?value=NaN HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-123\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_nan.starts_with("HTTP/1.1 400 Bad Request"));
         assert!(rx.try_recv().is_err());
 
         // Unauthorized when token is configured
-        let r_unauth = handle_local_http_request(
+        let r_unauth = resp_str(handle_local_http_request(
             "POST /api/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
         assert!(rx.try_recv().is_err());
 
         // Authorized via Bearer header
-        let r_ok = handle_local_http_request(
+        let r_ok = resp_str(handle_local_http_request(
             "POST /api/toggle HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-123\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_ok.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(rx.try_recv().unwrap(), ObsControlCommand::Toggle);
 
         // Volume via query parameter & X-API-Token
-        let r_vol = handle_local_http_request(
+        let r_vol = resp_str(handle_local_http_request(
             "POST /api/volume?value=0.45 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-API-Token: secret-123\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_vol.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(rx.try_recv().unwrap(), ObsControlCommand::SetVolume(0.45));
 
         // Status JSON returns track_id & title
-        let r_status = handle_local_http_request(
+        let r_status = resp_str(handle_local_http_request(
             "GET /api/status?token=secret-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             &state,
             &tx,
             true,
             Some("secret-123"),
-        );
+        ));
         assert!(r_status.starts_with("HTTP/1.1 200 OK"));
         assert!(r_status.contains("\"track_id\":77"));
         assert!(r_status.contains("\"Night Drive\""));

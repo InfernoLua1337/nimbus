@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nimbus — Now Playing OBS Overlay</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- =========================================================
+       PURE OVERLAY MOUNT (used both in OBS & inside studio stage)
+       ========================================================= -->
+  <div id="overlay-root" class="overlay-root" hidden>
+    <div id="widget-anchor" class="widget-anchor">
+      <div id="nw" class="nw" data-layout="island" data-theme="graphite" data-accent="cover" data-peek="smart" data-state="expanded">
+        <!-- Ambient cover-reactive glow layer -->
+        <div class="nw-glow" aria-hidden="true"></div>
+
+        <!-- Optional winter decor (matches Nimbus seasonal mode) -->
+        <svg class="nw-snowcap" viewBox="0 0 380 28" fill="none" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="nwSnowGrad" x1="190" y1="0" x2="190" y2="26" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#FFFFFF" />
+              <stop offset="70%" stop-color="#EAF3FF" />
+              <stop offset="100%" stop-color="#C5DAF8" />
+            </linearGradient>
+          </defs>
+          <path d="M0 19 C0 10 12 6 26 9 C38 3 56 4 70 10 C86 2 108 3 124 9 C142 1 168 2 186 8 C206 1 232 2 250 9 C268 3 292 4 308 10 C324 4 344 5 358 11 C369 10 378 14 380 20 C374 23 366 20 356 22 C344 25 332 19 318 21 C302 24 288 18 272 20 C254 23 238 17 220 20 C202 23 184 18 166 20 C148 23 130 18 112 20 C94 23 76 18 58 21 C40 24 22 18 8 22 C3 23 0 22 0 19 Z" fill="url(#nwSnowGrad)" />
+        </svg>
+        <div class="nw-garland" aria-hidden="true">
+          <svg viewBox="0 0 380 22" fill="none" preserveAspectRatio="none">
+            <path d="M-2 3 Q95 20 190 5 Q285 20 382 3" stroke="rgba(26,48,38,0.88)" stroke-width="2" />
+            <circle class="g-dot g1" cx="28" cy="8" r="2.6" fill="#FFD26A" />
+            <circle class="g-dot g2" cx="68" cy="12" r="2.6" fill="#9CC7FF" />
+            <circle class="g-dot g3" cx="110" cy="12" r="2.6" fill="#FF6B7D" />
+            <circle class="g-dot g4" cx="152" cy="8" r="2.6" fill="#3DDC84" />
+            <circle class="g-dot g1" cx="192" cy="5" r="2.6" fill="#FFD26A" />
+            <circle class="g-dot g2" cx="232" cy="10" r="2.6" fill="#FF6B7D" />
+            <circle class="g-dot g3" cx="274" cy="13" r="2.6" fill="#9CC7FF" />
+            <circle class="g-dot g4" cx="316" cy="11" r="2.6" fill="#3DDC84" />
+            <circle class="g-dot g1" cx="352" cy="6" r="2.6" fill="#FFD26A" />
+          </svg>
+        </div>
+
+        <!-- ===== EXPANDED VIEW (Card / Island Open / TikTok / Ribbon) ===== -->
+        <div class="nw-full">
+          <div class="nw-main">
+            <div class="nw-cover-wrap">
+              <img class="nw-cover nw-cover-a" alt="" />
+              <img class="nw-cover nw-cover-b" alt="" />
+              <div class="nw-cover-fallback" aria-hidden="true">
+                <svg class="nimbus-mark" viewBox="0 0 64 44" fill="none">
+                  <path class="nm-halo" d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="currentColor" />
+                  <path class="nm-cloud" d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="currentColor" />
+                </svg>
+              </div>
+              <div class="nw-pause-badge" aria-hidden="true"><span></span><span></span></div>
+            </div>
+
+            <div class="nw-meta">
+              <div class="nw-kicker">
+                <span class="nw-kicker-dot"></span>
+                <span class="nw-kicker-label">СЕЙЧАС ИГРАЕТ</span>
+                <span class="nw-kicker-time tabular"><span class="nw-pos">0:00</span><span class="nw-sep">/</span><span class="nw-dur">0:00</span></span>
+              </div>
+              <div class="nw-marquee-box nw-title-box">
+                <div class="nw-marquee-track nw-title">Ожидание трека…</div>
+              </div>
+              <div class="nw-marquee-box nw-artist-box">
+                <div class="nw-marquee-track nw-artist">Запусти плеер Nimbus</div>
+              </div>
+            </div>
+
+            <div class="nw-side">
+              <div class="nw-eq" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i>
+              </div>
+              <div class="nw-ribbon-brand" aria-hidden="true">
+                <svg class="nimbus-mark" viewBox="0 0 64 44" fill="none">
+                  <path class="nm-halo" d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="currentColor" />
+                  <path class="nm-cloud" d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="currentColor" />
+                </svg>
+                <span class="nw-rb-text">NIMBUS</span>
+                <span class="nw-rb-tag">t.me/nimbusclient</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="nw-progress">
+            <div class="nw-progress-fill"></div>
+          </div>
+
+          <!-- Sleek Nimbus Footer -->
+          <div class="nw-footer">
+            <div class="nw-foot-left">
+              <svg class="nimbus-mark nw-foot-logo" viewBox="0 0 64 44" fill="none" aria-hidden="true">
+                <path class="nm-halo" d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="currentColor" />
+                <path class="nm-cloud" d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="currentColor" />
+              </svg>
+              <span class="nw-foot-rotator">
+                <span class="nw-foot-line is-active">Играет в <b>Nimbus</b></span>
+              </span>
+            </div>
+            <span class="nw-foot-pill">t.me/nimbusclient</span>
+          </div>
+        </div>
+
+        <!-- ===== COMPACT / MINI CHIP VIEW (anti-clutter collapsed state) ===== -->
+        <div class="nw-mini">
+          <div class="nw-mini-art">
+            <img class="nw-mini-img" alt="" />
+            <svg class="nimbus-mark nw-mini-fallback" viewBox="0 0 64 44" fill="none" aria-hidden="true">
+              <path class="nm-halo" d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="currentColor" />
+              <path class="nm-cloud" d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="currentColor" />
+            </svg>
+          </div>
+          <div class="nw-mini-text">
+            <span class="nw-mini-line nw-mini-song is-active">Ожидание трека…</span>
+            <span class="nw-mini-line nw-mini-whisper">
+              <svg class="nimbus-mark" viewBox="0 0 64 44" fill="none" aria-hidden="true">
+                <path class="nm-halo" d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="currentColor" />
+                <path class="nm-cloud" d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="currentColor" />
+              </svg>
+              <span>Играет в <b>Nimbus</b> · <em class="nw-mini-tag">t.me/nimbusclient</em></span>
+            </span>
+          </div>
+          <div class="nw-eq nw-eq-mini" aria-hidden="true">
+            <i></i><i></i><i></i><i></i>
+          </div>
+          <div class="nw-mini-bar"><div class="nw-mini-fill"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       STUDIO & SAFE-ZONE SIMULATOR (shown without ?view=overlay)
+       ========================================================= -->
+  <div id="studio-root" class="studio-root" hidden>
+    <header class="st-head">
+      <div class="st-brand">
+        <div class="st-logo">
+          <svg viewBox="0 0 64 44" fill="none" aria-hidden="true">
+            <path d="M9.53 20.22 Q9.82 18.86 10.17 18.28 Q10.52 17.70 11.05 17.05 Q11.59 16.41 12.17 15.86 Q12.75 15.31 13.53 14.70 Q14.31 14.10 15.19 13.52 Q16.08 12.95 16.93 12.48 Q17.78 12.01 18.84 11.50 Q19.90 11.00 21.04 10.54 Q22.17 10.08 23.20 9.72 Q24.23 9.36 25.47 8.99 Q26.70 8.63 27.97 8.32 Q29.25 8.01 30.36 7.80 Q31.48 7.58 32.77 7.39 Q34.06 7.20 35.18 7.08 Q36.30 6.97 37.57 6.90 Q38.84 6.83 40.08 6.84 Q41.32 6.84 42.35 6.90 Q43.38 6.96 44.51 7.10 Q45.64 7.23 46.57 7.41 Q47.49 7.59 48.47 7.87 Q49.45 8.14 50.33 8.50 Q51.20 8.85 51.87 9.23 Q52.53 9.61 53.07 10.20 L53.61 10.79 A0.62 0.62 0 0 1 53.08 11.91 Q51.59 11.86 50.97 11.78 Q50.34 11.71 49.53 11.62 Q48.72 11.53 47.82 11.47 Q46.92 11.41 46.10 11.39 Q45.29 11.36 44.25 11.37 Q43.21 11.37 42.29 11.40 Q41.37 11.44 40.23 11.51 Q39.10 11.59 37.92 11.70 Q36.75 11.82 35.74 11.95 Q34.73 12.08 33.52 12.27 Q32.31 12.47 31.29 12.66 Q30.27 12.85 29.08 13.11 Q27.90 13.37 26.74 13.66 Q25.58 13.95 24.63 14.22 Q23.68 14.49 22.61 14.83 Q21.54 15.18 20.53 15.54 Q19.53 15.91 18.74 16.23 Q17.95 16.55 17.09 16.94 Q16.24 17.33 15.48 17.72 Q14.72 18.12 14.15 18.45 Q13.59 18.78 13.00 19.17 Q12.42 19.56 12.01 19.87 Q11.59 20.17 11.08 20.53 L10.58 20.88 A0.62 0.62 0 0 1 9.53 20.22 Z" fill="#9cc7ff" />
+            <path d="M16.50 40.20 H47.40 A8.60 8.60 0 0 0 44.75 23.42 A11.40 11.40 0 0 0 22.40 26.31 A8.20 8.20 0 0 0 16.50 40.20 Z" fill="#f4f5f8" />
+          </svg>
+        </div>
+        <div>
+          <h1>Nimbus Now Playing</h1>
+          <p>OBS Studio &amp; TikTok LIVE оверлей для 16:9 и 9:16</p>
+        </div>
+      </div>
+
+      <div class="st-head-right">
+        <div id="live-status" class="status-pill">
+          <i class="status-dot"></i>
+          <span>Демо-режим</span>
+        </div>
+        <button type="button" id="btn-toggle-guides" class="btn-ghost is-on">Сейф-зоны: ВКЛ</button>
+        <div class="ratio-switch" role="tablist" aria-label="Формат экрана">
+          <button type="button" class="ratio-btn is-active" data-ratio="16:9">16:9 Стрим</button>
+          <button type="button" class="ratio-btn" data-ratio="9:16">9:16 TikTok</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="st-grid">
+      <!-- LEFT: Preview Stage -->
+      <section class="st-stage-panel">
+        <div class="stage-wrap">
+          <div id="stage-frame" class="stage-frame ratio-16-9 show-guides">
+            <!-- Stylized gameplay/video scene backdrop -->
+            <div class="scene-bg" aria-hidden="true">
+              <div class="scene-grid"></div>
+              <div class="scene-horizon"></div>
+              <div class="scene-orb orb-1"></div>
+              <div class="scene-orb orb-2"></div>
+            </div>
+
+            <!-- 16:9 Gaming HUD safe-zone guide -->
+            <div class="guide guide-16-9" aria-hidden="true">
+              <div class="gz gz-minimap"><span>Миникарта</span></div>
+              <div class="gz gz-killfeed"><span>Киллфид</span></div>
+              <div class="gz gz-crosshair">+</div>
+              <div class="gz gz-hp"><span>HP / Броня</span></div>
+              <div class="gz gz-ammo"><span>Патроны / Скиллы</span></div>
+              <div class="gz gz-cam"><span>Вебка</span></div>
+              <div class="gz gz-safe-label">Сейф-зона: верх-центр (Island) · верх-лево · верх-право</div>
+            </div>
+
+            <!-- 9:16 TikTok LIVE UI safe-zone guide -->
+            <div class="guide guide-9-16" aria-hidden="true">
+              <div class="tt-top">
+                <div class="tt-host"><span class="tt-ava"></span><span><b>streamer</b><small>1.4K зрителей</small></span></div>
+                <div class="tt-live-pill">LIVE</div>
+              </div>
+              <div class="tt-safe-band"><span>Свободная зона для виджета</span></div>
+              <div class="tt-right">
+                <div class="tt-ico">♥<small>12K</small></div>
+                <div class="tt-ico">💬<small>482</small></div>
+                <div class="tt-ico">↗<small>Подел.</small></div>
+                <div class="tt-ico">🎁<small>Дар</small></div>
+              </div>
+              <div class="tt-chat">
+                <div><b>artem:</b> что за трек играет?</div>
+                <div><b>kira:</b> имба, скинь название</div>
+                <div><b>max:</b> через nimbus слушаешь?</div>
+                <div class="tt-input">Написать комментарий…</div>
+              </div>
+            </div>
+
+            <!-- Real overlay gets mounted here in preview mode -->
+            <div id="stage-overlay-slot" class="stage-overlay-slot"></div>
+          </div>
+        </div>
+
+        <!-- Stage Playback Controls -->
+        <div class="stage-bar">
+          <div class="sb-left">
+            <button type="button" id="btn-play" class="btn-solid">Пауза</button>
+            <button type="button" id="btn-next" class="btn-ghost">Следующий трек</button>
+            <button type="button" id="btn-peek" class="btn-ghost">Показать Peek</button>
+            <button type="button" id="btn-collapse" class="btn-ghost">Свернуть в мини</button>
+          </div>
+          <div class="sb-right">
+            <button type="button" id="btn-source-mode" class="btn-ghost">Источник: Авто</button>
+            <span id="peek-state-chip" class="state-chip">Открыт</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT: Configurator -->
+      <aside class="st-controls">
+        <div class="ctrl-group">
+          <div class="ctrl-title">Макет</div>
+          <div class="seg-grid seg-2" id="ctrl-layout">
+            <button type="button" data-val="island">Dynamic Island</button>
+            <button type="button" data-val="card">Карточка 16:9</button>
+            <button type="button" data-val="tiktok">TikTok Сейф</button>
+            <button type="button" data-val="compact">Компакт-пилюля</button>
+            <button type="button" data-val="ribbon" class="span-2">Широкая лента (край экрана)</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">Чтобы не мешался</div>
+          <div class="seg-grid seg-2" id="ctrl-peek">
+            <button type="button" data-val="smart">Умный Peek</button>
+            <button type="button" data-val="flash">Только при смене</button>
+            <button type="button" data-val="always">Всегда открыт</button>
+            <button type="button" data-val="mini">Всегда мини</button>
+          </div>
+          <div class="ctrl-hint" id="peek-hint">Показывается при смене трека и в конце, потом сам сворачивается в тонкую пилюлю.</div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">Позиция на экране</div>
+          <div class="pos-pad" id="ctrl-pos">
+            <button type="button" data-val="tl">Верх-Л</button>
+            <button type="button" data-val="tc">Верх-Ц</button>
+            <button type="button" data-val="tr">Верх-П</button>
+            <button type="button" data-val="ml">Мид-Л</button>
+            <button type="button" data-val="bc">Низ-Ц</button>
+            <button type="button" data-val="bl">Низ-Л</button>
+            <button type="button" data-val="br">Низ-П</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">Стиль и акцент</div>
+          <div class="seg-grid seg-3" id="ctrl-theme">
+            <button type="button" data-val="graphite">Графит</button>
+            <button type="button" data-val="stealth">Стелс</button>
+            <button type="button" data-val="frosted">Светлый</button>
+          </div>
+          <div class="seg-grid seg-3 mt-8" id="ctrl-accent">
+            <button type="button" data-val="cover">Обложка</button>
+            <button type="button" data-val="ice">Лёд</button>
+            <button type="button" data-val="mono">Моно</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-row">
+            <label for="ctrl-scale">Масштаб</label>
+            <span id="val-scale" class="tabular">100%</span>
+          </div>
+          <input id="ctrl-scale" type="range" min="0.7" max="1.35" step="0.05" value="1" />
+
+          <div class="ctrl-row mt-8">
+            <label for="ctrl-hold">Показ карточки (Peek)</label>
+            <span id="val-hold" class="tabular">8 с</span>
+          </div>
+          <input id="ctrl-hold" type="range" min="4" max="20" step="1" value="8" />
+
+          <div class="ctrl-row mt-8">
+            <label for="ctrl-opacity">Непрозрачность</label>
+            <span id="val-opacity" class="tabular">92%</span>
+          </div>
+          <input id="ctrl-opacity" type="range" min="0.45" max="1" step="0.01" value="0.92" />
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">Футер Nimbus</div>
+          <div class="toggle-list">
+            <label class="toggle-item"><input id="ctrl-footer" type="checkbox" checked /><span>Показывать футер Nimbus</span></label>
+            <label class="toggle-item"><input id="ctrl-pause-hide" type="checkbox" checked /><span>Прятать на паузе</span></label>
+            <label class="toggle-item"><input id="ctrl-winter" type="checkbox" /><span>Зимний режим (снег + гирлянда)</span></label>
+          </div>
+          <label class="field-lbl mt-8" for="ctrl-tag">Тег справа в футере</label>
+          <input id="ctrl-tag" class="field-in" type="text" maxlength="28" value="t.me/nimbusclient" placeholder="t.me/nimbusclient" />
+        </div>
+
+        <div class="ctrl-group obs-export">
+          <div class="ctrl-row">
+            <div class="ctrl-title m-0">Ссылка для OBS Browser Source</div>
+            <span id="obs-dims" class="dim-badge tabular">460 × 150</span>
+          </div>
+          <div class="url-box">
+            <code id="obs-url"></code>
+            <button type="button" id="btn-copy-url" class="btn-solid">Копировать</button>
+          </div>
+          <div class="ctrl-hint">В OBS поставь прозрачный фон (по умолчанию). Для TikTok LIVE Studio добавь как «Браузер» с указанными шириной и высотой.</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
