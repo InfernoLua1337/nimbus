@@ -326,29 +326,21 @@ fn track_activity(
     }
 
     if let Some(ref permalink) = track.permalink_url
-        && valid_soundcloud_button_url(permalink)
+        && let Some(nimbus_url) = nimbus_listen_button_url(permalink)
     {
-        let mut buttons = Vec::with_capacity(2);
-        if let Some(nimbus_url) = nimbus_listen_button_url(permalink) {
-            let nimbus_label = if let Some(jam) = jam {
-                clamp_discord_field(
-                    &format!("Слушать · Jam {}", jam.code),
-                    32,
-                    "Слушать в Nimbus",
-                )
-            } else {
-                "Слушать в Nimbus".to_string()
-            };
-            buttons.push(json!({
-                "label": nimbus_label,
-                "url": nimbus_url,
-            }));
-        }
-        buttons.push(json!({
-            "label": "Открыть в SoundCloud",
-            "url": permalink,
-        }));
-        activity["buttons"] = Value::Array(buttons);
+        let nimbus_label = if let Some(jam) = jam {
+            clamp_discord_field(
+                &format!("Слушать · Jam {}", jam.code),
+                32,
+                "Слушать в Nimbus",
+            )
+        } else {
+            "Слушать в Nimbus".to_string()
+        };
+        activity["buttons"] = json!([{
+            "label": nimbus_label,
+            "url": nimbus_url,
+        }]);
     }
 
     Some(activity)
@@ -592,15 +584,11 @@ mod tests {
             act["timestamps"],
             json!({ "start": now_ms - 60_000, "end": now_ms + 150_000 })
         );
+        assert_eq!(act["buttons"].as_array().unwrap().len(), 1);
         assert_eq!(act["buttons"][0]["label"], "Слушать в Nimbus");
         assert_eq!(
             act["buttons"][0]["url"],
             "https://allah-agency.lol/open?url=https%3A%2F%2Fsoundcloud.com%2Fm83%2Fmidnight-city"
-        );
-        assert_eq!(act["buttons"][1]["label"], "Открыть в SoundCloud");
-        assert_eq!(
-            act["buttons"][1]["url"],
-            "https://soundcloud.com/m83/midnight-city"
         );
 
         // 1.25x speed at 60s -> elapsed scaled = 48_000, remaining scaled = 120_000
