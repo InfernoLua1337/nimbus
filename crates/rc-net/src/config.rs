@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 const ATTEMPT_RING_CAP: usize = 32;
+const ART_ATTEMPT_RING_CAP: usize = 16;
 
 /// One recorded network attempt (sanitized host/stage/outcome) for support diagnostics.
 #[derive(Debug, Clone)]
@@ -106,6 +107,13 @@ pub struct NetConfig {
     /// Optional lightweight metadata API relay (e.g. Cloudflare Worker).
     #[serde(default)]
     pub api_relay_base: Option<String>,
+    /// Optional chunked HTTP/1.1 tunnel relay base URL (`rc-relay-server`, e.g. `https://relay.example.com`).
+    /// Used as a last-resort fallback for SoundCloud API/audio/artwork when direct/desync routes fail.
+    #[serde(default = "default_chunked_relay_base")]
+    pub chunked_relay_base: Option<String>,
+    /// Optional bearer token for `chunked_relay_base`.
+    #[serde(default)]
+    pub chunked_relay_token: Option<String>,
     /// Keep local SOCKS5/HTTP bridge running on 127.0.0.1 for external browser auth.
     #[serde(default)]
     pub keep_local_bridge_running: bool,
@@ -130,6 +138,10 @@ fn default_timeout_secs() -> u64 {
     16
 }
 
+fn default_chunked_relay_base() -> Option<String> {
+    Some("https://nimbus.allah-agency.lol/relay".to_string())
+}
+
 impl Default for NetConfig {
     fn default() -> Self {
         Self {
@@ -139,6 +151,8 @@ impl Default for NetConfig {
             use_cf_edge_pool: false,
             upstream_proxy: None,
             api_relay_base: None,
+            chunked_relay_base: default_chunked_relay_base(),
+            chunked_relay_token: None,
             keep_local_bridge_running: false,
             local_bridge_port: 17890,
             timeout_secs: 16,
@@ -183,6 +197,7 @@ pub struct NetTelemetry {
     pub bytes_rx: AtomicU64,
     pub bridge_port: AtomicU16,
     attempts: Mutex<VecDeque<AttemptEvent>>,
+    art_attempts: Mutex<VecDeque<AttemptEvent>>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +216,7 @@ pub struct NetTelemetrySnapshot {
     pub bytes_rx: u64,
     pub bridge_port: u16,
     pub recent_attempts: Vec<AttemptEvent>,
+    pub recent_art_attempts: Vec<AttemptEvent>,
 }
 
 impl NetTelemetry {
@@ -214,15 +230,28 @@ impl NetTelemetry {
     }
 
     pub fn record_attempt(&self, ev: AttemptEvent) {
-        let mut ring = self.attempts.lock();
-        if ring.len() >= ATTEMPT_RING_CAP {
-            ring.pop_front();
+        let is_bg_noise = ev.group == "Artwork CDN" || ev.group == "Lyrics";
+        if is_bg_noise {
+            let mut ring = self.art_attempts.lock();
+            if ring.len() >= ART_ATTEMPT_RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(ev);
+        } else {
+            let mut ring = self.attempts.lock();
+            if ring.len() >= ATTEMPT_RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(ev);
         }
-        ring.push_back(ev);
     }
 
     pub fn recent_attempts(&self) -> Vec<AttemptEvent> {
         self.attempts.lock().iter().cloned().collect()
+    }
+
+    pub fn recent_art_attempts(&self) -> Vec<AttemptEvent> {
+        self.art_attempts.lock().iter().cloned().collect()
     }
 
     pub fn snapshot(&self) -> NetTelemetrySnapshot {
@@ -241,6 +270,7 @@ impl NetTelemetry {
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
             bridge_port: self.bridge_port.load(Ordering::Relaxed),
             recent_attempts: self.recent_attempts(),
+            recent_art_attempts: self.recent_art_attempts(),
         }
     }
 }

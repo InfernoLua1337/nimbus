@@ -111,6 +111,7 @@ pub struct SupportReportContext {
     pub audio_last_error: Option<String>,
     pub network_routes: Vec<String>,
     pub network_attempts: Vec<String>,
+    pub network_art_attempts: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -454,8 +455,15 @@ impl PerfTelemetry {
         }
 
         if !ctx.network_attempts.is_empty() {
-            out.push_str("\n--- Recent Network Attempts (up to 20) ---\n");
+            out.push_str("\n--- Recent Core Network Attempts (API/Audio/Web, up to 20) ---\n");
             for line in ctx.network_attempts.iter().rev().take(20) {
+                out.push_str(&format!("{}\n", sanitize_diagnostic_text(line)));
+            }
+        }
+
+        if !ctx.network_art_attempts.is_empty() {
+            out.push_str("\n--- Recent Artwork/Lyrics Attempts (up to 10) ---\n");
+            for line in ctx.network_art_attempts.iter().rev().take(10) {
                 out.push_str(&format!("{}\n", sanitize_diagnostic_text(line)));
             }
         }

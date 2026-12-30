@@ -138,13 +138,44 @@ impl CloudFrontEdgePool {
         self.state.read().is_bad_locked(ip)
     }
 
+    pub fn healthy_ips(&self) -> Vec<IpAddr> {
+        let state = self.state.read();
+        let mut ranked: Vec<(u64, IpAddr)> = state
+            .best_edges
+            .values()
+            .filter(|(res, ts)| ts.elapsed() < BEST_EDGE_TTL && !state.is_bad_locked(res.ip))
+            .map(|(res, _)| (res.latency_ms, res.ip))
+            .collect();
+        ranked.sort_by_key(|(ms, _)| *ms);
+        let mut out = Vec::new();
+        for (_, ip) in ranked {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
     pub fn candidate_ips(&self, doh_candidates: &[IpAddr]) -> Vec<IpAddr> {
         let state = self.state.read();
-        let mut candidates: Vec<IpAddr> = Vec::with_capacity(doh_candidates.len() + 12);
-        // Берём максимум 2 DoH IP в начало, чтобы одна заблокированная /24-подсеть (вроде 52.84.150.x)
-        // не вытесняла разнообразные CloudFront Anycast-префиксы из гонки стратегий.
-        for &ip in doh_candidates.iter().take(2) {
+        let mut candidates: Vec<IpAddr> = Vec::with_capacity(doh_candidates.len() + 14);
+        // Fresh DoH IPs go FIRST (up to 4) because on some ISPs (e.g. Dom.ru) fresh DoH edges
+        // succeed via Direct while hardcoded Anycast pool IPs are reset/throttled.
+        for &ip in doh_candidates.iter().take(4) {
             if !state.is_bad_locked(ip) && !candidates.contains(&ip) {
+                candidates.push(ip);
+            }
+        }
+        // Then reuse proven healthy edges from other CloudFront host groups (fastest first).
+        let mut healthy: Vec<(u64, IpAddr)> = state
+            .best_edges
+            .values()
+            .filter(|(res, ts)| ts.elapsed() < BEST_EDGE_TTL && !state.is_bad_locked(res.ip))
+            .map(|(res, _)| (res.latency_ms, res.ip))
+            .collect();
+        healthy.sort_by_key(|(ms, _)| *ms);
+        for (_, ip) in healthy {
+            if !candidates.contains(&ip) {
                 candidates.push(ip);
             }
         }
@@ -154,7 +185,7 @@ impl CloudFrontEdgePool {
                 candidates.push(ip);
             }
         }
-        for &ip in doh_candidates.iter().skip(2) {
+        for &ip in doh_candidates.iter().skip(4) {
             if !state.is_bad_locked(ip) && !candidates.contains(&ip) {
                 candidates.push(ip);
             }

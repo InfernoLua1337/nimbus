@@ -3495,31 +3495,30 @@ impl NimbusGpuiApp {
                 )
             })
             .collect();
-        let network_attempts: Vec<String> = telem
-            .recent_attempts
-            .iter()
-            .map(|ev| {
-                let outcome = if ev.ok {
-                    match ev.status {
-                        Some(code) => format!("OK {code}"),
-                        None => "OK".to_string(),
-                    }
-                } else {
-                    format!("ERR {}", ev.error.as_deref().unwrap_or("unknown"))
-                };
-                format!(
-                    "[{}] {} ({}) via {} ip={} -> {} ({} ms, {} B)",
-                    ev.stage,
-                    ev.host,
-                    ev.group,
-                    ev.strategy,
-                    ev.ip.as_deref().unwrap_or("-"),
-                    outcome,
-                    ev.ms,
-                    ev.bytes
-                )
-            })
-            .collect();
+        let format_attempt = |ev: &rc_net::AttemptEvent| {
+            let outcome = if ev.ok {
+                match ev.status {
+                    Some(code) => format!("OK {code}"),
+                    None => "OK".to_string(),
+                }
+            } else {
+                format!("ERR {}", ev.error.as_deref().unwrap_or("unknown"))
+            };
+            format!(
+                "[{}] {} ({}) via {} ip={} -> {} ({} ms, {} B)",
+                ev.stage,
+                ev.host,
+                ev.group,
+                ev.strategy,
+                ev.ip.as_deref().unwrap_or("-"),
+                outcome,
+                ev.ms,
+                ev.bytes
+            )
+        };
+        let network_attempts: Vec<String> = telem.recent_attempts.iter().map(format_attempt).collect();
+        let network_art_attempts: Vec<String> =
+            telem.recent_art_attempts.iter().map(format_attempt).collect();
         let network_details = format!(
             "edge={} ({} ms) | desync={} | ok={} err={} pool_hits={} rx={} B | env={} | last_err={}",
             telem.active_edge_ip.as_deref().unwrap_or("none"),
@@ -3581,6 +3580,7 @@ impl NimbusGpuiApp {
             audio_last_error: snap.error.clone(),
             network_routes,
             network_attempts,
+            network_art_attempts,
         };
         self.perf.build_support_report(&ctx)
     }

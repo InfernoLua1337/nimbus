@@ -1272,9 +1272,9 @@ async fn prepare_track(
         // 3. HLS: decode in order; seek within decoded disk cache; refresh expired CDN URLs.
         let mut stream_url = cand_url;
         let initial_res = match tokio::time::timeout(
-            std::time::Duration::from_secs(12),
+            std::time::Duration::from_secs(24),
             initial_hls_data(&net, &stream_url, &ext_hint, &cancel_flag),
-        ).await.unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (12с)"))) {
+        ).await.unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (24с)"))) {
             Ok(data) => Ok(data),
             Err(first_err) => {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -1302,11 +1302,11 @@ async fn prepare_track(
                     {
                         stream_url = fresh_url;
                         tokio::time::timeout(
-                            std::time::Duration::from_secs(12),
+                            std::time::Duration::from_secs(24),
                             initial_hls_data(&net, &stream_url, &ext_hint, &cancel_flag),
                         )
                             .await
-                            .unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (12с)")))
+                            .unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (24с)")))
                             .map_err(|e2| {
                                 anyhow!("first: {first_err}; retry: {e2}")
                             })

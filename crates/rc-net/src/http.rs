@@ -768,6 +768,7 @@ pub struct NetClient {
     strategies: StrategyCache,
     working_proxies: RwLock<HashMap<String, Instant>>,
     pool: ConnectionPool,
+    relay_piece_size: Arc<crate::chunked_relay::PieceSize>,
     outbound_sem: Arc<Semaphore>,
     telemetry: Arc<NetTelemetry>,
 }
@@ -802,6 +803,7 @@ impl NetClient {
             strategies: StrategyCache::default(),
             working_proxies: RwLock::new(HashMap::new()),
             pool: ConnectionPool::new(),
+            relay_piece_size: Arc::new(crate::chunked_relay::PieceSize::new()),
             outbound_sem: Arc::new(Semaphore::new(48)),
             tls_config,
             telemetry,
@@ -1789,12 +1791,22 @@ impl NetClient {
                 break;
             }
             let mut pairs: Vec<(IpAddr, DesyncStrategy)> = Vec::new();
+            let has_external_dpi = !crate::probe_env::detect_net_env().dpi_tools.is_empty();
+            if has_external_dpi && wave_strats.contains(&DesyncStrategy::Disabled) {
+                // When zapret/winws2/GoodbyeDPI is active, race plain TLS across the top 3 IPs first
+                // so we avoid double-desyncing ClientHello with aggressive splits.
+                for &ip in ip_slice.iter().take(3) {
+                    pairs.push((ip, DesyncStrategy::Disabled));
+                }
+            }
             for (s_idx, &strat) in wave_strats.iter().enumerate() {
                 let primary_ip = ip_slice[s_idx % ip_slice.len()];
-                pairs.push((primary_ip, strat));
+                if !pairs.contains(&(primary_ip, strat)) {
+                    pairs.push((primary_ip, strat));
+                }
                 if ip_slice.len() > 1 {
                     let alt_ip = ip_slice[(s_idx + 1) % ip_slice.len()];
-                    if alt_ip != primary_ip {
+                    if alt_ip != primary_ip && !pairs.contains(&(alt_ip, strat)) {
                         pairs.push((alt_ip, strat));
                     }
                 }
@@ -2180,7 +2192,77 @@ impl NetClient {
             }
             let resp = match resp_opt {
                 Some(r) => r,
-                None => return Err(last_err.unwrap()),
+                None => {
+                    // Last-resort chunked HTTP/1.1 tunnel fallback (`rc-relay-server`) if configured.
+                    let relay_cfg = {
+                        let cfg = self.config.read();
+                        cfg.chunked_relay_base
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|base| (base.to_owned(), cfg.chunked_relay_token.clone()))
+                    };
+                    if let Some((relay_base, relay_token)) = relay_cfg
+                        && crate::chunked_relay::is_relay_allowed_url(parsed.as_str())
+                    {
+                        let r_start = Instant::now();
+                        match crate::chunked_relay::fetch_via_chunked_relay(
+                            &self.tls,
+                            &self.relay_piece_size,
+                            &relay_base,
+                            relay_token.as_deref(),
+                            &method,
+                            parsed.as_str(),
+                            extra_headers,
+                            body.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((status, headers, raw)) => {
+                                let decoded = decode_content_encoding(&headers, raw)?;
+                                self.telemetry.record_attempt(AttemptEvent {
+                                    host: host.clone(),
+                                    group: HostGroup::from_host(&host).label().to_string(),
+                                    ip: None,
+                                    strategy: "Chunked Relay".to_string(),
+                                    stage: "RELAY".to_string(),
+                                    ok: status.is_success() || status.is_redirection(),
+                                    status: Some(status.as_u16()),
+                                    bytes: decoded.len() as u64,
+                                    ms: r_start.elapsed().as_millis().max(1) as u64,
+                                    error: None,
+                                });
+                                *self.telemetry.active_strategy.write() =
+                                    "Chunked Relay".to_string();
+                                HttpResponse {
+                                    status,
+                                    headers,
+                                    body: decoded,
+                                }
+                            }
+                            Err(re) => {
+                                self.telemetry.record_attempt(AttemptEvent {
+                                    host: host.clone(),
+                                    group: HostGroup::from_host(&host).label().to_string(),
+                                    ip: None,
+                                    strategy: "Chunked Relay".to_string(),
+                                    stage: "RELAY".to_string(),
+                                    ok: false,
+                                    status: None,
+                                    bytes: 0,
+                                    ms: r_start.elapsed().as_millis().max(1) as u64,
+                                    error: Some(classify_network_error(&format!("{re:#}")).to_string()),
+                                });
+                                return Err(anyhow!(
+                                    "{:#}; chunked relay fallback failed: {re:#}",
+                                    last_err.unwrap()
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(last_err.unwrap());
+                    }
+                }
             };
 
             if body.is_none()

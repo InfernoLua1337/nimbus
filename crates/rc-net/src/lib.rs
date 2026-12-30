@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod cf_edge;
+pub mod chunked_relay;
 pub mod config;
 pub mod desync;
 pub mod doh;
@@ -9,6 +10,7 @@ pub mod selftest;
 pub mod strategy;
 
 pub use bridge::{LocalBridgeHandle, start_local_bridge};
+pub use chunked_relay::{is_relay_allowed_url, validate_chunked_relay_url};
 pub use config::{
     AttemptEvent, DesyncStrategy, NetConfig, NetMode, NetTelemetry, NetTelemetrySnapshot,
 };
