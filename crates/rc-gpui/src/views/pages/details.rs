@@ -559,7 +559,7 @@ pub fn render_artist(
             row.into_any_element()
         }
         2 if is_me => {
-            let likes = Arc::new(app.hub.likes.clone());
+            let likes = app.hub.likes_arc();
             div()
                 .size_full()
                 .min_w_0()
@@ -825,7 +825,7 @@ pub fn render_artist(
     let effective_stage_body: AnyElement = if cur_tab == 0 && is_me && uploaded.is_empty() {
         let ov_scroll_h = app.smooth_scroll.handle("prof_ov_scroll");
         let top_likes: Vec<Track> = app.hub.likes.iter().take(4).cloned().collect();
-        let top_likes_q = Arc::new(app.hub.likes.clone());
+        let top_likes_q = app.hub.likes_arc();
         let top_reps: Vec<Track> = app
             .hub
             .archive
@@ -1239,7 +1239,7 @@ pub fn render_artist(
     let primary_queue: Arc<Vec<Track>> = if !uploaded.is_empty() {
         Arc::new(uploaded.clone())
     } else if is_me {
-        Arc::new(app.hub.likes.clone())
+        app.hub.likes_arc()
     } else {
         Arc::new(Vec::new())
     };

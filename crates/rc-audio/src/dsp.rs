@@ -1357,6 +1357,11 @@ pub struct DspProcessor {
     rms_meter_sq: f32,
     rms_atk: f32,
     rms_rel: f32,
+    /// Precomputed logarithmic FFT bin ranges `[b0..b1)` per spectrum bar (avoids 9,000 `powf()`/s).
+    fft_bin_ranges: [(usize, usize); SPECTRUM_BARS],
+    /// Indices of EQ bands with non-zero gain (`|gain_db| > 0.01`), skipping flat 0 dB biquads.
+    active_eq_indices: [u8; 31],
+    active_eq_len: usize,
     pub fft_enabled: bool,
     pub spectrum: [f32; SPECTRUM_BARS],
     /// Smoothed sub-bass (25–72 Hz) energy in `0.0..=1.0` with independent auto-gain (pre-gain/pre-FX).
@@ -1394,6 +1399,17 @@ impl DspProcessor {
 
         let rms_atk = 1.0 - (-1.0 / (sr * 0.024)).exp();
         let rms_rel = 1.0 - (-1.0 / (sr * 0.220)).exp();
+        let max_bin = (16_000.0 * 1024.0 / sr.max(22050.0)).clamp(64.0, 510.0);
+        let mut fft_bin_ranges = [(1usize, 2usize); SPECTRUM_BARS];
+        for (bar, slot) in fft_bin_ranges.iter_mut().enumerate() {
+            let t0 = bar as f32 / SPECTRUM_BARS as f32;
+            let t1 = (bar + 1) as f32 / SPECTRUM_BARS as f32;
+            let b0 = (1.0 * max_bin.powf(t0)).floor() as usize;
+            let b1 = (1.0 * max_bin.powf(t1)).ceil().max((b0 + 1) as f32) as usize;
+            let b0 = b0.clamp(1, 510);
+            let b1 = b1.clamp(b0 + 1, 511);
+            *slot = (b0, b1);
+        }
 
         let mut proc = Self {
             sample_rate: sr,
@@ -1448,6 +1464,9 @@ impl DspProcessor {
             rms_meter_sq: 0.0,
             rms_atk,
             rms_rel,
+            fft_bin_ranges,
+            active_eq_indices: [0u8; 31],
+            active_eq_len: 0,
             fft_enabled: true,
             spectrum: [0.0; SPECTRUM_BARS],
             sub_bass_energy: 0.0,
@@ -1477,6 +1496,7 @@ impl DspProcessor {
         let headroom = finite_clamp(self.config.headroom_db(), 0.0, 0.0, 24.0);
         self.preamp_lin = 10.0_f32.powf((preamp - headroom) / 20.0);
         let sr = self.sample_rate as f64;
+        self.active_eq_len = 0;
         for (i, &center) in self.config.eq_centers.iter().enumerate() {
             let freq = finite_clamp(center, 1000.0, 20.0, (self.sample_rate * 0.45).min(20000.0));
             let q = finite_clamp(self.config.eq_q[i], 1.0, 0.3, 8.0);
@@ -1487,6 +1507,10 @@ impl DspProcessor {
             };
             self.eq_l[i].set_peaking(sr, freq as f64, q as f64, g as f64);
             self.eq_r[i].set_peaking(sr, freq as f64, q as f64, g as f64);
+            if g.abs() > 0.01 {
+                self.active_eq_indices[self.active_eq_len] = i as u8;
+                self.active_eq_len += 1;
+            }
         }
         self.config.extra_count = self.config.extra_count.min(21);
         for (i, &[hz, gain, q]) in self
@@ -1505,6 +1529,10 @@ impl DspProcessor {
             };
             for filter in [&mut self.eq_l[10 + i], &mut self.eq_r[10 + i]] {
                 filter.set_peaking(sr, hz as f64, safe_q as f64, safe_gain as f64);
+            }
+            if safe_gain.abs() > 0.01 {
+                self.active_eq_indices[self.active_eq_len] = (10 + i) as u8;
+                self.active_eq_len += 1;
             }
         }
         let bass = finite_clamp(self.config.bass_boost_db, 0.0, 0.0, 12.0);
@@ -1646,9 +1674,9 @@ impl DspProcessor {
             l *= self.preamp_lin;
             r *= self.preamp_lin;
         }
-        if self.config.eq_enabled {
-            let bands = (10 + self.config.extra_count).min(31);
-            for i in 0..bands {
+        if self.config.eq_enabled && self.active_eq_len > 0 {
+            for &band in &self.active_eq_indices[..self.active_eq_len] {
+                let i = band as usize;
                 l = self.eq_l[i].process(l);
                 r = self.eq_r[i].process(r);
             }
@@ -1804,8 +1832,10 @@ impl DspProcessor {
             self.norm_gain = finite_clamp(self.norm_gain * 0.9992 + desired * 0.0008, 1.0, 0.1, 4.0);
             l *= self.norm_gain;
             r *= self.norm_gain;
-        } else {
+        } else if (self.norm_gain - 1.0).abs() > 1e-4 {
             self.norm_gain = finite_clamp(self.norm_gain * 0.998 + 0.002, 1.0, 0.1, 4.0);
+        } else {
+            self.norm_gain = 1.0;
         }
 
         // Мягкий сатуратор/лимитер, исключающий цифровой клиппинг при высоком Bass Boost
@@ -1824,23 +1854,18 @@ impl DspProcessor {
         self.fft
             .process_with_scratch(&mut self.fft_scratch, &mut self.fft_inplace_scratch);
 
-        // Логарифмическое разбиение бинов 1..512 на SPECTRUM_BARS полос (25 Гц .. ~16 кГц с учётом sample_rate)
-        let max_bin = (16_000.0 * 1024.0 / self.sample_rate.max(22050.0)).clamp(64.0, 510.0);
+        // Precomputed logarithmic bin ranges 1..512 across SPECTRUM_BARS (zero per-frame `powf`).
         for bar in 0..SPECTRUM_BARS {
-            let t0 = bar as f32 / SPECTRUM_BARS as f32;
-            let t1 = (bar + 1) as f32 / SPECTRUM_BARS as f32;
-            let b0 = (1.0 * max_bin.powf(t0)).floor() as usize;
-            let b1 = (1.0 * max_bin.powf(t1)).ceil().max((b0 + 1) as f32) as usize;
-            let b0 = b0.clamp(1, 510);
-            let b1 = b1.clamp(b0 + 1, 511);
+            let (b0, b1) = self.fft_bin_ranges[bar];
 
-            let mut mag = 0.0_f32;
+            let mut mag_sq = 0.0_f32;
             for &c in &self.fft_scratch[b0..b1] {
-                let m = (c.re * c.re + c.im * c.im).sqrt() / 128.0;
-                if m > mag {
-                    mag = m;
+                let m2 = c.re * c.re + c.im * c.im;
+                if m2 > mag_sq {
+                    mag_sq = m2;
                 }
             }
+            let mag = mag_sq.sqrt() * (1.0 / 128.0);
             // Логарифмическое отображение с приятной динамикой
             let norm = (mag.mul_add(6.5, 1.0).ln() / 2.6).clamp(0.0, 1.0);
             let prev = self.spectrum[bar];

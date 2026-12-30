@@ -96,6 +96,11 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    // Reusable per-frame path upload scratch buffers (avoids 3 heap allocations/frame).
+    scratch_paints: Vec<PathPaint>,
+    scratch_curves: Vec<PathCurve>,
+    scratch_tiles: Vec<PathTile>,
 }
 
 /// Direct3D objects
@@ -136,7 +141,7 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
-    glass: NimbusGlassResources,
+    glass: Option<NimbusGlassResources>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -273,6 +278,9 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            scratch_paints: Vec::new(),
+            scratch_curves: Vec::new(),
+            scratch_tiles: Vec::new(),
         })
     }
 
@@ -520,6 +528,13 @@ impl D3D11Renderer {
         self.upload_scene_buffers(scene)?;
 
         let nb = crate::nimbus_shader_state();
+        if !nb.enabled
+            && let Some(resources) = self.resources.as_mut()
+            && resources.glass.is_some()
+        {
+            // Release 11-44 MiB of glass backdrop/blur render targets when Glass Studio is off or hidden.
+            resources.glass = None;
+        }
         let backdrop_alpha = if matches!(background_appearance, WindowBackgroundAppearance::Opaque) {
             1.0
         } else {
@@ -672,11 +687,12 @@ impl D3D11Renderer {
                     self.draw_shadows(range.start, range.len())
                 }
                 PrimitiveBatch::Quads(range) => {
-                    if nb.enabled
+                    let want_blur = nb.enabled
                         && scene_dirty_for_glass
-                        && blur_refreshes < 2
-                        && batch_has_glass_quad(&scene.quads[range.clone()])
-                    {
+                        && ((blur_refreshes == 0 && batch_has_glass_quad(&scene.quads[range.clone()]))
+                            || (blur_refreshes == 1
+                                && batch_has_overlay_glass_quad(&scene.quads[range.clone()])));
+                    if want_blur {
                         self.refresh_backdrop_blur(&mut nb_params)?;
                         self.set_viewport_depth_range(0.0, 1.0)?;
                         blur_refreshes += 1;
@@ -856,7 +872,18 @@ impl D3D11Renderer {
 
     fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         if new_size.width.0 <= 0 || new_size.height.0 <= 0 {
-            // Window is minimized (0x0 client area): skip swapchain/buffer reconfiguration.
+            // Window is minimized (0x0 client area): release transient glass targets & trim dormant working set.
+            if let Some(r) = self.resources.as_mut() {
+                r.glass = None;
+            }
+            unsafe {
+                let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    usize::MAX,
+                    usize::MAX,
+                    windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                );
+            }
             return Ok(());
         }
         let width = new_size.width.0 as u32;
@@ -864,8 +891,9 @@ impl D3D11Renderer {
         let resources_match = self.resources.as_ref().is_some_and(|r| {
             (r.viewport.Width - width as f32).abs() < 0.5
                 && (r.viewport.Height - height as f32).abs() < 0.5
-                && r.glass.width == width
-                && r.glass.height == height
+                && r.glass
+                    .as_ref()
+                    .is_none_or(|g| g.width == width && g.height == height)
         });
         if self.width == width && self.height == height && resources_match {
             return Ok(());
@@ -929,24 +957,32 @@ impl D3D11Renderer {
         }
 
         if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
+            self.scratch_paints.clear();
+            self.scratch_curves.clear();
+            self.scratch_tiles.clear();
             for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
+                path.append_to(
+                    &mut self.scratch_paints,
+                    &mut self.scratch_curves,
+                    &mut self.scratch_tiles,
+                );
             }
 
             self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &tiles,
+                &self.scratch_tiles,
             )?;
-            self.pipelines
-                .path_curves
-                .write(&devices.device, &devices.device_context, &curves)?;
-            self.pipelines
-                .path_paints
-                .write(&devices.device, &devices.device_context, &paints)?;
+            self.pipelines.path_curves.write(
+                &devices.device,
+                &devices.device_context,
+                &self.scratch_curves,
+            )?;
+            self.pipelines.path_paints.write(
+                &devices.device,
+                &devices.device_context,
+                &self.scratch_paints,
+            )?;
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
                 self.pipelines.path_paints.view.clone(),
@@ -1019,18 +1055,17 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         if bind_glass {
             let resources = self.resources.as_ref().context("resources missing")?;
-            let glass_views = [
-                resources.glass.blur_srv_a.clone(),
-                resources.glass.scene_copy_srv.clone(),
-            ];
-            // SAFETY: Valid D3D11 device context and initialized SRVs/sampler from `resources.glass`.
-            unsafe {
-                devices
-                    .device_context
-                    .PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
-                devices
-                    .device_context
-                    .PSSetShaderResources(4, Some(&glass_views));
+            if let Some(ref g) = resources.glass {
+                let glass_views = [g.blur_srv_a.clone(), g.scene_copy_srv.clone()];
+                // SAFETY: Valid D3D11 device context and initialized SRVs/sampler from `resources.glass`.
+                unsafe {
+                    devices
+                        .device_context
+                        .PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                    devices
+                        .device_context
+                        .PSSetShaderResources(4, Some(&glass_views));
+                }
             }
         }
         let res = self.pipelines.quad_pipeline.draw_range(
@@ -1070,9 +1105,9 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn refresh_backdrop_blur(&self, nb_params: &mut NimbusParams) -> Result<()> {
+    fn refresh_backdrop_blur(&mut self, nb_params: &mut NimbusParams) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
         let ctx = &devices.device_context;
         let render_target = resources
             .render_target
@@ -1084,7 +1119,16 @@ impl D3D11Renderer {
             .as_ref()
             .context("nimbus params buffer missing")?;
         let p = &self.pipelines.nimbus_blur_pipeline;
-        let g = &resources.glass;
+        let target_w = (resources.viewport.Width.round() as u32).max(1);
+        let target_h = (resources.viewport.Height.round() as u32).max(1);
+        let need_alloc = resources
+            .glass
+            .as_ref()
+            .is_none_or(|g| g.width != target_w || g.height != target_h);
+        if need_alloc {
+            resources.glass = Some(create_glass_resources(&devices.device, target_w, target_h)?);
+        }
+        let g = resources.glass.as_ref().context("glass resources missing")?;
 
         let unbound = [None, None];
         // SAFETY: Unbinds glass SRVs before copying/binding blur render targets, then restores main RTV/DSV/viewport.
@@ -1330,7 +1374,6 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
-            glass,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
@@ -1341,7 +1384,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
-            glass,
+            glass: None,
             viewport,
         })
     }
@@ -1358,14 +1401,13 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
-            glass,
             viewport,
         ) = create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
-        self.glass = glass;
+        self.glass = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -1892,6 +1934,21 @@ fn batch_has_glass_quad(quads: &[Quad]) -> bool {
     })
 }
 
+/// Reserves the 2nd per-frame glass blur refresh strictly for wide floating bars/docks/modals
+/// (width >= 300px) so sibling 156px grid cards never trigger redundant 3-pass fullscreen blurs.
+#[inline]
+fn batch_has_overlay_glass_quad(quads: &[Quad]) -> bool {
+    quads.iter().any(|q| {
+        q.corner_radii.top_left.0 >= 10.0
+            && q.bounds.size.height.0 >= 26.0
+            && q.bounds.size.width.0 >= 300.0
+            && q.border_widths.left.0 >= 0.8
+            && q.background
+                .as_solid()
+                .is_some_and(|c| c.a > 0.04 && c.a < 0.945)
+    })
+}
+
 #[inline]
 fn create_glass_resources(
     device: &ID3D11Device,
@@ -1973,21 +2030,18 @@ fn create_resources(
     Option<ID3D11RenderTargetView>,
     ID3D11Texture2D,
     Option<ID3D11DepthStencilView>,
-    NimbusGlassResources,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
-    let glass = create_glass_resources(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
         render_target_view,
         depth_stencil_texture,
         depth_stencil_view,
-        glass,
         viewport,
     ))
 }

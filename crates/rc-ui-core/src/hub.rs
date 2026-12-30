@@ -632,10 +632,7 @@ impl CoreHub {
             auto_update_in_flight: false,
             auto_update_progress: None,
             should_quit_for_update: false,
-            next_update_check_at: Some(
-                Instant::now()
-                    + Duration::from_millis(if pending_launch_changelog { 350 } else { 2000 }),
-            ),
+            next_update_check_at: None,
             update_notified_version: None,
             reels_tracks: Vec::new(),
             reels_index: 0,
@@ -691,6 +688,9 @@ impl CoreHub {
             hub.verify_saved_session();
             hub.refresh_initial_library();
         }
+        // Always check for updates on every app launch immediately (non-blocking async task;
+        // does not rely on UI frame polling being active at t=2s).
+        hub.check_for_server_updates(false);
         hub
     }
 
@@ -1057,6 +1057,8 @@ impl CoreHub {
                 self.sync_jam_identity();
                 self.trigger_cloud_play_sync();
                 self.refresh_initial_library();
+                // Always check for updates on every account sign-in too.
+                self.check_for_server_updates(false);
             }
             CoreMsg::LoginResult(_, _, Err(e)) => {
                 self.login_task = None;
@@ -1216,6 +1218,12 @@ impl CoreHub {
             }
             CoreMsg::ArtistNimbusStatusLoaded(epoch, user_id, Ok(status)) => {
                 if epoch == self.navigation_epoch || self.current_artist_id == Some(user_id) {
+                    if self.artist_nimbus_status.len() >= 512
+                        && !self.artist_nimbus_status.contains_key(&user_id)
+                        && let Some(&evict) = self.artist_nimbus_status.keys().next()
+                    {
+                        self.artist_nimbus_status.remove(&evict);
+                    }
                     self.artist_nimbus_status.insert(user_id, status);
                 }
             }
@@ -1777,9 +1785,10 @@ impl CoreHub {
             CoreMsg::UpdateCheckDone(manual, res) => {
                 self.update_check_in_flight = false;
                 self.update_checked_once = true;
-                self.next_update_check_at = Some(Instant::now() + Duration::from_secs(6 * 3600));
                 match res {
                     Ok(resp) => {
+                        self.next_update_check_at =
+                            Some(Instant::now() + Duration::from_secs(6 * 3600));
                         self.update_check_error = None;
                         self.current_release_notes = resp.current_release.clone();
                         let next_update = resp
@@ -1831,6 +1840,14 @@ impl CoreHub {
                     Err(err) => {
                         tracing::debug!("update check failed: {err}");
                         self.update_check_error = Some(err);
+                        // Retry after 45s on transient startup/network errors instead of waiting 6 hours,
+                        // waking the UI loop once due so idle pacing never skips the retry.
+                        self.next_update_check_at = Some(Instant::now() + Duration::from_secs(45));
+                        let wake = self.wake_slot.clone();
+                        self.rt.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(45)).await;
+                            crate::wake_ui(&wake);
+                        });
                         if self.pending_launch_changelog {
                             // Keep pending_launch_changelog=false for this launch so offline users
                             // aren't spammed later mid-session; next restart will retry.
@@ -2041,6 +2058,7 @@ impl CoreHub {
         self.followed_ids.clear();
         self.reposted_ids.clear();
         self.social_pending.clear();
+        self.artist_nimbus_status.clear();
         self.last_failed_like = None;
         self.last_failed_like_at = None;
         self.security_challenge = None;
@@ -2168,13 +2186,19 @@ impl CoreHub {
         self.net_config_saving = true;
         let storage = self.api.storage();
         let net = self.api.net();
+        let prev_cfg = net.config();
+        // Apply immediately in-memory so clicking "Auto bypass" then "Sign in" right away
+        // never races ahead of the SQLite write and launches WebView2 with stale Direct config.
+        net.update_config(cfg.clone());
         let inbox = self.global_inbox.clone();
         let toast_owned = toast.map(str::to_owned);
         self.rt.spawn(async move {
             let cfg_db = cfg.clone();
             let res = tokio::task::spawn_blocking(move || {
-                storage.set_protected_json("net_config", &cfg_db)?;
-                net.update_config(cfg_db);
+                if let Err(err) = storage.set_protected_json("net_config", &cfg_db) {
+                    net.update_config(prev_cfg);
+                    return Err(err);
+                }
                 Ok::<(), anyhow::Error>(())
             })
             .await
@@ -2276,7 +2300,7 @@ impl CoreHub {
         self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
         let snap = self.capture_nav();
         self.nav_back.push(snap);
-        if self.nav_back.len() > 32 {
+        if self.nav_back.len() > 12 {
             self.nav_back.remove(0);
         }
         self.nav_forward.clear();
@@ -2770,7 +2794,7 @@ impl CoreHub {
         self.save_prefs();
         self.jam_client.set_server_url(next);
         self.sync_jam_identity();
-        self.next_update_check_at = Some(Instant::now() + Duration::from_millis(400));
+        self.check_for_server_updates(false);
         self.push_toast(loc(
             "Nimbus Server URL updated",
             "Адрес Nimbus Server обновлён",
@@ -3433,9 +3457,8 @@ impl CoreHub {
             if seed_pool.is_empty() {
                 seed_pool = api
                     .storage()
-                    .list_play_history()
+                    .list_play_history_recent(25)
                     .into_iter()
-                    .take(25)
                     .map(|r| r.track_id)
                     .collect();
             }
@@ -3445,6 +3468,28 @@ impl CoreHub {
                 .map_err(|e| e.to_string());
             inbox.send(CoreMsg::ReelsLoaded(append, res));
         });
+    }
+
+    /// Returns a cached `Arc<Vec<Track>>` of all unfiltered likes (O(1) clone per frame).
+    /// Reuses `likes_filter_cache` when already unfiltered to avoid keeping a duplicate copy.
+    pub fn likes_arc(&mut self) -> Arc<Vec<Track>> {
+        if let Some((rev, ref cached_q, cached_sort, ref arc)) = self.likes_filter_cache
+            && rev == self.likes_revision
+            && cached_q.is_empty()
+            && cached_sort == TrackSortMode::Newest
+        {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.likes.clone());
+        if self.likes_filter_query.trim().is_empty() && self.likes_sort == TrackSortMode::Newest {
+            self.likes_filter_cache = Some((
+                self.likes_revision,
+                String::new(),
+                TrackSortMode::Newest,
+                Arc::clone(&arc),
+            ));
+        }
+        arc
     }
 
     pub fn filtered_likes_arc(&mut self) -> Arc<Vec<Track>> {

@@ -71,6 +71,8 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        .max_blocking_threads(8)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()?;
 
@@ -87,7 +89,8 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
 
     let wake_slot = opts.wake_slot.clone();
     let mut images = GpuiImageStore::new(rt.handle().clone(), net, &storage, wake_slot.clone());
-    images.set_max_entries(saved_prefs.performance_profile.max_cached_textures().max(256));
+    images.set_max_entries(saved_prefs.performance_profile.max_cached_textures());
+    images.set_max_cover_px(saved_prefs.performance_profile.max_cover_px());
     let hub = CoreHub::new(rt.handle().clone(), api, wake_slot.clone());
 
     let safe_mode = opts.safe_mode;
@@ -242,6 +245,15 @@ pub fn run_gpui_app(opts: GpuiLaunchOptions) -> anyhow::Result<()> {
                                     let hwnd = NimbusGpuiApp::window_hwnd(window);
                                     if !rc_ui_core::win_sys::is_window_effectively_hidden(hwnd) {
                                         window.refresh();
+                                    } else {
+                                        if !app.was_minimized {
+                                            app.was_minimized = true;
+                                            app.reclaim_dormant_memory(window, cx);
+                                        }
+                                        // Drain hub & audio queues while hidden in tray so unbounded
+                                        // channels (jam_rx / inbox_rx) never accumulate memory.
+                                        let _ = app.hub.poll();
+                                        app.audio.poll_events();
                                     }
                                 })
                                 .is_err()

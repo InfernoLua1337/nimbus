@@ -329,6 +329,120 @@ pub fn render_auth_screen(
                 ),
         );
 
+        // Quick 1-click Auto-Bypass toggle directly visible on the sign-in card
+        let cur_mode = app.hub.net_draft.mode;
+        let bypass_on = cur_mode == NetMode::AutoAntiBlock;
+        let proxy_on = cur_mode == NetMode::UpstreamProxy;
+        let ab_hkey = hover_key_str("auth_quick_autobypass");
+        let ab_ht = hover_progress(ab_hkey, 125.0, anim_on);
+        let ab_dot = if bypass_on {
+            pal.ok_green
+        } else if proxy_on {
+            pal.accent
+        } else {
+            pal.text_muted
+        };
+        let ab_border = if bypass_on {
+            rgba_u8(52, 211, 153, if pal.is_light { 96 } else { 84 })
+        } else {
+            glass.rim
+        };
+        let ab_bg = lerp_rgba(
+            if bypass_on {
+                rgba_u8(16, 185, 129, if pal.is_light { 24 } else { 22 })
+            } else {
+                glass.subtle_fill
+            },
+            glass.subtle_hover,
+            ab_ht * 0.65,
+        );
+        card = card.child(
+            div()
+                .id("auth_quick_autobypass")
+                .w_full()
+                .h(px(38.0))
+                .px(px(14.0))
+                .rounded(px(13.0))
+                .bg(ab_bg)
+                .border_1()
+                .border_color(ab_border)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                    set_hover_state(ab_hkey, *hovered);
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let saved = this.hub.api.net().config();
+                    let next = if this.hub.net_draft.mode == NetMode::AutoAntiBlock {
+                        NetMode::Direct
+                    } else {
+                        NetMode::AutoAntiBlock
+                    };
+                    if this.hub.net_draft.set_mode(next, &saved) {
+                        this.hub.apply_net_draft(
+                            Some(if next == NetMode::AutoAntiBlock {
+                                loc("Auto bypass enabled", "Авто обход включён")
+                            } else {
+                                loc("Direct connection enabled", "Прямое соединение включено")
+                            }),
+                            next == NetMode::AutoAntiBlock,
+                        );
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(ab_dot))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child(if bypass_on {
+                                    loc("Auto bypass (DPI / DoH)", "Авто обход (DPI / DoH)")
+                                } else if proxy_on {
+                                    loc("Proxy active", "Активен прокси")
+                                } else {
+                                    loc("Auto bypass (for blocked ISP)", "Авто обход (если не открывается)")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(if bypass_on {
+                            rgba_u8(16, 185, 129, if pal.is_light { 34 } else { 42 })
+                        } else {
+                            glass.subtle_fill
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if bypass_on {
+                            pal.ok_green
+                        } else if proxy_on {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        })
+                        .child(if bypass_on {
+                            loc("ON", "ВКЛ")
+                        } else if proxy_on {
+                            loc("PROXY", "ПРОКСИ")
+                        } else {
+                            loc("OFF", "ВЫКЛ")
+                        }),
+                ),
+        );
+
         // Error state: calm inline banner (only rendered on actual failure)
         if let AuthPhase::Required {
             error: Some(ref err),
@@ -367,6 +481,37 @@ pub fn render_auth_screen(
                 );
             } else {
                 err_actions = err_actions.child(div());
+            }
+            if saved_cfg.mode == NetMode::Direct {
+                let bh = hover_key_str("auth_err_bypass_lnk");
+                let bt = hover_progress(bh, 120.0, anim_on);
+                err_actions = err_actions.child(
+                    div()
+                        .id("auth_err_enable_bypass")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(lerp_rgba(pal.ok_green, pal.text_primary, bt * 0.35))
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                            set_hover_state(bh, *hovered);
+                            cx.notify();
+                        }))
+                        .child(loc("Enable auto bypass", "Включить авто обход"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let saved = this.hub.api.net().config();
+                            if this
+                                .hub
+                                .net_draft
+                                .set_mode(NetMode::AutoAntiBlock, &saved)
+                            {
+                                this.hub.apply_net_draft(
+                                    Some(loc("Auto bypass enabled", "Авто обход включён")),
+                                    true,
+                                );
+                            }
+                            cx.notify();
+                        })),
+                );
             }
             let dh = hover_key_str("auth_diag_lnk");
             let dt = hover_progress(dh, 120.0, anim_on);
@@ -430,7 +575,7 @@ pub fn render_auth_screen(
                         set_hover_state(net_hkey, *hovered);
                         cx.notify();
                     }))
-                    .child(loc("Proxy", "Прокси"))
+                    .child(loc("Network & bypass", "Сеть и обход"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.hub.show_login_net_panel = !this.hub.show_login_net_panel;
                         cx.notify();
@@ -501,9 +646,9 @@ pub fn render_auth_screen(
             let mode_cur = app.hub.net_draft.mode;
             let mut mode_row = div().flex().flex_wrap().gap(px(6.0));
             for (m, lbl) in [
-                (NetMode::AutoAntiBlock, loc("Auto", "Авто")),
+                (NetMode::AutoAntiBlock, loc("Auto bypass", "Авто обход")),
                 (NetMode::UpstreamProxy, loc("Proxy", "Прокси")),
-                (NetMode::Direct, loc("Direct", "Прямой")),
+                (NetMode::Direct, loc("Direct", "Прямое")),
             ] {
                 let active = mode_cur == m;
                 mode_row = mode_row.child(
@@ -603,6 +748,19 @@ pub fn render_auth_screen(
                     .can_apply(&saved_cfg, app.hub.net_config_saving);
                 let testing = app.hub.net_draft.probe_testing;
                 net_box = net_box
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_muted)
+                            .child(if mode_cur == NetMode::AutoAntiBlock {
+                                loc(
+                                    "Fallback proxy (optional — auto bypass works without it)",
+                                    "Резервный прокси (необязательно — авто обход работает и без него)",
+                                )
+                            } else {
+                                loc("Proxy URL (SOCKS5 / HTTP)", "Адрес прокси (SOCKS5 / HTTP)")
+                            }),
+                    )
                     .child(
                         text_box_display(
                             "auth_proxy_input",

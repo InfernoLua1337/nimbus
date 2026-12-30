@@ -309,7 +309,7 @@ pub fn render_library(
                 let cols = ((avail_w + gap_x) / (tile_w + gap_x)).floor().max(2.0) as usize;
                 let row_count = likes_count.div_ceil(cols);
                 const TILE_ROW_H: f32 = 212.0;
-                const OVERSCAN: usize = 2;
+                const OVERSCAN: usize = 1;
                 const DOCK_PAD: f32 = 122.0;
                 let total_h = row_count as f32 * TILE_ROW_H + DOCK_PAD;
                 let scroll_y = (-app.smooth_scroll.current_y("likes_grid_scroll")).max(0.0);

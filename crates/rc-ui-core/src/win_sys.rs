@@ -807,3 +807,37 @@ pub fn restore_and_focus_window(hwnd: isize) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn restore_and_focus_window(_hwnd: isize) {}
+
+/// Advises Windows to trim dormant pages from the process working set (e.g. when hidden to tray).
+/// Safe and non-destructive: pages are transparently faulted back in if accessed later.
+#[cfg(target_os = "windows")]
+pub fn trim_process_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: Passing `usize::MAX` for both min and max is the documented Win32 idiom
+    // equivalent to `EmptyWorkingSet` on the current process pseudo-handle.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_process_working_set() {}
+
+/// Initiates a native Windows OS window drag (with Aero Snap support) from a custom client titlebar.
+/// Uses `PostMessageW(WM_SYSCOMMAND, SC_MOVE | HTCAPTION)` so GPUI finishes dispatching `WM_LBUTTONDOWN`
+/// and releases its `RefCell` borrows before Windows enters the modal move loop.
+#[cfg(target_os = "windows")]
+pub fn start_window_drag(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND};
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(hwnd as _, WM_SYSCOMMAND, (SC_MOVE | 0x0002) as usize, 0);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_window_drag(_hwnd: isize) {}

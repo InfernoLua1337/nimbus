@@ -15,8 +15,24 @@ use gpui::{
 use rc_audio::PlaybackSnapshot;
 use rc_core::{Playlist, Track, UserProfile};
 use rc_ui_core::i18n::{loc, tr};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+#[derive(Default)]
+struct SearchRankCache {
+    query: String,
+    full_only: bool,
+    tracks_sig: (usize, u64, u64),
+    artists_sig: (usize, u64, u64),
+    tracks: Arc<Vec<Track>>,
+    artists_all: Arc<Vec<UserProfile>>,
+    artists_for_all: Arc<Vec<UserProfile>>,
+}
+
+thread_local! {
+    static SEARCH_RANK_CACHE: RefCell<SearchRankCache> = RefCell::new(SearchRankCache::default());
+}
 
 #[derive(Debug, Clone)]
 pub enum BestSearchResult {
@@ -1613,25 +1629,55 @@ pub fn render_search(
     let loading = app.hub.loading_search;
     let full_only = app.search_full_only;
 
-    let tracks_filtered: Vec<Track> = app
-        .hub
-        .search_results
-        .tracks
-        .iter()
-        .filter(|t| !full_only || t.duration_ms() >= 60_000)
-        .cloned()
-        .collect();
-    let tracks_ranked = rank_tracks(&tracks_filtered, &query_trimmed);
-    let tracks = Arc::new(tracks_ranked);
-
+    let raw_tracks = &app.hub.search_results.tracks;
     let raw_artists = &app.hub.search_results.artists;
-    let all_artists_empty = !raw_artists.is_empty() && raw_artists.iter().all(is_empty_artist);
-    let artists_all_ranked = rank_artists(raw_artists, &query_trimmed, false);
-    let artists_filtered_for_all = if all_artists_empty && !tracks.is_empty() {
-        Vec::new()
-    } else {
-        rank_artists(raw_artists, &query_trimmed, true)
-    };
+    let tracks_sig = (
+        raw_tracks.len(),
+        raw_tracks.first().map_or(0, |t| t.id),
+        raw_tracks.last().map_or(0, |t| t.id),
+    );
+    let artists_sig = (
+        raw_artists.len(),
+        raw_artists.first().map_or(0, |u| u.id),
+        raw_artists.last().map_or(0, |u| u.id),
+    );
+    let (tracks, artists_all_ranked, artists_filtered_for_all) =
+        SEARCH_RANK_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.query == query_trimmed
+                && c.full_only == full_only
+                && c.tracks_sig == tracks_sig
+                && c.artists_sig == artists_sig
+            {
+                return (
+                    Arc::clone(&c.tracks),
+                    Arc::clone(&c.artists_all),
+                    Arc::clone(&c.artists_for_all),
+                );
+            }
+            let tracks_filtered: Vec<Track> = raw_tracks
+                .iter()
+                .filter(|t| !full_only || t.duration_ms() >= 60_000)
+                .cloned()
+                .collect();
+            let tracks_arc = Arc::new(rank_tracks(&tracks_filtered, &query_trimmed));
+            let all_artists_empty =
+                !raw_artists.is_empty() && raw_artists.iter().all(is_empty_artist);
+            let artists_all = Arc::new(rank_artists(raw_artists, &query_trimmed, false));
+            let artists_for_all = if all_artists_empty && !tracks_arc.is_empty() {
+                Arc::new(Vec::new())
+            } else {
+                Arc::new(rank_artists(raw_artists, &query_trimmed, true))
+            };
+            c.query.clone_from(&query_trimmed);
+            c.full_only = full_only;
+            c.tracks_sig = tracks_sig;
+            c.artists_sig = artists_sig;
+            c.tracks = Arc::clone(&tracks_arc);
+            c.artists_all = Arc::clone(&artists_all);
+            c.artists_for_all = Arc::clone(&artists_for_all);
+            (tracks_arc, artists_all, artists_for_all)
+        });
     let playlists = app.hub.search_results.playlists.clone();
     let recent = app.hub.recent_searches.clone();
     let search_focused = app.active_field == ActiveTextField::Search;

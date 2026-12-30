@@ -5,15 +5,14 @@ use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{artwork_box, hover_key, hover_progress, icon_btn_smooth, set_hover_state};
 use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
 use gpui::{
-    AnyElement, Bounds, ContentMask, Context, Corners, FontWeight, Image, MouseButton,
-    RenderImage, Rgba, div, point, prelude::*, px, quad, size,
+    AnyElement, Bounds, ContentMask, Context, Corners, FontWeight, Image, MouseButton, Rgba, div,
+    point, prelude::*, px, quad, size,
 };
 use parking_lot::Mutex;
 use rc_audio::PlaybackSnapshot;
 use rc_core::Track;
 use rc_ui_core::i18n::loc;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -305,30 +304,9 @@ impl Default for RecapState {
 }
 
 static RECAP_UI: OnceLock<Mutex<RecapState>> = OnceLock::new();
-static RENDER_IMG_CACHE: OnceLock<Mutex<HashMap<usize, Arc<RenderImage>>>> = OnceLock::new();
-static BG_WARM_DONE_PLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn recap_ui() -> &'static Mutex<RecapState> {
     RECAP_UI.get_or_init(|| Mutex::new(RecapState::default()))
-}
-
-fn resolve_recap_render_image(
-    src: Option<&Arc<Image>>,
-    svg_renderer: &gpui::SvgRenderer,
-) -> Option<Arc<RenderImage>> {
-    let img_arc = src?;
-    let key = Arc::as_ptr(img_arc) as usize;
-    let cache = RENDER_IMG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().get(&key) {
-        return Some(Arc::clone(hit));
-    }
-    let decoded = img_arc.to_image_data(svg_renderer.clone()).ok()?;
-    let mut map = cache.lock();
-    if map.len() > 24 {
-        map.clear();
-    }
-    map.insert(key, Arc::clone(&decoded));
-    Some(decoded)
 }
 
 pub fn on_leave_recap(app: &mut NimbusGpuiApp) {
@@ -347,6 +325,7 @@ pub fn on_leave_recap(app: &mut NimbusGpuiApp) {
     if !was_in {
         return;
     }
+    app.audio.clear_recap_prebuffers();
     crate::shader_bridge::set_nimbus_cover_uv_state(
         crate::shader_bridge::NimbusCoverUvState::default(),
     );
@@ -682,19 +661,6 @@ pub fn warm_recap_audio(app: &NimbusGpuiApp, s: &CachedStatsSummary, exclude_tid
     }
 }
 
-pub fn maybe_background_warm_recap(app: &NimbusGpuiApp) {
-    let Some(plays) = app.stats_data.lock().as_ref().map(|s| s.total_plays) else {
-        return;
-    };
-    if plays == 0 || BG_WARM_DONE_PLAYS.load(std::sync::atomic::Ordering::Relaxed) == plays {
-        return;
-    }
-    if let Some(s) = app.stats_data.lock().clone() {
-        BG_WARM_DONE_PLAYS.store(plays, std::sync::atomic::Ordering::Relaxed);
-        warm_recap_audio(app, &s, 0);
-    }
-}
-
 fn switch_track_now(app: &mut NimbusGpuiApp, track_id: u64, from_start: bool) {
     if track_id == 0 || app.hub.jam_is_guest() {
         return;
@@ -938,9 +904,8 @@ fn render_clipped_uv_cover(
     _clock_s: f32,
     _energy: f32,
     _animate: bool,
-    svg_renderer: &gpui::SvgRenderer,
 ) -> AnyElement {
-    let Some(render_img) = resolve_recap_render_image(image, svg_renderer) else {
+    let Some(img_arc) = image else {
         return div()
             .w(px(size_w))
             .h(px(size_h))
@@ -958,7 +923,7 @@ fn render_clipped_uv_cover(
             .into_any_element();
     };
     let corners = Corners::all(px(radius_px));
-    let r_img = Arc::clone(&render_img);
+    let img_src = Arc::clone(img_arc);
     div()
         .w(px(size_w))
         .h(px(size_h))
@@ -967,21 +932,23 @@ fn render_clipped_uv_cover(
         .child(
             gpui::canvas(
                 |_, _, _| (),
-                move |bounds, (), window, _| {
+                move |bounds, (), window, cx| {
                     // Disable dynamic UV zoom/shake so artwork stays rock-solid & crisp!
                     crate::shader_bridge::set_nimbus_cover_uv_state(
                         crate::shader_bridge::NimbusCoverUvState::default(),
                     );
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        let _ = window.paint_image(
-                            bounds,
-                            bounds,
-                            corners,
-                            Arc::clone(&r_img),
-                            0,
-                            false,
-                        );
-                    });
+                    if let Some(r_img) = Arc::clone(&img_src).use_render_image(window, cx) {
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            let _ = window.paint_image(
+                                bounds,
+                                bounds,
+                                corners,
+                                r_img,
+                                0,
+                                false,
+                            );
+                        });
+                    }
                 },
             )
             .size_full(),
@@ -1571,7 +1538,6 @@ pub fn render_stats(
     let card_h = (stage_h - 138.0).clamp(548.0, 758.0);
     let card_w = (card_h * 0.62).clamp(362.0, (stage_w - 150.0).max(326.0).min(468.0));
     let enter_t = ease_out_quint((slide_t / 0.34).clamp(0.0, 1.0));
-    let svg_renderer = cx.svg_renderer();
     let ui_is_playing = auto_advance && (!music_enabled || snap.state.is_active());
 
     let slide_label = match slide {
@@ -1833,7 +1799,7 @@ pub fn render_stats(
                                 request_crossfade(this.audio.snapshot().volume, tid, true);
                                 cx.notify();
                             }))
-                            .child(render_clipped_uv_cover(cover.as_ref(), 18.0, cov_sz, cov_sz, clock_s, energy, anim_on, &svg_renderer)),
+                            .child(render_clipped_uv_cover(cover.as_ref(), 18.0, cov_sz, cov_sz, clock_s, energy, anim_on)),
                     )
                     .child(
                         div().opacity(rev_t).w_full().flex().flex_col().items_center().gap(px(4.0))
@@ -2258,7 +2224,7 @@ pub fn render_stats(
                                     cx.notify();
                                 }))
                                 .child(div().absolute().inset_0().child(render_arc_ring(ring_frac, ring_sz, 4.0, th.accent)))
-                                .child(render_clipped_uv_cover(cover.as_ref(), cov_sz * 0.5, cov_sz, cov_sz, clock_s, energy, anim_on, &svg_renderer)),
+                                .child(render_clipped_uv_cover(cover.as_ref(), cov_sz * 0.5, cov_sz, cov_sz, clock_s, energy, anim_on)),
                         )
                         .child(
                             div().opacity(loy_t).font_family(BODY_FONT).text_sm().text_color(soft_white)
@@ -2380,7 +2346,7 @@ pub fn render_stats(
                                     request_crossfade(this.audio.snapshot().volume, top_tid, false);
                                     cx.notify();
                                 }))
-                                .child(render_clipped_uv_cover(top_cov.as_ref(), 16.0, cov_sz, cov_sz, clock_s, energy, anim_on, &svg_renderer)),
+                                .child(render_clipped_uv_cover(top_cov.as_ref(), 16.0, cov_sz, cov_sz, clock_s, energy, anim_on)),
                         )
                         .child(
                             div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk)

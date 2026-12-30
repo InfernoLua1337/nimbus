@@ -1096,24 +1096,26 @@ async fn worker_loop(
             .await;
         }
 
-        let mut tick_interval = tokio::time::interval(Duration::from_millis(500));
-        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping_sent = Instant::now();
         let mut last_pong = Instant::now();
         let mut reconnect_now = false;
 
         if handshake_ok {
             loop {
+                let desired_cadence = if fast_pings_remaining > 0 {
+                    Duration::from_millis(500)
+                } else if in_jam_room {
+                    Duration::from_secs(PING_INTERVAL_IN_JAM_SECS)
+                } else {
+                    Duration::from_secs(PING_INTERVAL_IDLE_SECS)
+                };
+                let pong_timeout = Duration::from_secs(30);
+                let next_ping_wait = desired_cadence.saturating_sub(last_ping_sent.elapsed());
+                let next_timeout_wait = pong_timeout.saturating_sub(last_pong.elapsed());
+                let sleep_dur = next_ping_wait.min(next_timeout_wait).max(Duration::from_millis(50));
+
                 tokio::select! {
-                    _ = tick_interval.tick() => {
-                        let desired_cadence = if fast_pings_remaining > 0 {
-                            Duration::from_millis(500)
-                        } else if in_jam_room {
-                            Duration::from_secs(PING_INTERVAL_IN_JAM_SECS)
-                        } else {
-                            Duration::from_secs(PING_INTERVAL_IDLE_SECS)
-                        };
-                        let pong_timeout = Duration::from_secs(30);
+                    _ = tokio::time::sleep(sleep_dur) => {
                         if last_pong.elapsed() > pong_timeout {
                             tracing::warn!("nimbus jam websocket pong timeout; reconnecting");
                             break;
@@ -1241,9 +1243,11 @@ async fn worker_loop(
                                                 compute_rtt_and_offset(client_ts_ms, recv_ms, server_ts_ms);
                                             let (ping_ms, server_offset_ms) =
                                                 clock_est.record(raw_rtt, raw_offset);
+                                            // Avoid waking the GPUI loop on idle background pongs when not in a Jam room.
+                                            let notify = if in_jam_room { on_event.as_ref() } else { None };
                                             emit_event(
                                                 &evt_tx,
-                                                on_event.as_ref(),
+                                                notify,
                                                 JamIncoming::PingUpdated {
                                                     ping_ms,
                                                     server_offset_ms,

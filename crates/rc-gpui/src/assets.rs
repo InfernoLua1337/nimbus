@@ -3,13 +3,15 @@
 use gpui::{AssetSource, Result, SharedString, Svg, svg};
 use std::borrow::Cow;
 
-pub const GOLOS_REGULAR: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Regular.ttf");
-pub const GOLOS_MEDIUM: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Medium.ttf");
-pub const GOLOS_SEMIBOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-SemiBold.ttf");
-pub const GOLOS_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Bold.ttf");
-pub const UNBOUNDED_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/Unbounded-Bold.ttf");
-pub const UNBOUNDED_EXTRABOLD: &[u8] =
-    include_bytes!("../../rc-app/assets/fonts/Unbounded-ExtraBold.ttf");
+// Share the single embedded font blobs with `rc_audio::obs_overlay` to avoid duplicating ~1.21 MiB in `.rdata`.
+pub use rc_audio::obs_overlay::{
+    FONT_GOLOS_BOLD as GOLOS_BOLD,
+    FONT_GOLOS_MEDIUM as GOLOS_MEDIUM,
+    FONT_GOLOS_REGULAR as GOLOS_REGULAR,
+    FONT_GOLOS_SEMIBOLD as GOLOS_SEMIBOLD,
+    FONT_UNBOUNDED_BOLD as UNBOUNDED_BOLD,
+    FONT_UNBOUNDED_EXTRABOLD as UNBOUNDED_EXTRABOLD,
+};
 pub const UNBOUNDED_BLACK: &[u8] = include_bytes!("../../rc-app/assets/fonts/Unbounded-Black.ttf");
 
 /// Monochrome Nimbus cloud+halo SVG (tinted via `text_color` in GPUI).

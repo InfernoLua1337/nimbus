@@ -366,7 +366,7 @@ async fn prepare_browser_proxy(net: &Arc<NetClient>) -> Result<BrowserProxyPlan>
                 && let Some(arg) = format_direct_proxy_server_arg(raw)?
             {
                 return Ok(BrowserProxyPlan {
-                    args: vec![arg],
+                    args: vec![arg, "--disable-quic".to_string()],
                     _bridge: None,
                 });
             }
@@ -376,7 +376,10 @@ async fn prepare_browser_proxy(net: &Arc<NetClient>) -> Result<BrowserProxyPlan>
                 .context("Не удалось запустить локальный мост прокси для окна входа")?;
             let pac_url = bridge.pac_url();
             Ok(BrowserProxyPlan {
-                args: vec![format!("--proxy-pac-url={pac_url}")],
+                args: vec![
+                    format!("--proxy-pac-url={pac_url}"),
+                    "--disable-quic".to_string(),
+                ],
                 _bridge: Some(bridge),
             })
         }
@@ -386,15 +389,19 @@ async fn prepare_browser_proxy(net: &Arc<NetClient>) -> Result<BrowserProxyPlan>
                 .context("Не удалось запустить встроенный локальный обход для окна входа")?;
             let pac_url = bridge.pac_url();
             let net_warm = net.clone();
-            let _ = tokio::time::timeout(Duration::from_secs(4), async move {
+            let _ = tokio::time::timeout(Duration::from_secs(8), async move {
                 tokio::join!(
                     net_warm.ensure_strategy_for_host("soundcloud.com", 443),
-                    net_warm.ensure_strategy_for_host("secure.soundcloud.com", 443),
+                    net_warm.ensure_strategy_for_host("a-v2.sndcdn.com", 443),
+                    net_warm.ensure_strategy_for_host("api-v2.soundcloud.com", 443),
                 );
             })
             .await;
             Ok(BrowserProxyPlan {
-                args: vec![format!("--proxy-pac-url={pac_url}")],
+                args: vec![
+                    format!("--proxy-pac-url={pac_url}"),
+                    "--disable-quic".to_string(),
+                ],
                 _bridge: Some(bridge),
             })
         }

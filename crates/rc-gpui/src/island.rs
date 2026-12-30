@@ -2188,6 +2188,19 @@ mod win_impl {
         }
     }
 
+    unsafe fn wait_until_wake() {
+        let wake_ev = wake::handle();
+        if !wake_ev.is_null() {
+            let handles = [wake_ev];
+            // SAFETY: Blocks at 0% CPU until `wake_island_thread()` or any Win32 thread message arrives.
+            unsafe {
+                MsgWaitForMultipleObjects(1, handles.as_ptr(), 0, 0xFFFF_FFFF, QS_ALLINPUT);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     unsafe fn wait_high_res(timer: HANDLE, ms: i64) {
         unsafe { wait_high_res_100ns(timer, ms.saturating_mul(10_000)) };
     }
@@ -2196,7 +2209,7 @@ mod win_impl {
         let ticks = ticks_100ns.max(10_000); // >= 1ms floor prevents busy-spin
         if !timer.is_null() {
             let due: i64 = -ticks;
-            let timeout_ms = ((ticks + 9_999) / 10_000).clamp(1, 150) as u32;
+            let timeout_ms = ((ticks + 9_999) / 10_000).clamp(1, 1000) as u32;
             // SAFETY: `timer` is a live waitable timer handle created on this thread.
             // MsgWaitForMultipleObjects wakes immediately (<0.1ms) on wake events or mouse/window
             // messages so state updates and clicks never suffer idle sleep latency.
@@ -2485,7 +2498,8 @@ mod win_impl {
                         actions.extend(q.drain(..));
                     }
                 }
-                if !actions.is_empty() {
+                let had_actions = !actions.is_empty();
+                if had_actions {
                     needs_redraw = true;
                     // Coalesce consecutive Seek events while preserving discrete button clicks in order.
                     let mut last_seek_idx: Option<usize> = None;
@@ -2559,6 +2573,19 @@ mod win_impl {
                 let woke_by_event = wake::take_pending();
                 if woke_by_event {
                     needs_redraw = true;
+                }
+
+                // True 0% idle CPU fast-path when Dynamic Island is disabled, hidden, and has no toast.
+                if !visible && cur_vis < 0.015 && notif_until.is_none() && !had_actions {
+                    let dormant = {
+                        let g = state.lock();
+                        !g.enabled && g.notif_seq == last_notif_seq
+                    };
+                    if dormant {
+                        wait_until_wake();
+                        last_tick = Instant::now();
+                        continue;
+                    }
                 }
 
                 // Sample AudioEngine directly on every tick so play/pause, progress, and track
@@ -2703,7 +2730,11 @@ mod win_impl {
                         *PRESSED_HIT.lock() = None;
                         needs_redraw = true;
                     }
-                    wait_high_res(timer, 80);
+                    if !st.enabled && !notif_active {
+                        wait_until_wake();
+                    } else {
+                        wait_high_res(timer, 250);
+                    }
                     last_tick = Instant::now();
                     continue;
                 }
@@ -3770,7 +3801,7 @@ mod win_impl {
                     let rem = u.saturating_duration_since(Instant::now()).as_millis() as i64;
                     wait_high_res(timer, rem.clamp(16, 60));
                 } else {
-                    wait_high_res(timer, 50);
+                    wait_high_res(timer, 150);
                 }
             }
 

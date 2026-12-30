@@ -281,8 +281,18 @@ pub(crate) fn build_desync_chunks(
     }
 }
 
+const MAX_BUFFERED_CLIENT_HELLO: usize = 5 + 16_384;
+const CLIENT_HELLO_BUFFER_TIMEOUT: Duration = Duration::from_millis(150);
+
 enum SplitState {
     PendingFirstWrite,
+    /// Accumulates a TLS ClientHello record when a browser/proxy bridge splits
+    /// a large post-quantum ClientHello (e.g. Chromium X25519MLKEM768) across multiple writes.
+    BufferingClientHello {
+        buf: Vec<u8>,
+        expected_len: usize,
+        deadline: Pin<Box<Sleep>>,
+    },
     DrainingChunks {
         chunks: Vec<Vec<u8>>,
         chunk_idx: usize,
@@ -318,6 +328,36 @@ impl DesyncTcpStream {
 
     pub fn into_inner(self) -> TcpStream {
         self.inner
+    }
+
+    fn commit_buffered_client_hello(&mut self) {
+        let prev = std::mem::replace(&mut self.state, SplitState::Passthrough);
+        let SplitState::BufferingClientHello { buf, .. } = prev else {
+            self.state = prev;
+            return;
+        };
+        if buf.is_empty() {
+            return;
+        }
+        if let Some((chunks, delay, jitter)) = build_desync_chunks(&buf, self.strategy) {
+            self.state = SplitState::DrainingChunks {
+                chunks,
+                chunk_idx: 0,
+                offset: 0,
+                delay,
+                jitter,
+                sleep: None,
+            };
+        } else {
+            self.state = SplitState::DrainingChunks {
+                chunks: vec![buf],
+                chunk_idx: 0,
+                offset: 0,
+                delay: Duration::ZERO,
+                jitter: false,
+                sleep: None,
+            };
+        }
     }
 
     fn poll_drain_chunks(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -400,6 +440,11 @@ impl AsyncRead for DesyncTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let SplitState::BufferingClientHello { deadline, .. } = &mut self.state
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            self.commit_buffered_client_hello();
+        }
         // Обязательно дожимаем отложенные чанки ClientHello даже если caller (tokio-rustls) уже перешёл к чтению ServerHello!
         if matches!(self.state, SplitState::DrainingChunks { .. })
             && let Poll::Ready(Err(e)) = self.poll_drain_chunks(cx)
@@ -416,14 +461,76 @@ impl AsyncWrite for DesyncTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.state {
+        match &mut self.state {
             SplitState::Passthrough => Pin::new(&mut self.inner).poll_write(cx, buf),
             SplitState::DrainingChunks { .. } => match self.poll_drain_chunks(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_write(cx, buf),
             },
+            SplitState::BufferingClientHello {
+                buf: acc,
+                expected_len,
+                ..
+            } => {
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let accepted = buf.len();
+                acc.extend_from_slice(buf);
+                if *expected_len == 0 && acc.len() >= 5 {
+                    if acc[0] == 0x16 && acc[1] == 0x03 {
+                        let rec_len = u16::from_be_bytes([acc[3], acc[4]]) as usize;
+                        *expected_len = 5 + rec_len;
+                    } else {
+                        *expected_len = acc.len();
+                    }
+                }
+                let is_not_client_hello = acc.len() >= 6 && acc[5] != 0x01;
+                let ready_to_commit = is_not_client_hello
+                    || (*expected_len > 0 && acc.len() >= *expected_len)
+                    || *expected_len > MAX_BUFFERED_CLIENT_HELLO
+                    || acc.len() >= MAX_BUFFERED_CLIENT_HELLO;
+                if ready_to_commit {
+                    self.commit_buffered_client_hello();
+                    match self.poll_drain_chunks(cx) {
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) | Poll::Pending => return Poll::Ready(Ok(accepted)),
+                    }
+                }
+                Poll::Ready(Ok(accepted))
+            }
             SplitState::PendingFirstWrite => {
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                // Buffer partial TLS ClientHello records (e.g. Chromium post-quantum ClientHello
+                // split across loopback reads) until the full record arrives before desyncing.
+                if buf[0] == 0x16 {
+                    if buf.len() < 5 {
+                        let accepted = buf.len();
+                        self.state = SplitState::BufferingClientHello {
+                            buf: buf.to_vec(),
+                            expected_len: 0,
+                            deadline: Box::pin(tokio::time::sleep(CLIENT_HELLO_BUFFER_TIMEOUT)),
+                        };
+                        return Poll::Ready(Ok(accepted));
+                    }
+                    if buf[1] == 0x03 && (buf.len() < 6 || buf[5] == 0x01) {
+                        let expected_len = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                        if expected_len <= MAX_BUFFERED_CLIENT_HELLO && buf.len() < expected_len {
+                            let accepted = buf.len();
+                            let mut acc = Vec::with_capacity(expected_len);
+                            acc.extend_from_slice(buf);
+                            self.state = SplitState::BufferingClientHello {
+                                buf: acc,
+                                expected_len,
+                                deadline: Box::pin(tokio::time::sleep(CLIENT_HELLO_BUFFER_TIMEOUT)),
+                            };
+                            return Poll::Ready(Ok(accepted));
+                        }
+                    }
+                }
                 if let Some((chunks, delay, jitter)) = build_desync_chunks(buf, self.strategy) {
                     let accepted = buf.len();
                     self.state = SplitState::DrainingChunks {
@@ -447,6 +554,14 @@ impl AsyncWrite for DesyncTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let SplitState::BufferingClientHello { deadline, .. } = &mut self.state {
+            if deadline.as_mut().poll(cx).is_ready() {
+                self.commit_buffered_client_hello();
+            } else {
+                // Allow caller (e.g. copy_bidirectional) to keep reading remaining ClientHello bytes.
+                return Poll::Ready(Ok(()));
+            }
+        }
         if matches!(self.state, SplitState::DrainingChunks { .. }) {
             match self.poll_drain_chunks(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -458,6 +573,9 @@ impl AsyncWrite for DesyncTcpStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.state, SplitState::BufferingClientHello { .. }) {
+            self.commit_buffered_client_hello();
+        }
         if matches!(self.state, SplitState::DrainingChunks { .. }) {
             match self.poll_drain_chunks(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -694,6 +812,50 @@ mod tests {
         let client_tcp = TcpStream::connect(addr).await.unwrap();
         let mut desync = DesyncTcpStream::new(client_tcp, DesyncStrategy::TlsSniMultiRecord);
         desync.write_all(&hello).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn desync_stream_reassembles_fragmented_client_hello_writes() {
+        let domain = "soundcloud.com";
+        let hello = build_fake_client_hello(domain);
+        let expected_handshake = hello[5..].to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let mut pos = 0;
+            let mut hs = Vec::new();
+            let mut count = 0;
+            while pos + 5 <= raw.len() {
+                assert_eq!(raw[pos], 0x16);
+                let l = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+                let rec = &raw[pos..pos + 5 + l];
+                assert!(
+                    !rec.windows(domain.len()).any(|w| w == domain.as_bytes()),
+                    "Fragmented ClientHello leaked full SNI domain"
+                );
+                hs.extend_from_slice(&raw[pos + 5..pos + 5 + l]);
+                pos += 5 + l;
+                count += 1;
+            }
+            assert!(count >= 2, "Expected fragmented TLS records, got {count}");
+            assert_eq!(hs, expected_handshake);
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut desync = DesyncTcpStream::new(client_tcp, DesyncStrategy::TlsSniMultiRecord);
+        // Simulate partial loopback reads (header split + mid-record split + tail).
+        desync.write_all(&hello[..3]).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.write_all(&hello[3..32]).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.write_all(&hello[32..]).await.unwrap();
         desync.flush().await.unwrap();
         desync.shutdown().await.unwrap();
         server.await.unwrap();

@@ -566,12 +566,12 @@ pub const OBS_OVERLAY_HTML: &str = include_str!("../assets/obs_overlay/index.htm
 pub const OBS_OVERLAY_CSS: &str = include_str!("../assets/obs_overlay/styles.css");
 pub const OBS_OVERLAY_JS: &str = include_str!("../assets/obs_overlay/app.js");
 
-const FONT_GOLOS_REGULAR: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Regular.ttf");
-const FONT_GOLOS_MEDIUM: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Medium.ttf");
-const FONT_GOLOS_SEMIBOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-SemiBold.ttf");
-const FONT_GOLOS_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Bold.ttf");
-const FONT_UNBOUNDED_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/Unbounded-Bold.ttf");
-const FONT_UNBOUNDED_EXTRABOLD: &[u8] =
+pub const FONT_GOLOS_REGULAR: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Regular.ttf");
+pub const FONT_GOLOS_MEDIUM: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Medium.ttf");
+pub const FONT_GOLOS_SEMIBOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-SemiBold.ttf");
+pub const FONT_GOLOS_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/GolosText-Bold.ttf");
+pub const FONT_UNBOUNDED_BOLD: &[u8] = include_bytes!("../../rc-app/assets/fonts/Unbounded-Bold.ttf");
+pub const FONT_UNBOUNDED_EXTRABOLD: &[u8] =
     include_bytes!("../../rc-app/assets/fonts/Unbounded-ExtraBold.ttf");
 
 #[cfg(test)]

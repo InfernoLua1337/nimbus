@@ -509,19 +509,30 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
     let mut pipe: Option<IpcStream> = None;
     let mut sent_revision = 0;
     loop {
-        let (enabled, activity, revision, stop) = {
+        let (enabled, activity, has_activity, revision, stop) = {
             let mut state = shared.0.lock();
             if state.revision == sent_revision && !state.stop {
-                let wait_dur = if pipe.is_some() {
-                    Duration::from_millis(120)
+                if !state.enabled && pipe.is_none() {
+                    // Disabled & disconnected: park indefinitely (0 wakeups/s until enabled or dropped).
+                    shared.1.wait(&mut state);
                 } else {
-                    Duration::from_secs(4)
-                };
-                shared.1.wait_for(&mut state, wait_dur);
+                    let wait_dur = if pipe.is_some() {
+                        Duration::from_millis(350)
+                    } else {
+                        Duration::from_secs(4)
+                    };
+                    shared.1.wait_for(&mut state, wait_dur);
+                }
             }
+            let act_changed = state.revision != sent_revision;
             (
                 state.enabled,
-                state.activity.clone(),
+                if act_changed {
+                    state.activity.clone()
+                } else {
+                    None
+                },
+                state.activity.is_some(),
                 state.revision,
                 state.stop,
             )
@@ -539,12 +550,14 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
         }
 
         let status = (|| {
+            let mut just_connected = false;
             if pipe.is_none() {
                 let mut conn = connect(APPLICATION_ID, &shared)?;
                 // Best-effort subscribe for native Spotify-style `ACTIVITY_JOIN` chat invites.
                 let _ = subscribe_activity_join(&mut conn, &shared);
                 pipe = Some(conn);
                 sent_revision = 0;
+                just_connected = true;
             }
             let Some(connection) = pipe.as_mut() else {
                 return Err(io::Error::new(
@@ -554,10 +567,15 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
             };
             drain_inbound_events(connection, &shared)?;
             if revision != sent_revision {
-                send_activity(connection, activity.clone(), revision, &shared)?;
+                let payload = if just_connected && activity.is_none() {
+                    shared.0.lock().activity.clone()
+                } else {
+                    activity
+                };
+                send_activity(connection, payload, revision, &shared)?;
                 sent_revision = revision;
             }
-            Ok::<_, io::Error>(if activity.is_some() {
+            Ok::<_, io::Error>(if has_activity {
                 DiscordStatus::Active
             } else {
                 DiscordStatus::Ready

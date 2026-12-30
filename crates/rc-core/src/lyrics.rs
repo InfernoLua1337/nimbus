@@ -4578,27 +4578,44 @@ async fn fetch_genius_lyrics_verified(
     Some((hit_artist, hit_title, extracted))
 }
 
-/// Finds `attr="true"` or `attr='true'` (case-insensitive, allowing whitespace around `=`).
+/// Finds `attr="true"` or `attr='true'` (ASCII case-insensitive, zero heap allocations).
 fn find_data_attr_true(s: &str, attr_name: &str) -> Option<(usize, usize)> {
-    let low = s.to_ascii_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = low[from..].find(attr_name) {
-        let pos = from + rel;
-        let after_name = &low[pos + attr_name.len()..];
-        let trimmed = after_name.trim_start();
-        let ws_len = after_name.len() - trimmed.len();
-        if let Some(after_eq) = trimmed.strip_prefix('=') {
-            let val_part = after_eq.trim_start();
-            let ws2 = after_eq.len() - val_part.len();
-            for quote in ['"', '\''] {
-                let pat = format!("{quote}true{quote}");
-                if val_part.starts_with(&pat) {
-                    let end = pos + attr_name.len() + ws_len + 1 + ws2 + pat.len();
-                    return Some((pos, end));
+    let hay = s.as_bytes();
+    let needle = attr_name.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || hay.len() < nlen + 7 {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let mut i = 0usize;
+    let limit = hay.len().saturating_sub(nlen);
+    while i <= limit {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i..i + nlen].eq_ignore_ascii_case(needle)
+        {
+            let mut j = i + nlen;
+            while j < hay.len() && hay[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < hay.len() && hay[j] == b'=' {
+                j += 1;
+                while j < hay.len() && hay[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 6 <= hay.len() {
+                    let q = hay[j];
+                    if (q == b'"' || q == b'\'')
+                        && hay[j + 1..j + 5].eq_ignore_ascii_case(b"true")
+                        && hay[j + 5] == q
+                    {
+                        return Some((i, j + 6));
+                    }
                 }
             }
+            i += nlen;
+            continue;
         }
-        from = pos + attr_name.len();
+        i += 1;
     }
     None
 }

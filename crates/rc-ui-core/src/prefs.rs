@@ -43,7 +43,9 @@ impl PerformanceProfile {
 
     pub fn max_cover_px(self) -> u32 {
         match self {
-            Self::Classic => 448,
+            // 336x336 packs 3x3 (9 tiles) per 1024x1024 D3D11 atlas instead of 2x2 (4 tiles)
+            // while remaining crisp on the 290-340px Now Playing & Karaoke hero covers.
+            Self::Classic => 336,
             Self::Lite => 160,
             Self::UltraLite => 64,
         }
@@ -51,9 +53,9 @@ impl PerformanceProfile {
 
     pub fn max_cached_textures(self) -> usize {
         match self {
-            Self::Classic => 256,
-            Self::Lite => 192,
-            Self::UltraLite => 128,
+            Self::Classic => 160,
+            Self::Lite => 80,
+            Self::UltraLite => 48,
         }
     }
 

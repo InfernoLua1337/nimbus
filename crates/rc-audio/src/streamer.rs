@@ -4,7 +4,6 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use rc_core::{SoundCloudApi, Track};
 use rc_net::NetClient;
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -51,13 +50,81 @@ const MAX_PCM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 static SPOOL_ID: AtomicU64 = AtomicU64::new(0);
 static PCM_BYTES_USED: AtomicU64 = AtomicU64::new(0);
 
-pub type PcmPageSnapshot = Arc<HashMap<usize, Arc<Vec<f32>>>>;
+/// Compact, zero-hash 4-slot resident PCM page table (fits in a single L1 cache line).
+/// Replaces `HashMap<usize, Arc<Vec<f32>>>` to eliminate 192k–1.1M SipHash lookups/sec on the audio thread.
+#[derive(Clone, Default)]
+pub struct PcmPageTable {
+    slots: [Option<(usize, Arc<Vec<f32>>)>; 4],
+}
+
+impl PcmPageTable {
+    #[inline(always)]
+    pub fn get(&self, page: &usize) -> Option<&Arc<Vec<f32>>> {
+        let target = *page;
+        for slot in &self.slots {
+            if let Some((k, v)) = slot
+                && *k == target
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    #[inline]
+    pub fn all_keys_in_range(&self, first: usize, end: usize) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .all(|(k, _)| *k >= first && *k < end)
+    }
+
+    pub fn retain_range(&mut self, first: usize, end: usize) -> bool {
+        let mut removed = false;
+        for slot in &mut self.slots {
+            if let Some((k, _)) = slot
+                && (*k < first || *k >= end)
+            {
+                *slot = None;
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    pub fn insert(&mut self, page: usize, pcm: Arc<Vec<f32>>) {
+        for slot in &mut self.slots {
+            if let Some((k, _)) = slot
+                && *k == page
+            {
+                *slot = Some((page, pcm));
+                return;
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.is_none() {
+                *slot = Some((page, pcm));
+                return;
+            }
+        }
+        // Fallback: overwrite slot 0 (bounded by RESIDENT_CHUNK_BUDGET <= 4).
+        self.slots[0] = Some((page, pcm));
+    }
+}
+
+pub type PcmPageSnapshot = Arc<PcmPageTable>;
 
 pub struct TrackAudioBuffer {
     pub sample_rate: u32,
     pub expected_duration_secs: f64,
     chunks: RwLock<PcmPageSnapshot>,
     spool: Mutex<PcmSpool>,
+    cache_wake: (Mutex<()>, parking_lot::Condvar),
     highest_frame: AtomicUsize,
     known_total_frames: AtomicUsize,
     pub fully_loaded: AtomicBool,
@@ -103,12 +170,13 @@ impl TrackAudioBuffer {
         let buf = Arc::new(Self {
             sample_rate,
             expected_duration_secs: expected_duration_secs.max(1.0),
-            chunks: RwLock::new(Arc::new(HashMap::new())),
+            chunks: RwLock::new(Arc::new(PcmPageTable::default())),
             spool: Mutex::new(PcmSpool {
                 file: Some(file),
                 path,
                 reserved_bytes: 0,
             }),
+            cache_wake: (Mutex::new(()), parking_lot::Condvar::new()),
             highest_frame: AtomicUsize::new(0),
             known_total_frames: AtomicUsize::new(0),
             fully_loaded: AtomicBool::new(false),
@@ -130,6 +198,8 @@ impl TrackAudioBuffer {
         std::thread::Builder::new()
             .name("nimbus-pcm-cache".into())
             .spawn(move || {
+                let mut last_active = usize::MAX;
+                let mut last_total = usize::MAX;
                 loop {
                     let Some(b) = weak.upgrade() else {
                         break;
@@ -137,12 +207,28 @@ impl TrackAudioBuffer {
                     if b.cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(e) = b.refresh_pages() {
-                        b.fail(format!("PCM cache: {e}"));
-                        break;
+                    let active = b.active_chunk.load(Ordering::Relaxed);
+                    let total = b.highest_frame.load(Ordering::Acquire);
+                    let fully = b.fully_loaded.load(Ordering::Acquire);
+                    if active != last_active || total != last_total {
+                        if let Err(e) = b.refresh_pages() {
+                            b.fail(format!("PCM cache: {e}"));
+                            break;
+                        }
+                        last_active = active;
+                        last_total = total;
                     }
+                    // Once fully decoded and playhead stays on the same 5.5s chunk, relax polling
+                    // from 40 Hz to 4 Hz (wakes in <0.1 ms via `cache_wake` on seek or cancel).
+                    let wait_ms = if fully { 250 } else { 40 };
+                    let mut g = b.cache_wake.0.lock();
+                    if !b.cancelled.load(Ordering::Relaxed)
+                        && b.active_chunk.load(Ordering::Relaxed) == last_active
+                    {
+                        b.cache_wake.1.wait_for(&mut g, Duration::from_millis(wait_ms));
+                    }
+                    drop(g);
                     drop(b);
-                    std::thread::sleep(Duration::from_millis(25));
                 }
             })?;
         Ok(buf)
@@ -194,9 +280,13 @@ impl TrackAudioBuffer {
         {
             let mut analyzer = self.loudness.lock();
             analyzer.feed_stereo_interleaved(pcm);
-            // Amortize O(N) ITU-R BS.1770-4 gated pass instead of running on every 0.34s write.
-            if (self.highest_frame.load(Ordering::Relaxed) % (CHUNK_FRAMES * 16) < CHUNK_FRAMES
-                || self.measured_lufs_bits.load(Ordering::Relaxed) == 0)
+            // Amortize O(N) ITU-R BS.1770-4 gated pass: run once on first valid window and once
+            // per 16-chunk boundary (~90s) instead of on every 16k-frame write.
+            let unmeasured =
+                !f32::from_bits(self.measured_lufs_bits.load(Ordering::Relaxed)).is_finite();
+            let crossed_stride =
+                (end / (CHUNK_FRAMES * 16)) > (start_frame / (CHUNK_FRAMES * 16));
+            if (unmeasured || crossed_stride)
                 && let Some(lufs) = analyzer.integrated_lufs()
             {
                 self.measured_lufs_bits
@@ -205,9 +295,22 @@ impl TrackAudioBuffer {
                     .store(analyzer.true_peak_db().to_bits(), Ordering::Release);
             }
         }
-        if let Err(e) = self.refresh_pages() {
-            self.fail(format!("PCM cache: {e}"));
-            return Err(e);
+        // Avoid 8.5x quadratic disk re-read amplification: only refresh resident RAM pages
+        // immediately on chunk 0 (instant startup), on completed chunk boundaries, or when the
+        // playhead is actively reading the partial chunk being written.
+        let write_chunk = start_frame / CHUNK_FRAMES;
+        let active = self.active_chunk.load(Ordering::Relaxed);
+        let first = active.saturating_sub(1);
+        let win_end = first.saturating_add(pcm_chunk_budget());
+        let in_window = write_chunk >= first && write_chunk < win_end;
+        let chunk_completed = (end % CHUNK_FRAMES == 0) || (end / CHUNK_FRAMES > write_chunk);
+        if in_window && (write_chunk == 0 || write_chunk == active || chunk_completed) {
+            if let Err(e) = self.refresh_pages() {
+                self.fail(format!("PCM cache: {e}"));
+                return Err(e);
+            }
+        } else if in_window {
+            self.cache_wake.1.notify_one();
         }
         Ok(())
     }
@@ -225,7 +328,7 @@ impl TrackAudioBuffer {
         let current = Arc::clone(&*self.chunks.read());
         let mut expected =
             (first..end).take_while(|page| page.saturating_mul(CHUNK_FRAMES) < total);
-        if current.keys().all(|&page| page >= first && page < end)
+        if current.all_keys_in_range(first, end)
             && expected.all(|page| {
                 let frames = total
                     .saturating_sub(page.saturating_mul(CHUNK_FRAMES))
@@ -239,9 +342,7 @@ impl TrackAudioBuffer {
         }
         let mut pages = (*current).clone();
         drop(current);
-        let old_len = pages.len();
-        pages.retain(|&k, _| k >= first && k < end);
-        let mut changed = pages.len() != old_len;
+        let mut changed = pages.retain_range(first, end);
         let file = spool.file.as_mut().context("PCM cache closed")?;
         for page in first..end {
             let start = page.saturating_mul(CHUNK_FRAMES);
@@ -282,6 +383,29 @@ impl TrackAudioBuffer {
         }
     }
 
+    /// Fast-path single-frame lookup for 1:1 playback (`in_sr == out_sr && speed == 1.0`).
+    #[inline(always)]
+    pub fn read_frame_from(
+        &self,
+        snapshot: &PcmPageSnapshot,
+        idx: usize,
+    ) -> Option<(f32, f32)> {
+        let page = idx / CHUNK_FRAMES;
+        if self.active_chunk.load(Ordering::Relaxed) != page {
+            self.active_chunk.store(page, Ordering::Relaxed);
+            self.cache_wake.1.notify_one();
+        }
+        let off = (idx % CHUNK_FRAMES) * 2;
+        if let Some(c) = snapshot.get(&page)
+            && off + 1 < c.len()
+        {
+            Some((c[off], c[off + 1]))
+        } else {
+            self.missing_pages.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
     /// Lock-free 4-sample cubic window lookup against a per-block immutable [`PcmPageSnapshot`].
     #[inline]
     pub fn read_cubic_window_from(
@@ -289,8 +413,11 @@ impl TrackAudioBuffer {
         snapshot: &PcmPageSnapshot,
         idx: usize,
     ) -> Option<[(f32, f32); 4]> {
-        self.active_chunk
-            .store(idx / CHUNK_FRAMES, Ordering::Relaxed);
+        let page = idx / CHUNK_FRAMES;
+        if self.active_chunk.load(Ordering::Relaxed) != page {
+            self.active_chunk.store(page, Ordering::Relaxed);
+            self.cache_wake.1.notify_one();
+        }
         let fetch = |f_idx: usize| -> Option<(f32, f32)> {
             let off = (f_idx % CHUNK_FRAMES) * 2;
             let c = snapshot.get(&(f_idx / CHUNK_FRAMES))?;
@@ -320,6 +447,7 @@ impl TrackAudioBuffer {
     pub fn request_seek_frame(&self, frame_idx: usize) {
         self.active_chunk
             .store(frame_idx / CHUNK_FRAMES, Ordering::Relaxed);
+        self.cache_wake.1.notify_one();
     }
     #[inline]
     pub fn read_frame(&self, frame_idx: usize) -> Option<(f32, f32)> {
@@ -595,6 +723,49 @@ pub fn decode_audio_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<(u32
         Ok(())
     })?;
     Ok((sr, pcm))
+}
+
+/// Streams a local/offline audio file directly from disk and decodes ONLY `[start_s..end_s]`
+/// into interleaved stereo `f32` PCM, stopping immediately once `end_s` is reached.
+/// Prevents multi-hundred-MB / 1+ GiB RAM spikes when exporting snippets from long tracks.
+pub fn decode_audio_file_range(
+    path: &std::path::Path,
+    ext_hint: Option<&str>,
+    start_s: f64,
+    end_s: f64,
+) -> Result<(u32, Vec<f32>)> {
+    let file = std::fs::File::open(path).with_context(|| format!("Не удалось открыть {:?}", path))?;
+    let cancel = AtomicBool::new(false);
+    let mut out_sr = 0u32;
+    let mut frame_cursor = 0usize;
+    let mut pcm: Vec<f32> = Vec::new();
+    let res = decode_audio(Box::new(file), ext_hint, Some(&cancel), |sr, data| {
+        if out_sr == 0 {
+            out_sr = sr;
+            let expected_frames = ((end_s - start_s).max(0.0) * sr as f64).ceil() as usize;
+            pcm.reserve(expected_frames.min(sr as usize * 120) * 2);
+        }
+        let s_frame = (start_s.max(0.0) * sr as f64).round() as usize;
+        let e_frame = (end_s.max(start_s) * sr as f64).round() as usize;
+        let chunk_frames = data.len() / 2;
+        let chunk_end = frame_cursor + chunk_frames;
+        if chunk_end > s_frame && frame_cursor < e_frame {
+            let local_start = s_frame.saturating_sub(frame_cursor);
+            let local_end = (e_frame - frame_cursor).min(chunk_frames);
+            if local_end > local_start {
+                pcm.extend_from_slice(&data[(local_start * 2)..(local_end * 2)]);
+            }
+        }
+        frame_cursor = chunk_end;
+        if frame_cursor >= e_frame {
+            cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    });
+    if out_sr > 0 && !pcm.is_empty() {
+        return Ok((out_sr, pcm));
+    }
+    res.map(|sr| (sr, pcm))
 }
 
 static AUDIO_CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
@@ -2503,11 +2674,11 @@ mod tests {
         buf.request_seek_frame(target);
         buf.refresh_pages().unwrap();
         assert!(buf.has_frame(target));
-        assert_eq!(buf.chunks.read()[&16][0], 0.125);
+        assert_eq!(buf.chunks.read().get(&16).unwrap()[0], 0.125);
         buf.request_seek_frame(0);
         buf.refresh_pages().unwrap();
         assert!(buf.has_frame(0));
-        assert_eq!(buf.chunks.read()[&0][0], 0.125);
+        assert_eq!(buf.chunks.read().get(&0).unwrap()[0], 0.125);
         assert!(buf.write_stereo_at(1, &[0.0, 0.0]).is_err());
     }
 

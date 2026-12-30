@@ -313,7 +313,7 @@ impl Storage {
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA secure_delete = ON;
+            PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
@@ -368,12 +368,14 @@ impl Storage {
                 payload_json TEXT NOT NULL,
                 cached_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_lyrics_cache_cached_at ON lyrics_cache(cached_at);
 
             CREATE TABLE IF NOT EXISTS track_comments_cache (
                 track_id INTEGER PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 cached_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_comments_cache_cached_at ON track_comments_cache(cached_at);
 
             CREATE TABLE IF NOT EXISTS hidden_channels (
                 user_id INTEGER PRIMARY KEY,
@@ -472,7 +474,7 @@ impl Storage {
     }
 
     pub fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(value)?;
+        let bytes = serde_json::to_vec(value)?;
         self.set_kv_bytes(key, &bytes)
     }
 
@@ -1275,38 +1277,42 @@ impl Storage {
         if events.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         let mut inserted = 0usize;
-        let mut check_stmt = conn.prepare(
-            "SELECT 1 FROM play_history WHERE track_id = ?1 AND started_at BETWEEN ?2 AND ?3 LIMIT 1",
-        )?;
-        let mut insert_stmt = conn.prepare(
-            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for ev in events {
-            let tid = ev.track.id;
-            if tid == 0 || ev.played_at <= 0 || ev.track.title.trim().is_empty() {
-                continue;
+        {
+            let mut check_stmt = tx.prepare(
+                "SELECT 1 FROM play_history WHERE track_id = ?1 AND started_at BETWEEN ?2 AND ?3 LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for ev in events {
+                let tid = ev.track.id;
+                if tid == 0 || ev.played_at <= 0 || ev.track.title.trim().is_empty() {
+                    continue;
+                }
+                let exists = check_stmt
+                    .exists(params![tid as i64, ev.played_at - 90, ev.played_at + 90])
+                    .unwrap_or(false);
+                if exists {
+                    continue;
+                }
+                let est_ms = ev.track.duration_ms().clamp(15_000, 210_000);
+                insert_stmt.execute(params![
+                    tid as i64,
+                    ev.track.title,
+                    ev.track.user.display_name(),
+                    ev.track.best_artwork_url(),
+                    ev.played_at,
+                    est_ms as i64,
+                    crate::stats::PlaySource::SoundCloud.as_str(),
+                ])?;
+                inserted += 1;
             }
-            let exists = check_stmt
-                .exists(params![tid as i64, ev.played_at - 90, ev.played_at + 90])
-                .unwrap_or(false);
-            if exists {
-                continue;
-            }
-            let est_ms = ev.track.duration_ms().clamp(15_000, 210_000);
-            insert_stmt.execute(params![
-                tid as i64,
-                ev.track.title,
-                ev.track.user.display_name(),
-                ev.track.best_artwork_url(),
-                ev.played_at,
-                est_ms as i64,
-                crate::stats::PlaySource::SoundCloud.as_str(),
-            ])?;
-            inserted += 1;
         }
+        tx.commit()?;
         Ok(inserted)
     }
 
@@ -1418,6 +1424,34 @@ impl Storage {
             Err(_) => return Vec::new(),
         };
         stmt.query_map([], |r| {
+            Ok(crate::stats::PlayHistoryRow {
+                track_id: r.get::<_, i64>(0)? as u64,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                artwork_url: r.get(3)?,
+                started_at: r.get(4)?,
+                listened_ms: r.get::<_, i64>(5)? as u64,
+            })
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    /// Bounded recent play history query (uses `idx_play_history_started_at` without scanning all rows).
+    pub fn list_play_history_recent(&self, limit: usize) -> Vec<crate::stats::PlayHistoryRow> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms
+             FROM play_history ORDER BY started_at DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |r| {
             Ok(crate::stats::PlayHistoryRow {
                 track_id: r.get::<_, i64>(0)? as u64,
                 title: r.get(1)?,

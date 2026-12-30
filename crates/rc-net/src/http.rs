@@ -658,6 +658,18 @@ impl ConnectionPool {
         });
     }
 
+    fn prune(&self, drop_all: bool) {
+        if drop_all {
+            self.idle.lock().clear();
+            return;
+        }
+        let mut map = self.idle.lock();
+        for list in map.values_mut() {
+            list.retain(|c| c.last_used.elapsed() <= POOL_IDLE_TTL && c.sender.is_ready());
+        }
+        map.retain(|_, v| !v.is_empty());
+    }
+
     fn clear(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.idle.lock().clear();
@@ -798,6 +810,11 @@ impl NetClient {
         self.config.read().clone()
     }
 
+    /// Drops expired (or all, when `drop_all == true`) idle pooled HTTP/1.1 + TLS connections.
+    pub fn prune_idle_connections(&self, drop_all: bool) {
+        self.pool.prune(drop_all);
+    }
+
     pub fn update_config(&self, new_cfg: NetConfig) {
         self.telemetry.desync_active.store(
             new_cfg.mode == NetMode::AutoAntiBlock && new_cfg.desync != DesyncStrategy::Disabled,
@@ -842,7 +859,7 @@ impl NetClient {
             return;
         }
         let group = HostGroup::from_host(host);
-        if self.strategies.get(group).is_none() {
+        if self.strategies.get(group).is_none() && !self.prefers_proxy(host) {
             let _ = self.connect_and_tls(host, port).await;
         }
     }
@@ -1340,6 +1357,30 @@ impl NetClient {
             .context("Proxy connect timeout")?;
         }
 
+        if cfg.mode == NetMode::AutoAntiBlock
+            && self.prefers_proxy(host)
+            && let Some(proxy_url) = cfg
+                .upstream_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            match tokio::time::timeout(
+                timeout,
+                connect_via_upstream_proxy(proxy_url, host, port, &self.tls),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => {
+                    *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
+                    return Ok(stream);
+                }
+                _ => {
+                    self.working_proxies.write().remove(host);
+                }
+            }
+        }
+
         let group = HostGroup::from_host(host);
         let strategy = if cfg.mode == NetMode::AutoAntiBlock {
             if cfg.desync == DesyncStrategy::Auto {
@@ -1582,6 +1623,7 @@ impl NetClient {
                     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(6, 15));
                     match self.connect_via_proxy_tls(proxy_url, host, port, timeout).await {
                         Ok((stream, ms)) => {
+                            self.remember_proxy(host, proxy_url);
                             *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
                             self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                             self.telemetry.connected_ok.store(true, Ordering::Relaxed);
@@ -1760,6 +1802,7 @@ impl NetClient {
             let timeout = Duration::from_secs(cfg.timeout_secs.clamp(6, 15));
             match self.connect_via_proxy_tls(proxy_url, host, port, timeout).await {
                 Ok((stream, ms)) => {
+                    self.remember_proxy(host, proxy_url);
                     *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
                     self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                     self.telemetry.connected_ok.store(true, Ordering::Relaxed);
@@ -2319,10 +2362,11 @@ impl NetClient {
         let status = resp.status();
         let headers = resp.headers().clone();
 
-        if let Some(cl) = headers
+        let expected_len = headers
             .get("content-length")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        if let Some(cl) = expected_len
             && cl > MAX_RESPONSE_BYTES
         {
             return Err(anyhow!("HTTP body exceeds safety cap ({cl} bytes)"));
@@ -2330,7 +2374,8 @@ impl NetClient {
 
         let raw_bytes = tokio::time::timeout(timeout, async {
             let mut body = resp.into_body();
-            let mut raw = bytes::BytesMut::new();
+            let cap = expected_len.unwrap_or(0).min(4 * 1024 * 1024);
+            let mut raw = bytes::BytesMut::with_capacity(cap);
             while let Some(frame) = body.frame().await {
                 let frame = frame?;
                 if let Some(data) = frame.data_ref() {

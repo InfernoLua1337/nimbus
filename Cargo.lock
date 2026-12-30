@@ -2233,15 +2233,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
-dependencies = [
- "hashbrown 0.17.2",
-]
-
-[[package]]
 name = "heapless"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4258,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "dirs 7.0.0",
  "image",
@@ -4276,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4301,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4330,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "rc-gpui"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4353,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4378,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ui-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4592,7 +4583,6 @@ dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
  "fallible-streaming-iterator",
- "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]
@@ -5556,7 +5546,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

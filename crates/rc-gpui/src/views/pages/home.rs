@@ -2,7 +2,7 @@ use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{
-    artwork_box, borderless_playlist_tile, borderless_track_tile,
+    artwork_box, borderless_playlist_tile_arc, borderless_track_tile,
     horizontal_shelf_scroll, hover_key, hover_key_str, hover_progress, icon_btn_smooth,
     lerp_rgba, set_hover_state, shelf_header_with_arrows, unavailable_badge,
 };
@@ -818,21 +818,25 @@ pub fn render_home(
             inset: false,
         }]);
     }
+    let hero_scroll_y = (-app.smooth_scroll.current_y("home_scroll")).max(0.0);
+    let hero_visible = hero_scroll_y <= 360.0;
     let hero = hero
         // Sentinel quad picked up by `quad_vertex` + `quad_fragment` in
-        // `vendor/gpui_renderer_d3d11/src/shaders.hlsl`.
-        .children(lava_enabled.then(|| {
+        // `vendor/gpui_renderer_d3d11/src/shaders.hlsl`. Skipped once scrolled off-screen.
+        .children((lava_enabled && hero_visible).then(|| {
             div()
                 .absolute()
                 .inset_0()
                 .rounded(px(29.0))
                 .bg(rgba_u8(1, 254, 2, 1))
         }))
-        .children(crate::season::render_season_wave_accent(
-            app.active_season(),
-            app.season_state.anim_time_s,
-            pal,
-        ))
+        .children(hero_visible.then(|| {
+            crate::season::render_season_wave_accent(
+                app.active_season(),
+                app.season_state.anim_time_s,
+                pal,
+            )
+        }).flatten())
         .child(
             div()
                 .relative()
@@ -1420,16 +1424,16 @@ pub fn render_home(
     const SHELF_HDR_H: f32 = 28.0;
     const SHELF_GAP: f32 = 12.0;
     const SECTION_GAP: f32 = 26.0;
-    let scroll_y = (-app.smooth_scroll.current_y("home_scroll")).max(0.0);
+    let scroll_y = hero_scroll_y;
     let view_h = app.viewport_size[1].max(480.0);
-    let v_overscan = (view_h * 0.85).max(600.0);
+    let v_overscan = 180.0_f32;
     let vis_top = (scroll_y - v_overscan).max(0.0);
     let vis_bot = scroll_y + view_h + v_overscan;
     let mut cursor_y = 76.0 + 290.0 + SECTION_GAP + if !upcoming.is_empty() { 180.0 } else { 0.0 } + 160.0;
 
     let horiz_range = |scroll_x: f32, total: usize| -> (usize, usize) {
-        let first = ((scroll_x / TILE_STRIDE).floor() as isize - 2).max(0) as usize;
-        let vis_count = (stage_w / TILE_STRIDE).ceil() as usize + 5;
+        let first = ((scroll_x / TILE_STRIDE).floor() as isize - 1).max(0) as usize;
+        let vis_count = (stage_w / TILE_STRIDE).ceil() as usize + 2;
         let end = (first + vis_count).min(total);
         (first.min(end), end)
     };
@@ -1472,9 +1476,9 @@ pub fn render_home(
                 let (first, end) = horiz_range(sx, total);
                 let mut tiles = Vec::with_capacity((end - first) + 2);
                 push_h_spacer(&mut tiles, first);
-                let vis_pls: Vec<_> = mix_refs[first..end]
+                let vis_pls: Vec<Arc<rc_core::Playlist>> = mix_refs[first..end]
                     .iter()
-                    .map(|&(s_i, p_i)| app.hub.home_shelves[s_i].playlists[p_i].clone())
+                    .map(|&(s_i, p_i)| Arc::new(app.hub.home_shelves[s_i].playlists[p_i].clone()))
                     .collect();
                 for (offset, pl) in vis_pls.into_iter().enumerate() {
                     let p_idx = first + offset;
@@ -1484,11 +1488,11 @@ pub fn render_home(
                     let owner = pl.user.display_name().to_string();
                     let cnt = pl.track_count.max(pl.tracks.len() as u64);
                     let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
-                    tiles.push(borderless_playlist_tile(
+                    tiles.push(borderless_playlist_tile_arc(
                         app,
                         "mix_tile",
                         p_idx,
-                        &pl,
+                        pl,
                         sub,
                         TILE_W,
                         pal,
@@ -1598,9 +1602,9 @@ pub fn render_home(
             let (first, end) = horiz_range(sx, total);
             let mut tiles = Vec::with_capacity((end - first) + 2);
             push_h_spacer(&mut tiles, first);
-            let vis_pls: Vec<_> = pl_indices[first..end]
+            let vis_pls: Vec<Arc<rc_core::Playlist>> = pl_indices[first..end]
                 .iter()
-                .map(|&pi| app.hub.home_shelves[s_idx].playlists[pi].clone())
+                .map(|&pi| Arc::new(app.hub.home_shelves[s_idx].playlists[pi].clone()))
                 .collect();
             for (offset, pl) in vis_pls.into_iter().enumerate() {
                 let p_idx = first + offset;
@@ -1610,11 +1614,11 @@ pub fn render_home(
                 let owner = pl.user.display_name().to_string();
                 let cnt = pl.track_count.max(pl.tracks.len() as u64);
                 let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
-                tiles.push(borderless_playlist_tile(
+                tiles.push(borderless_playlist_tile_arc(
                     app,
                     "home_pl",
                     s_idx * 100 + p_idx,
-                    &pl,
+                    pl,
                     sub,
                     TILE_W,
                     pal,

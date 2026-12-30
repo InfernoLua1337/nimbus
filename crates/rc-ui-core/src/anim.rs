@@ -352,6 +352,8 @@ pub enum FramePacing {
     Immediate,
     /// Schedule the next frame after `ms` milliseconds.
     AfterMs(u64),
+    /// Event-driven sleep: schedule no periodic redraw timer (wakes on OS input or `wake_ui()`).
+    Idle,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -429,12 +431,8 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         return FramePacing::AfterMs(120);
     }
 
-    // Idle & paused: save CPU/GPU while keeping quick responsiveness (events still wake immediately).
-    if input.focused {
-        FramePacing::AfterMs(200)
-    } else {
-        FramePacing::AfterMs(400)
-    }
+    // Idle & paused: sleep completely event-driven (0 FPS); OS input & `wake_ui()` wake immediately.
+    FramePacing::Idle
 }
 
 #[cfg(test)]
@@ -543,6 +541,26 @@ mod tests {
             ..base
         });
         assert_eq!(p360, FramePacing::AfterMs(2));
+    }
+
+    #[test]
+    fn frame_pacing_idles_when_paused_and_no_animations() {
+        let p = compute_frame_pacing(FrameScheduleInput {
+            monitor_hz: 144,
+            fps_limit: None,
+            animations_active: false,
+            recent_interaction: false,
+            playing_audio: false,
+            visualizer_visible: false,
+            focused: true,
+            hidden_or_minimized: false,
+            widgets_active: false,
+            battery_or_game_mode: false,
+            ultra_lite: false,
+            lite: false,
+            has_pending_work: false,
+        });
+        assert_eq!(p, FramePacing::Idle);
     }
 
     #[test]

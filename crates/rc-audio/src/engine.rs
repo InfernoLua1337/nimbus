@@ -465,6 +465,7 @@ pub struct AudioEngine {
     recap_prebuffers: Mutex<std::collections::HashMap<u64, (Arc<TrackAudioBuffer>, Arc<AtomicBool>)>>,
     recap_in_flight: Mutex<std::collections::HashSet<u64>>,
     recap_failed: Mutex<std::collections::HashSet<u64>>,
+    recap_generation: AtomicU64,
     prefetched_url_state: Mutex<(u64, u64)>,
     download_prog: Mutex<BatchDownloadProgress>,
     discord: DiscordRpc,
@@ -528,7 +529,11 @@ impl EngineMeta {
         if track_id == 0 || self.unavailable_tracks.contains(&track_id) {
             return;
         }
-        Arc::make_mut(&mut self.unavailable_tracks).insert(track_id);
+        let set = Arc::make_mut(&mut self.unavailable_tracks);
+        if set.len() >= 2048 {
+            set.clear();
+        }
+        set.insert(track_id);
     }
 
     fn clear_track_unavailable(&mut self, track_id: u64) {
@@ -717,6 +722,7 @@ impl AudioEngine {
             recap_prebuffers: Mutex::new(std::collections::HashMap::new()),
             recap_in_flight: Mutex::new(std::collections::HashSet::new()),
             recap_failed: Mutex::new(std::collections::HashSet::new()),
+            recap_generation: AtomicU64::new(1),
             prefetched_url_state: Mutex::new((0, 0)),
             download_prog: Mutex::new(BatchDownloadProgress::default()),
             discord: DiscordRpc::new(discord_enabled),
@@ -747,7 +753,12 @@ impl AudioEngine {
                     };
                     eng.poll_events();
                     drop(eng);
-                    std::thread::park_timeout(Duration::from_millis(120));
+                    let wait_ms = if atomics_bg.is_playing.load(Ordering::Relaxed) {
+                        120
+                    } else {
+                        1000
+                    };
+                    std::thread::park_timeout(Duration::from_millis(wait_ms));
                 }
             });
 
@@ -953,16 +964,13 @@ impl AudioEngine {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_string);
-            let bytes = tokio::fs::read(&local_p).await?;
-            let (sr, all_pcm) = tokio::task::spawn_blocking(move || {
-                crate::streamer::decode_audio_bytes(bytes, ext.as_deref())
+            let p_clone = local_p.clone();
+            let (sr, snippet_pcm) = tokio::task::spawn_blocking(move || {
+                crate::streamer::decode_audio_file_range(&p_clone, ext.as_deref(), start_s, end_s)
             })
             .await??;
-            let total = all_pcm.len() / 2;
-            let s_frame = ((start_s * sr as f64).round() as usize).min(total);
-            let e_frame = ((end_s * sr as f64).round() as usize).min(total);
-            if e_frame > s_frame {
-                return Ok((sr, all_pcm[(s_frame * 2)..(e_frame * 2)].to_vec()));
+            if !snippet_pcm.is_empty() {
+                return Ok((sr, snippet_pcm));
             }
         }
 
@@ -1293,6 +1301,16 @@ impl AudioEngine {
             self.atomics.output_latency_micros.store(0, Ordering::Release);
             self.atomics.set_playhead(target_frame as f64);
             drop(shared);
+            // Release orphaned prebuffer when seeking back well before track end so crossfade
+            // can re-arm later and we don't keep an extra 8 MiB PCM buffer + cache thread resident.
+            if (dur - clamped_secs) > 16.0 {
+                let stale_pre = self.prebuffer.lock().take();
+                if let Some((_, pbuf, pcancel)) = stale_pre {
+                    pcancel.store(true, Ordering::Release);
+                    pbuf.cancelled.store(true, Ordering::Release);
+                    self.rt.spawn_blocking(move || drop(pbuf));
+                }
+            }
             let playing = self.atomics.is_playing.load(Ordering::Relaxed);
             if let Some(tr) = self.current_track() {
                 self.update_discord_track(&tr, playing, clamped_secs);
@@ -1916,12 +1934,15 @@ impl AudioEngine {
                                             m.queue_state.extend_end(fresh);
                                             if user_paused {
                                                 // User explicitly paused while radio was loading: keep tracks queued without resuming audio!
+                                                m.queue_state.trim_front(150);
                                                 None
                                             } else {
                                                 m.state = PlayState::Loading;
-                                                m.queue_state
+                                                let picked = m.queue_state
                                                     .jump_to(next_idx)
-                                                    .map(|tr| (tr, eng.bump_load_generation()))
+                                                    .map(|tr| (tr, eng.bump_load_generation()));
+                                                m.queue_state.trim_front(150);
+                                                picked
                                             }
                                         }
                                     }
@@ -2126,49 +2147,73 @@ impl AudioEngine {
         };
         let _ = self.api.storage().set_json("wave_filter_v1", &filter);
         if should_refresh {
-            let seed = self.meta.read().queue_state.current_track().map(|t| t.id);
-            self.refill_wave(seed, true);
+            // Re-seed cleanly for the new mood/language/character instead of anchoring on the old track.
+            self.refill_wave(None, true);
         }
     }
 
-    fn record_wave_artist_skip(&self, artist_id: u64) {
-        if artist_id == 0 {
-            return;
+    fn record_wave_artist_skip(&self, artist_id: u64, artist_name: Option<&str>, weight: u32) {
+        let delta = weight.max(1);
+        if artist_id != 0 {
+            let mut penalties: std::collections::HashMap<u64, u32> = self
+                .api
+                .storage()
+                .get_json("wave_skipped_artists")
+                .unwrap_or_default();
+            let entry = penalties.entry(artist_id).or_insert(0);
+            *entry = entry.saturating_add(delta).min(8);
+            if penalties.len() > 200 {
+                let min_key = penalties
+                    .iter()
+                    .min_by_key(|(_, v)| *v)
+                    .map(|(k, _)| *k);
+                if let Some(k) = min_key {
+                    penalties.remove(&k);
+                }
+            }
+            let _ = self
+                .api
+                .storage()
+                .set_json("wave_skipped_artists", &penalties);
         }
-        let mut penalties: std::collections::HashMap<u64, u32> = self
-            .api
-            .storage()
-            .get_json("wave_skipped_artists")
-            .unwrap_or_default();
-        let entry = penalties.entry(artist_id).or_insert(0);
-        *entry = entry.saturating_add(1).min(8);
-        if penalties.len() > 200 {
-            let min_key = penalties
-                .iter()
-                .min_by_key(|(_, v)| *v)
-                .map(|(k, _)| *k);
-            if let Some(k) = min_key {
-                penalties.remove(&k);
+        if let Some(raw_name) = artist_name {
+            let cluster = rc_core::api::normalize_wave_artist_key(raw_name);
+            if cluster.len() >= 3 {
+                let mut clusters: std::collections::HashMap<String, u32> = self
+                    .api
+                    .storage()
+                    .get_json("wave_skipped_artist_clusters")
+                    .unwrap_or_default();
+                let entry = clusters.entry(cluster).or_insert(0);
+                *entry = entry.saturating_add(delta).min(8);
+                if clusters.len() > 200
+                    && let Some(min_key) = clusters
+                        .iter()
+                        .min_by_key(|(_, v)| *v)
+                        .map(|(k, _)| k.clone())
+                {
+                    clusters.remove(&min_key);
+                }
+                let _ = self
+                    .api
+                    .storage()
+                    .set_json("wave_skipped_artist_clusters", &clusters);
             }
         }
-        let _ = self
-            .api
-            .storage()
-            .set_json("wave_skipped_artists", &penalties);
     }
 
     pub fn hide_wave_track(self: &Arc<Self>, track_id: u64) {
         if self.is_jam_guest_locked() {
             return;
         }
-        let artist_id = self
+        let (artist_id, artist_name) = self
             .meta
             .read()
             .queue_state
             .current_track()
             .filter(|t| t.id == track_id)
-            .map(|t| t.user.id)
-            .unwrap_or(0);
+            .map(|t| (t.user.id, Some(t.user.display_name().to_string())))
+            .unwrap_or((0, None));
         let mut hidden: std::collections::HashSet<u64> = self
             .api
             .storage()
@@ -2176,7 +2221,7 @@ impl AudioEngine {
             .unwrap_or_default();
         hidden.insert(track_id);
         let _ = self.api.storage().set_json("wave_hidden_tracks", &hidden);
-        self.record_wave_artist_skip(artist_id);
+        self.record_wave_artist_skip(artist_id, artist_name.as_deref(), 2);
         self.next_track();
     }
 
@@ -2420,9 +2465,11 @@ impl AudioEngine {
     /// URLs are prefetched in parallel; decoded disk-spooled buffers warm sequentially so
     /// slide 0 is always ready first without saturating bandwidth.
     pub fn prewarm_tracks_at_offsets(self: &Arc<Self>, items: Vec<(Track, f64)>) {
+        const MAX_RECAP_PREBUFFERS: usize = 3;
         if items.is_empty() || self.is_jam_guest_locked() {
             return;
         }
+        let recap_gen = self.recap_generation.load(Ordering::Acquire);
         let mut to_warm: Vec<(Track, f64)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         {
@@ -2440,7 +2487,7 @@ impl AudioEngine {
                     continue;
                 }
                 to_warm.push((tr, off.max(0.0)));
-                if ready.len() + in_flight.len() + to_warm.len() >= 8 {
+                if ready.len() + in_flight.len() + to_warm.len() >= MAX_RECAP_PREBUFFERS {
                     break;
                 }
             }
@@ -2470,9 +2517,20 @@ impl AudioEngine {
         self.rt.spawn(async move {
             for (tr, off_secs) in to_warm {
                 let tid = tr.id;
+                if eng.recap_generation.load(Ordering::Acquire) != recap_gen {
+                    eng.recap_in_flight.lock().remove(&tid);
+                    continue;
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 let res = start_streaming_track(eng.api.clone(), tr, cancel.clone()).await;
                 eng.recap_in_flight.lock().remove(&tid);
+                if eng.recap_generation.load(Ordering::Acquire) != recap_gen {
+                    if let Ok(buf) = res {
+                        cancel.store(true, Ordering::Release);
+                        buf.cancelled.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
                 match res {
                     Ok(buf) => {
                         if off_secs > 0.05 {
@@ -2480,7 +2538,7 @@ impl AudioEngine {
                             buf.request_seek_frame(f);
                         }
                         let mut map = eng.recap_prebuffers.lock();
-                        if map.len() < 8 && !map.contains_key(&tid) {
+                        if map.len() < MAX_RECAP_PREBUFFERS && !map.contains_key(&tid) {
                             map.insert(tid, (buf, cancel));
                         } else {
                             cancel.store(true, Ordering::Release);
@@ -2496,6 +2554,9 @@ impl AudioEngine {
     }
 
     pub fn clear_recap_prebuffers(&self) {
+        self.recap_generation.fetch_add(1, Ordering::AcqRel);
+        self.recap_in_flight.lock().clear();
+        self.recap_failed.lock().clear();
         let mut map = self.recap_prebuffers.lock();
         for (_, (buf, cancel)) in map.drain() {
             cancel.store(true, Ordering::Release);
@@ -3244,12 +3305,15 @@ impl AudioEngine {
                             m.queue_state
                                 .extend_end_with_source(fresh, Some("Автомикс".to_string()));
                             if user_paused {
+                                m.queue_state.trim_front(150);
                                 None
                             } else {
                                 m.state = PlayState::Loading;
-                                m.queue_state
+                                let picked = m.queue_state
                                     .jump_to(next_idx)
-                                    .map(|tr| (tr, eng.bump_load_generation()))
+                                    .map(|tr| (tr, eng.bump_load_generation()));
+                                m.queue_state.trim_front(150);
+                                picked
                             }
                         }
                     }
@@ -3290,13 +3354,15 @@ impl AudioEngine {
                     .map(|b| self.atomics.playhead() / b.sample_rate.max(1) as f64)
                     .unwrap_or(0.0);
                 if m.personal_wave && m.state == PlayState::Playing && pos > 1.0 && pos < 15.0 {
-                    m.queue_state.current_track().map(|t| t.user.id)
+                    m.queue_state
+                        .current_track()
+                        .map(|t| (t.user.id, t.user.display_name().to_string()))
                 } else {
                     None
                 }
             };
-            if let Some(artist_id) = skipped_artist {
-                self.record_wave_artist_skip(artist_id);
+            if let Some((artist_id, artist_name)) = skipped_artist {
+                self.record_wave_artist_skip(artist_id, Some(&artist_name), 1);
             }
         }
         let wave_tail = {
@@ -3923,6 +3989,7 @@ fn spawn_cpal_output_thread(
                 let mut last_out_l = 0.0f32;
                 let mut last_out_r = 0.0f32;
                 let mut was_playing = false;
+                let mut spec_quiet = true;
                 let micro_fade_step = 1.0 / (out_sr as f32 * 0.008).max(1.0);
                 let mut mixed_micros = 0u64;
                 let mut smoothed_latency_us = 0.0_f64;
@@ -4036,25 +4103,43 @@ fn spawn_cpal_output_thread(
                         } else {
                             data.fill(0.0);
                         }
-                        if spec_on {
+                        if spec_on && !spec_quiet {
+                            let mut any_nonzero = false;
                             for v in &mut dsp.spectrum {
                                 *v *= 0.86;
+                                if *v < 1e-4 {
+                                    *v = 0.0;
+                                } else {
+                                    any_nonzero = true;
+                                }
                             }
-                            dsp.sub_bass_energy *= 0.86;
-                            dsp.kick_energy *= 0.86;
-                            dsp.mid_energy *= 0.86;
-                            dsp.high_energy *= 0.86;
-                            dsp.rms_energy *= 0.86;
+                            let mut decay_flush = |x: &mut f32| {
+                                *x *= 0.86;
+                                if *x < 1e-4 {
+                                    *x = 0.0;
+                                } else {
+                                    any_nonzero = true;
+                                }
+                            };
+                            decay_flush(&mut dsp.sub_bass_energy);
+                            decay_flush(&mut dsp.kick_energy);
+                            decay_flush(&mut dsp.mid_energy);
+                            decay_flush(&mut dsp.high_energy);
+                            decay_flush(&mut dsp.rms_energy);
                             atomics_cb.write_spectrum(&dsp.spectrum);
                             atomics_cb.write_sub_bass(dsp.sub_bass_energy);
                             atomics_cb.write_kick_energy(dsp.kick_energy);
                             atomics_cb.write_mid_energy(dsp.mid_energy);
                             atomics_cb.write_high_energy(dsp.high_energy);
                             atomics_cb.write_rms_energy(dsp.rms_energy);
+                            if !any_nonzero {
+                                spec_quiet = true;
+                            }
                         }
                         atomics_cb.output_latency_micros.store(0, Ordering::Relaxed);
                         return;
                     }
+                    spec_quiet = false;
 
                     if !was_playing {
                         was_playing = true;
@@ -4152,12 +4237,21 @@ fn spawn_cpal_output_thread(
                                 (0.0, 0.0)
                             }
                         } else if let Some(ref snap) = page_snap
-                            && let Some(win) = buf_arc.read_cubic_window_from(snap, idx)
+                            && let Some((l, r)) = if (step - 1.0).abs() < 1e-6
+                                && (pos - idx as f64).abs() < 1e-4
+                            {
+                                buf_arc.read_frame_from(snap, idx)
+                            } else {
+                                buf_arc.read_cubic_window_from(snap, idx).map(|win| {
+                                    let frac = (pos - idx as f64) as f32;
+                                    (
+                                        catmull_rom(win[0].0, win[1].0, win[2].0, win[3].0, frac),
+                                        catmull_rom(win[0].1, win[1].1, win[2].1, win[3].1, frac),
+                                    )
+                                })
+                            }
                         {
                             rendered_frames += 1;
-                            let frac = (pos - idx as f64) as f32;
-                            let l = catmull_rom(win[0].0, win[1].0, win[2].0, win[3].0, frac);
-                            let r = catmull_rom(win[0].1, win[1].1, win[2].1, win[3].1, frac);
                             if skip_sil && l.abs() < 0.004 && r.abs() < 0.004 {
                                 silent_frames += 1;
                                 let pos_s = pos / in_sr;
@@ -4527,7 +4621,13 @@ fn spawn_cpal_output_thread(
                     if atomics.device_dirty.load(Ordering::Acquire) {
                         break;
                     }
-                    if last_default_check.elapsed() >= Duration::from_millis(1600) {
+                    let playing_now = atomics.is_playing.load(Ordering::Relaxed);
+                    let dev_check_interval = if playing_now {
+                        Duration::from_millis(2500)
+                    } else {
+                        Duration::from_millis(4000)
+                    };
+                    if last_default_check.elapsed() >= dev_check_interval {
                         last_default_check = Instant::now();
                         if let Some(ref want) = desired {
                             // If running on fallback because preferred headphones were unplugged,
@@ -4558,7 +4658,7 @@ fn spawn_cpal_output_thread(
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(if playing_now { 40 } else { 250 }));
                 }
                 drop(stream);
             }

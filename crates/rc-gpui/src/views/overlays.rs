@@ -2264,11 +2264,6 @@ pub fn render_karaoke_view(
                 let tr_snip = cur_tr.clone();
                 let pos_ms = (snap.position_secs.max(0.0) * 1000.0).round() as u64;
                 let accent_c = pal.accent_rgb;
-                let cover_b = app.cover_cur_image.as_ref().map(|img| img.bytes().to_vec());
-                let lyrics_clone = app.hub.current_lyrics.clone();
-                let offset_ms = lyrics_clone
-                    .as_ref()
-                    .map_or(0i64, |l| (l.offset_secs * 1000.0).round() as i64);
                 let sn_hkey = crate::views::hover_key_str("kar_snippet_btn");
                 let sn_ht = crate::views::hover_progress(sn_hkey, 135.0, anim_on);
                 let (sn_dip, sn_flash) = crate::views::btn_press_envelope(sn_hkey, anim_on);
@@ -2330,10 +2325,15 @@ pub fn render_karaoke_view(
                                 pos_ms.saturating_add(15_000),
                                 false,
                             );
-                            let lyr_arc = lyrics_clone
+                            let lyr_arc = this
+                                .hub
+                                .current_lyrics
                                 .clone()
                                 .filter(|l| l.track_id == tr_snip.id && !l.synced.is_empty())
                                 .map(Arc::new);
+                            let offset_ms = lyr_arc
+                                .as_ref()
+                                .map_or(0i64, |l| (l.offset_secs * 1000.0).round() as i64);
                             if let Some(ref lyr) = lyr_arc {
                                 let line_ms = |idx: usize| -> u64 {
                                     let t = (lyr.synced[idx].time_secs * 1000.0).round() as u64;
@@ -2367,6 +2367,8 @@ pub fn render_karaoke_view(
                                     from_kar = true;
                                 }
                             }
+                            let cover_b =
+                                this.cover_cur_image.as_ref().map(|img| img.bytes().to_vec());
                             open_snippet_modal_for_track(
                                 this,
                                 tr_snip.clone(),
@@ -2375,7 +2377,7 @@ pub fn render_karaoke_view(
                                 from_kar,
                                 lyr_arc,
                                 accent_c,
-                                cover_b.clone(),
+                                cover_b,
                             );
                             cx.notify();
                         }))
@@ -2636,17 +2638,22 @@ pub fn render_karaoke_view(
     let has_plain =
         lyrics_for_cur.is_some_and(|l| l.plain.as_ref().is_some_and(|p| !p.trim().is_empty()));
     let no_lyrics_found = cur.is_some() && !app.hub.lyrics_loading && !has_synced && !has_plain;
-    let mut track_comments: Vec<rc_core::TrackComment> = cur
-        .as_ref()
-        .and_then(|t| app.hub.comments.get(&t.id))
-        .map(|list| {
-            list.iter()
-                .filter(|c| !c.body.trim().is_empty())
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    track_comments.sort_by_key(|c| c.timestamp_ms);
+    let mut track_comments: Vec<rc_core::TrackComment> = if no_lyrics_found {
+        cur.as_ref()
+            .and_then(|t| app.hub.comments.get(&t.id))
+            .map(|list| {
+                list.iter()
+                    .filter(|c| !c.body.trim().is_empty())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !track_comments.is_empty() {
+        track_comments.sort_by_key(|c| c.timestamp_ms);
+    }
 
     let build_manual_search = |app: &NimbusGpuiApp,
                                cur: &Option<rc_core::Track>,
@@ -3186,8 +3193,7 @@ pub fn render_karaoke_view(
                 })
                 .unwrap_or_default();
 
-            let build_req = |app: &NimbusGpuiApp,
-                             cur: &Option<rc_core::Track>,
+            let build_req = |cur: &Option<rc_core::Track>,
                              lines: Vec<String>,
                              pal: &GpuiPalette|
              -> QuoteCardRequest {
@@ -3204,12 +3210,14 @@ pub fn render_karaoke_view(
                     accent_rgb: pal.accent_rgb,
                     is_light: pal.is_light,
                     cover_rgba: None,
-                    cover_bytes: app.cover_cur_image.as_ref().map(|img| img.bytes().to_vec()),
+                    // Populated lazily inside `on_click` from `this.cover_cur_image` so we never
+                    // copy 30-150 KB of cover bytes twice per render frame at 60-240 FPS.
+                    cover_bytes: None,
                 }
             };
 
-            let req_copy = build_req(app, &cur, selected_lines.clone(), pal);
-            let req_save = build_req(app, &cur, selected_lines, pal);
+            let req_copy = build_req(&cur, selected_lines.clone(), pal);
+            let req_save = build_req(&cur, selected_lines, pal);
             let bar_slide_y = (1.0 - qbar_eased) * 14.0;
 
             let mut inner_row = div().flex().items_center().gap(px(8.0));
@@ -3252,7 +3260,12 @@ pub fn render_karaoke_view(
                             .text_color(pal.pill_active_fg)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                launch_quote_card_job(this, req_copy.clone(), false, cx);
+                                let mut req = req_copy.clone();
+                                req.cover_bytes = this
+                                    .cover_cur_image
+                                    .as_ref()
+                                    .map(|img| img.bytes().to_vec());
+                                launch_quote_card_job(this, req, false, cx);
                                 cx.notify();
                             }))
                             .child(loc("Copy PNG", "Скопировать PNG")),
@@ -3276,7 +3289,12 @@ pub fn render_karaoke_view(
                             .text_color(pal.text_primary)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                launch_quote_card_job(this, req_save.clone(), true, cx);
+                                let mut req = req_save.clone();
+                                req.cover_bytes = this
+                                    .cover_cur_image
+                                    .as_ref()
+                                    .map(|img| img.bytes().to_vec());
+                                launch_quote_card_job(this, req, true, cx);
                                 cx.notify();
                             }))
                             .child(loc("Save PNG", "Сохранить PNG")),
@@ -3606,6 +3624,7 @@ pub fn render_karaoke_view(
         ))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.start_window_move();
+            rc_ui_core::win_sys::start_window_drag(NimbusGpuiApp::window_hwnd(window));
         })
         .child(stage_content)
         .into_any_element()

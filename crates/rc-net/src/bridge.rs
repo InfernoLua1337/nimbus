@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-const MAX_BRIDGE_CLIENTS: usize = 32;
+const MAX_BRIDGE_CLIENTS: usize = 64;
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_SESSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BRIDGE_HEADER_BYTES: usize = 8192;
@@ -257,15 +257,20 @@ async fn handle_http_connect(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
 
-    // Раздача PAC-скрипта для обычного браузера: проксируем ТОЛЬКО домены SoundCloud/CDN!
-    if method.eq_ignore_ascii_case("GET") && target == "/proxy.pac" {
+    // Раздача PAC-скрипта для встроенного браузера: проксируем домены SoundCloud/CDN строго через мост
+    // (без `; DIRECT`, чтобы Chromium не сваливался в прямой заблокированный маршрут после единичного таймаута).
+    if method.eq_ignore_ascii_case("GET")
+        && (target == "/proxy.pac"
+            || target.starts_with("/proxy.pac?")
+            || target.ends_with("/proxy.pac"))
+    {
         let pac = format!(
             "function FindProxyForURL(url, host) {{\n\
-               host = host.toLowerCase();\n\
+               host = host.toLowerCase().replace(/\\.$/, \"\");\n\
                if (host === \"soundcloud.com\" || dnsDomainIs(host, \".soundcloud.com\") ||\n\
                    host === \"sndcdn.com\" || dnsDomainIs(host, \".sndcdn.com\") ||\n\
                    host === \"soundcloud.cloud\" || dnsDomainIs(host, \".soundcloud.cloud\")) {{\n\
-                 return \"PROXY 127.0.0.1:{bridge_port}; DIRECT\";\n\
+                 return \"PROXY 127.0.0.1:{bridge_port}\";\n\
                }}\n\
                return \"DIRECT\";\n\
              }}\n"

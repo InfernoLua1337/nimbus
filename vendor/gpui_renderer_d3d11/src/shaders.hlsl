@@ -1262,45 +1262,55 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         float lum_est = dot(background.rgb, float3(0.299, 0.587, 0.114));
         bool is_light_glass = (nb_flags.y > 0.5) || (lum_est > 0.52);
 
-        // 1. Outward edge normal for Snell's law optical refraction along the curved bezel
-        float2 n_out = center_to_point;
-        if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
-            n_out = sign(center_to_point) * corner_center_to_point;
-        } else {
-            float2 edge_dist = half_size - abs(center_to_point);
-            if (edge_dist.x < edge_dist.y) {
-                n_out = float2(sign(center_to_point.x), 0.0);
-            } else {
-                n_out = float2(0.0, sign(center_to_point.y));
-            }
-        }
-        float n_len = length(n_out);
-        n_out = n_len > 1e-4 ? (n_out / n_len) : float2(0.0, -1.0);
-
         float bezel = 18.0;
         float dist_inside = max(0.0, -outer_sdf);
         float t_depth = saturate(dist_inside / bezel);
-        float inv_t = saturate(1.0 - t_depth);
-        float h = pow(max(1.0 - inv_t * inv_t * inv_t * inv_t, 0.0), 0.25);
-        float eps = 0.02;
-        float inv_p = saturate(1.0 - min(t_depth + eps, 1.0));
-        float inv_m = saturate(1.0 - max(t_depth - eps, 0.0));
-        float h_p = pow(max(1.0 - inv_p * inv_p * inv_p * inv_p, 0.0), 0.25);
-        float h_m = pow(max(1.0 - inv_m * inv_m * inv_m * inv_m, 0.0), 0.25);
-        float slope = ((h_p - h_m) / (2.0 * eps)) * 0.6;
-        float theta_i = atan(abs(slope));
-        float delta = theta_i - asin(clamp(sin(theta_i) / 1.5, -0.99, 0.99));
-        float bend_mag = saturate(h * 0.6 * tan(delta) * 2.4);
+        float bend_mag = 0.0;
+        float2 n_out = float2(0.0, -1.0);
+        float3 scene_col;
 
-        float2 px_to_uv = 1.0 / max(global_viewport_size, float2(1.0, 1.0));
-        float2 refr_uv = -n_out * (bend_mag * nb_optics.w * 26.0) * px_to_uv;
-        float2 disp_uv = n_out * (nb_blur.w * 4.5 * bend_mag) * px_to_uv;
+        // Fast-path for interior pixels (dist_inside >= bezel, ~80% of glass area):
+        // bend_mag == 0, refr_uv == 0, disp_uv == 0 -> single texture fetch & zero trig/pow!
+        if (dist_inside < bezel) {
+            // 1. Outward edge normal for Snell's law optical refraction along the curved bezel
+            n_out = center_to_point;
+            if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+                n_out = sign(center_to_point) * corner_center_to_point;
+            } else {
+                float2 edge_dist = half_size - abs(center_to_point);
+                if (edge_dist.x < edge_dist.y) {
+                    n_out = float2(sign(center_to_point.x), 0.0);
+                } else {
+                    n_out = float2(0.0, sign(center_to_point.y));
+                }
+            }
+            float n_len = length(n_out);
+            n_out = n_len > 1e-4 ? (n_out / n_len) : float2(0.0, -1.0);
 
-        float3 blur_r = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv - disp_uv, 0.002, 0.998), 0.0).rgb;
-        float3 blur_g = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv, 0.002, 0.998), 0.0).rgb;
-        float3 blur_b = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv + disp_uv, 0.002, 0.998), 0.0).rgb;
-        float3 sharp_c = t_glass_sharp.SampleLevel(s_sprite, clamp(screen_uv + refr_uv * 1.15, 0.002, 0.998), 0.0).rgb;
-        float3 scene_col = lerp(float3(blur_r.r, blur_g.g, blur_b.b), sharp_c, (1.0 - t_depth) * 0.34);
+            float inv_t = saturate(1.0 - t_depth);
+            float h = pow(max(1.0 - inv_t * inv_t * inv_t * inv_t, 0.0), 0.25);
+            float eps = 0.02;
+            float inv_p = saturate(1.0 - min(t_depth + eps, 1.0));
+            float inv_m = saturate(1.0 - max(t_depth - eps, 0.0));
+            float h_p = pow(max(1.0 - inv_p * inv_p * inv_p * inv_p, 0.0), 0.25);
+            float h_m = pow(max(1.0 - inv_m * inv_m * inv_m * inv_m, 0.0), 0.25);
+            float slope = ((h_p - h_m) / (2.0 * eps)) * 0.6;
+            float theta_i = atan(abs(slope));
+            float delta = theta_i - asin(clamp(sin(theta_i) / 1.5, -0.99, 0.99));
+            bend_mag = saturate(h * 0.6 * tan(delta) * 2.4);
+
+            float2 px_to_uv = 1.0 / max(global_viewport_size, float2(1.0, 1.0));
+            float2 refr_uv = -n_out * (bend_mag * nb_optics.w * 26.0) * px_to_uv;
+            float2 disp_uv = n_out * (nb_blur.w * 4.5 * bend_mag) * px_to_uv;
+
+            float3 blur_r = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv - disp_uv, 0.002, 0.998), 0.0).rgb;
+            float3 blur_g = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv, 0.002, 0.998), 0.0).rgb;
+            float3 blur_b = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv + refr_uv + disp_uv, 0.002, 0.998), 0.0).rgb;
+            float3 sharp_c = t_glass_sharp.SampleLevel(s_sprite, clamp(screen_uv + refr_uv * 1.15, 0.002, 0.998), 0.0).rgb;
+            scene_col = lerp(float3(blur_r.r, blur_g.g, blur_b.b), sharp_c, (1.0 - t_depth) * 0.34);
+        } else {
+            scene_col = t_glass_blur.SampleLevel(s_sprite, clamp(screen_uv, 0.002, 0.998), 0.0).rgb;
+        }
 
         // 2. Cubic material tone compression (`liqui-design`) + theme crystal tint
         float3 v = saturate(scene_col);
@@ -1327,31 +1337,33 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             toned += float3(0.95, 0.97, 1.0) * (crown * 0.075 + bounce * 0.032);
         }
 
-        // Caustic prism bend right along the beveled rim
-        float inner_band = exp(-dist_inside * 0.45);
-        float diag = saturate(uv.x * 0.5 + uv.y * 0.5);
-        float3 prism_col = lerp(float3(0.68, 0.88, 1.0), float3(1.0, 0.78, 0.92), diag);
-        toned += float3(1.0, 1.0, 1.0) * (bend_mag * (1.0 - center_calm) * (is_light_glass ? 0.15 : 0.10));
-        toned += prism_col * (inner_band * (is_light_glass ? 0.065 : 0.085));
+        if (dist_inside < bezel) {
+            // Caustic prism bend right along the beveled rim
+            float inner_band = exp(-dist_inside * 0.45);
+            float diag = saturate(uv.x * 0.5 + uv.y * 0.5);
+            float3 prism_col = lerp(float3(0.68, 0.88, 1.0), float3(1.0, 0.78, 0.92), diag);
+            toned += float3(1.0, 1.0, 1.0) * (bend_mag * (1.0 - center_calm) * (is_light_glass ? 0.15 : 0.10));
+            toned += prism_col * (inner_band * (is_light_glass ? 0.065 : 0.085));
 
-        // 3. Dual-arc directional rim lighting + crisp 1px specular & flank contrast!
-        float angle = acos(clamp(abs(n_out.y), 0.0, 1.0));
-        float arc_hi = saturate(1.0 - angle / 1.08);
-        float arc_glow = saturate(1.0 - angle / 0.70);
-        float flank_shade = saturate((angle - 0.85) / 0.72);
-        float line_1px = 1.0 - smoothstep(0.35, 1.35, dist_inside);
-        float glow_4px = (1.0 - smoothstep(0.5, 4.4, dist_inside)) * 0.56;
-        float top_bias = (n_out.y <= 0.0) ? 1.0 : 0.52;
-        float hi_str = arc_hi * top_bias;
-        float glow_str = arc_glow * top_bias;
+            // 3. Dual-arc directional rim lighting + crisp 1px specular & flank contrast!
+            float angle = acos(clamp(abs(n_out.y), 0.0, 1.0));
+            float arc_hi = saturate(1.0 - angle / 1.08);
+            float arc_glow = saturate(1.0 - angle / 0.70);
+            float flank_shade = saturate((angle - 0.85) / 0.72);
+            float line_1px = 1.0 - smoothstep(0.35, 1.35, dist_inside);
+            float glow_4px = (1.0 - smoothstep(0.5, 4.4, dist_inside)) * 0.56;
+            float top_bias = (n_out.y <= 0.0) ? 1.0 : 0.52;
+            float hi_str = arc_hi * top_bias;
+            float glow_str = arc_glow * top_bias;
 
-        if (is_light_glass) {
-            toned += float3(1.0, 1.0, 1.0) * (line_1px * hi_str * 0.65 + glow_4px * glow_str * 0.24);
-            toned = lerp(toned, float3(0.20, 0.25, 0.36), line_1px * (flank_shade * 0.22 + 0.10));
-        } else {
-            toned += float3(0.96, 0.98, 1.0) * (line_1px * hi_str * 0.62 + glow_4px * glow_str * 0.24);
-            toned += float3(0.88, 0.92, 1.0) * (line_1px * 0.10);
-            toned = lerp(toned, float3(0.02, 0.025, 0.04), line_1px * flank_shade * 0.24);
+            if (is_light_glass) {
+                toned += float3(1.0, 1.0, 1.0) * (line_1px * hi_str * 0.65 + glow_4px * glow_str * 0.24);
+                toned = lerp(toned, float3(0.20, 0.25, 0.36), line_1px * (flank_shade * 0.22 + 0.10));
+            } else {
+                toned += float3(0.96, 0.98, 1.0) * (line_1px * hi_str * 0.62 + glow_4px * glow_str * 0.24);
+                toned += float3(0.88, 0.92, 1.0) * (line_1px * 0.10);
+                toned = lerp(toned, float3(0.02, 0.025, 0.04), line_1px * flank_shade * 0.24);
+            }
         }
 
         // Solidify glass alpha enough so refracted backdrop replaces the unblurred scene behind it cleanly

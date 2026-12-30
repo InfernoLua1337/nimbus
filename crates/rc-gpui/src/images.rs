@@ -1,4 +1,4 @@
-use gpui::{App, Image, ImageFormat};
+use gpui::{App, Image, ImageFormat, Window};
 use rc_core::Storage;
 use rc_net::NetClient;
 use rc_ui_core::theme::CoverColorClass;
@@ -7,12 +7,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAILED_COVERS: usize = 512;
+const DEFAULT_MAX_ENTRIES: usize = 160;
+const DEFAULT_MAX_COVER_PX: u32 = 336;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImageStoreMetrics {
@@ -63,6 +65,7 @@ pub struct GpuiImageStore {
     failed: HashMap<String, (Instant, u8)>,
     pending_evictions: Vec<Arc<Image>>,
     max_entries: usize,
+    max_cover_px: Arc<AtomicU32>,
     tick: u64,
     generation: Arc<AtomicU64>,
     current_cover_req_id: Arc<AtomicU64>,
@@ -71,6 +74,7 @@ pub struct GpuiImageStore {
     hits: u64,
     evictions: u64,
     last_current_cover: Option<(String, Arc<Image>, Option<[u8; 4]>, Option<CoverColorClass>)>,
+    pinned_covers: [Option<Arc<Image>>; 2],
     semaphore: Arc<tokio::sync::Semaphore>,
 }
 
@@ -90,7 +94,8 @@ impl GpuiImageStore {
             in_flight: HashSet::new(),
             failed: HashMap::new(),
             pending_evictions: Vec::new(),
-            max_entries: 256,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_cover_px: Arc::new(AtomicU32::new(DEFAULT_MAX_COVER_PX)),
             tick: 0,
             generation: Arc::new(AtomicU64::new(1)),
             current_cover_req_id: Arc::new(AtomicU64::new(1)),
@@ -99,21 +104,60 @@ impl GpuiImageStore {
             hits: 0,
             evictions: 0,
             last_current_cover: None,
+            pinned_covers: [None, None],
             semaphore: Arc::new(tokio::sync::Semaphore::new(12)),
         }
     }
 
     pub fn set_max_entries(&mut self, max_entries: usize) {
-        self.max_entries = max_entries.clamp(128, 384);
+        self.max_entries = max_entries.clamp(32, 160);
         self.evict_if_needed();
+    }
+
+    pub fn set_max_cover_px(&mut self, max_cover_px: u32) {
+        self.max_cover_px
+            .store(max_cover_px.clamp(64, 512), Ordering::Release);
     }
 
     pub fn cancel_stale_fetches(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    fn is_pinned(&self, img: &Arc<Image>) -> bool {
+        self.last_current_cover
+            .as_ref()
+            .is_some_and(|(_, p, _, _)| Arc::ptr_eq(p, img))
+            || self
+                .pinned_covers
+                .iter()
+                .flatten()
+                .any(|p| Arc::ptr_eq(p, img))
+    }
+
+    /// Pins active UI cover handles (`cover_cur_image` / `cover_prev_image`) so they cannot be
+    /// evicted while still painted, and schedules GPUI asset/atlas cleanup as soon as they are released.
+    pub fn set_pinned_covers(&mut self, cur: Option<&Arc<Image>>, prev: Option<&Arc<Image>>) {
+        let next = [cur.cloned(), prev.cloned()];
+        let old = std::mem::replace(&mut self.pinned_covers, next);
+        for old_img in old.into_iter().flatten() {
+            if !self.is_pinned(&old_img)
+                && !self.cache.values().any(|e| Arc::ptr_eq(&e.image, &old_img))
+            {
+                self.pending_evictions.push(old_img);
+            }
+        }
+    }
+
     pub fn clear_cache(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some((_, old_img, _, _)) = self.last_current_cover.take() {
+            self.pending_evictions.push(old_img);
+        }
+        for pinned in self.pinned_covers.iter_mut() {
+            if let Some(old_img) = pinned.take() {
+                self.pending_evictions.push(old_img);
+            }
+        }
         for (_, entry) in self.cache.drain() {
             self.pending_evictions.push(entry.image);
         }
@@ -121,16 +165,22 @@ impl GpuiImageStore {
         self.failed.clear();
     }
 
-    /// Drops evicted `Arc<Image>` entries from GPUI's global `App::loading_assets` cache so decoded
-    /// RGBA buffers and GPU atlas tiles are reclaimed instead of leaking for the process lifetime.
-    pub fn drain_evictions(&mut self, cx: &mut App) {
+    /// Drops evicted `Arc<Image>` entries from BOTH GPUI's GPU sprite atlas (`cx.drop_image`)
+    /// and `App::loading_assets` (`remove_asset`) so decoded BGRA buffers and DirectX atlas
+    /// tiles are reclaimed instead of leaking VRAM and WDDM shadow RAM for the process lifetime.
+    pub fn drain_evictions(&mut self, window: &mut Window, cx: &mut App) {
         if self.pending_evictions.is_empty() {
             return;
         }
-        let pinned = self.last_current_cover.as_ref().map(|(_, img, _, _)| Arc::clone(img));
-        for evicted in self.pending_evictions.drain(..) {
-            if pinned.as_ref().is_some_and(|p| Arc::ptr_eq(p, &evicted)) {
+        let drained: Vec<Arc<Image>> = self.pending_evictions.drain(..).collect();
+        for evicted in drained {
+            if self.is_pinned(&evicted)
+                || self.cache.values().any(|e| Arc::ptr_eq(&e.image, &evicted))
+            {
                 continue;
+            }
+            if let Some(render_img) = Arc::clone(&evicted).get_render_image(window, cx) {
+                cx.drop_image(render_img, Some(window));
             }
             evicted.remove_asset(cx);
         }
@@ -319,7 +369,6 @@ impl GpuiImageStore {
     }
 
     fn evict_if_needed(&mut self) {
-        let pinned = self.last_current_cover.as_ref().map(|(_, img, _, _)| Arc::clone(img));
         let hard_cap = self.max_entries.saturating_add(64);
         while self.cache.len() > self.max_entries {
             let force_evict = self.cache.len() > hard_cap;
@@ -327,7 +376,7 @@ impl GpuiImageStore {
                 .cache
                 .iter()
                 .filter(|(_, e)| {
-                    !pinned.as_ref().is_some_and(|p| Arc::ptr_eq(p, &e.image))
+                    !self.is_pinned(&e.image)
                         && (force_evict || self.tick.saturating_sub(e.last_used) > 2)
                 })
                 .min_by_key(|(_, e)| e.last_used)
@@ -430,6 +479,7 @@ impl GpuiImageStore {
         let gen_atomic = self.generation.clone();
         let generation = gen_atomic.load(Ordering::Acquire);
         let cover_req_atomic = self.current_cover_req_id.clone();
+        let max_cover_px = self.max_cover_px.load(Ordering::Acquire);
 
         self.rt.spawn(async move {
             let is_cancelled = || {
@@ -529,10 +579,10 @@ impl GpuiImageStore {
                 return;
             }
 
-            // Validate & decode on blocking pool with strict Limits; convert exotic formats (GIF/BMP) to PNG.
+            // Validate, downscale to `max_cover_px`, and extract dominant color on blocking pool.
             let p_save = cache_path.clone();
             let validated = tokio::task::spawn_blocking(move || {
-                validate_and_extract(bytes, !from_disk, &p_save)
+                validate_and_extract(bytes, !from_disk, &p_save, max_cover_px)
             })
             .await
             .ok()
@@ -616,6 +666,7 @@ fn validate_and_extract(
     bytes: Vec<u8>,
     save_to_disk: bool,
     cache_path: &std::path::Path,
+    max_cover_px: u32,
 ) -> Option<(Vec<u8>, ImageFormat, Option<[u8; 4]>, Option<CoverColorClass>)> {
     let mut reader = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
@@ -631,20 +682,50 @@ fn validate_and_extract(
     let color_class = rc_ui_core::theme::classify_cover_colors(thumb.as_raw());
     let accent = color_class.and_then(|c| c.chromatic_accent());
 
-    let (final_bytes, format) = if let Some(fmt) = detect_supported_format(&bytes) {
+    // Persist the validated source bytes to disk cache before in-memory downscaling so
+    // switching performance profiles later never degrades cached disk artwork.
+    let orig_supported = detect_supported_format(&bytes);
+    if save_to_disk {
+        if orig_supported.is_some() {
+            let _ = std::fs::write(cache_path, &bytes);
+        } else {
+            let mut png_buf = Vec::new();
+            if img
+                .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+                .is_ok()
+            {
+                let _ = std::fs::write(cache_path, &png_buf);
+            }
+        }
+    }
+
+    let max_dim = max_cover_px.clamp(64, 512);
+    let (final_bytes, format) = if img.width() > max_dim || img.height() > max_dim {
+        let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+        encode_for_gpui(&resized)?
+    } else if let Some(fmt) = orig_supported {
         (bytes, fmt)
     } else {
-        // Re-encode GIF/BMP/etc. into PNG so GPUI's static decoder always succeeds.
+        // Re-encode GIF/BMP/etc. into PNG/JPEG so GPUI's static decoder always succeeds.
+        encode_for_gpui(&img)?
+    };
+
+    Some((final_bytes, format, accent, color_class))
+}
+
+fn encode_for_gpui(img: &image::DynamicImage) -> Option<(Vec<u8>, ImageFormat)> {
+    if img.color().has_alpha() {
         let mut png_buf = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
             .ok()?;
-        (png_buf, ImageFormat::Png)
-    };
-
-    if save_to_disk {
-        let _ = std::fs::write(cache_path, &final_bytes);
+        Some((png_buf, ImageFormat::Png))
+    } else {
+        let rgb = img.to_rgb8();
+        let mut jpg_buf = Vec::with_capacity(16 * 1024);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_buf, 88);
+        enc.encode_image(&rgb).ok()?;
+        Some((jpg_buf, ImageFormat::Jpeg))
     }
-    Some((final_bytes, format, accent, color_class))
 }
 
 fn detect_supported_format(bytes: &[u8]) -> Option<ImageFormat> {
@@ -708,7 +789,8 @@ mod tests {
             in_flight: HashSet::new(),
             failed: HashMap::new(),
             pending_evictions: Vec::new(),
-            max_entries: 256,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_cover_px: Arc::new(AtomicU32::new(DEFAULT_MAX_COVER_PX)),
             tick: 0,
             generation: Arc::new(AtomicU64::new(1)),
             current_cover_req_id: Arc::new(AtomicU64::new(1)),
@@ -717,6 +799,7 @@ mod tests {
             hits: 0,
             evictions: 0,
             last_current_cover: None,
+            pinned_covers: [None, None],
             semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -745,11 +828,30 @@ mod tests {
     fn max_entries_clamps_to_safe_bounds() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut store = make_test_store(&rt);
-        assert_eq!(store.max_entries, 256);
-        store.set_max_entries(24);
-        assert_eq!(store.max_entries, 128);
+        assert_eq!(store.max_entries, DEFAULT_MAX_ENTRIES);
+        store.set_max_entries(12);
+        assert_eq!(store.max_entries, 32);
         store.set_max_entries(999);
-        assert_eq!(store.max_entries, 384);
+        assert_eq!(store.max_entries, 160);
+    }
+
+    #[test]
+    fn validate_and_extract_downscales_oversized_covers() {
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1080,
+            1080,
+            image::Rgb([40, 120, 220]),
+        ));
+        let mut raw_png = Vec::new();
+        big.write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
+            .unwrap();
+        let tmp_path = std::env::temp_dir().join("nimbus_downscale_test.img");
+        let (encoded, fmt, _, _) =
+            validate_and_extract(raw_png, false, &tmp_path, 336).expect("valid image");
+        assert_eq!(fmt, ImageFormat::Jpeg);
+        let decoded = image::load_from_memory(&encoded).unwrap();
+        assert_eq!(decoded.width(), 336);
+        assert_eq!(decoded.height(), 336);
     }
 
     #[test]

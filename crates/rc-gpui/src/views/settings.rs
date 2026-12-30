@@ -31,6 +31,12 @@ pub fn set_game_mode_active(active: bool) {
     GAME_MODE_REPORTED.store(true, Ordering::Relaxed);
 }
 
+/// Returns the cached Game Mode state updated by the background monitor (zero Win32 syscalls on UI thread).
+#[inline]
+pub fn is_game_mode_active() -> bool {
+    GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
 fn game_mode_status(mode: GameMode) -> (bool, bool, &'static str) {
     match mode {
         GameMode::Off => (false, false, loc("Off", "Выключен")),

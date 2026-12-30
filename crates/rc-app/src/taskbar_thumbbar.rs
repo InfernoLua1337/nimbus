@@ -36,7 +36,8 @@ pub fn install(
         ITaskbarList3, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THUMBBUTTON, TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, GWLP_WNDPROC, HICON, IsWindow, RegisterWindowMessageW, SetWindowLongPtrW,
+        DestroyIcon, DispatchMessageW, GWLP_WNDPROC, HICON, IsWindow, MSG, PM_REMOVE,
+        PeekMessageW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
     };
 
     *CMD_CTX.lock() = Some((tx, wake_slot));
@@ -144,7 +145,15 @@ pub fn install(
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(250));
+                    // Pump any STA COM messages on this apartment thread before sleeping.
+                    unsafe {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
 

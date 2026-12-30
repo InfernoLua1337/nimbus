@@ -527,28 +527,35 @@ impl WaveMood {
             Self::Energetic => &[
                 "phonk", "drum", "dnb", "dubstep", "techno", "house", "edm", "trap", "hardstyle",
                 "hyperpop", "rock", "metal", "punk", "gym", "workout", "rave", "bass", "energy",
-                "electronic", "dance", "club", "fast", "bpm",
+                "electronic", "dance", "club", "fast", "bpm", "jersey", "hoodtrap", "detroit",
+                "new jazz", "hypertrap", "rage", "uptempo", "breakcore", "jungle", "electro",
+                "энерг", "бодр", "драйв", "танц", "клуб",
             ],
             Self::Aggressive => &[
                 "rage", "opium", "drill", "phonk", "hardstyle", "metal", "punk", "trap", "dnb",
                 "dubstep", "heavy", "bass", "distorted", "mosh", "banger", "aggressive", "angry",
                 "raw", "industrial", "gabber", "hardcore", "riddim", "tearout", "jumpstyle", "gym",
-                "workout", "рейдж", "фонк", "дрилл", "агресс", "хард", "метал", "драйв", "злой",
-                "жёстк", "жестк", "бас", "слэм", "мясо",
+                "workout", "dark trap", "supertrap", "hypertrap", "sigilkore", "glo", "detroit",
+                "hoodtrap", "evil", "808", "crash", "destroy", "рейдж", "фонк", "дрилл", "агресс",
+                "хард", "метал", "драйв", "злой", "жёстк", "жестк", "бас", "слэм", "мясо", "грязь",
             ],
             Self::Happy => &[
                 "happy", "pop", "disco", "funk", "groove", "summer", "vibe", "party", "upbeat",
                 "dance", "indie pop", "synthpop", "tropical", "good", "feel", "sunny", "bright",
+                "pluggnb", "melodic", "весел", "весё", "лето", "летн", "поп", "позитив", "вайб",
+                "туса",
             ],
             Self::Calm => &[
                 "ambient", "lofi", "lo-fi", "chill", "chillwave", "study", "sleep", "jazz",
                 "acoustic", "piano", "instrumental", "downtempo", "soft", "dream", "calm",
-                "focus", "meditation", "soul",
+                "focus", "meditation", "soul", "cloud", "ethereal", "relax", "спокойн", "чилл",
+                "чиллаут", "ночь", "атмосфер", "мягк",
             ],
             Self::Sad => &[
                 "sad", "melanchol", "emo", "slow", "doomer", "dark", "depress", "lonely", "rain",
                 "night", "blues", "ballad", "post-punk", "postpunk", "cry", "heartbreak", "slowed",
-                "reverb", "miss",
+                "reverb", "miss", "pain", "broken", "tears", "грустн", "тоск", "депресс", "боль",
+                "одинок", "меланхол", "постпанк", "эмо", "дождь",
             ],
         }
     }
@@ -557,9 +564,23 @@ impl WaveMood {
         match self {
             Self::Aggressive | Self::Energetic => &[
                 "slowed", "reverb", "lofi", "lo-fi", "ambient", "chill", "acoustic", "piano",
-                "sleep", "study", "calm", "ballad", "sad", "спокойн", "грустн", "медляк",
+                "sleep", "study", "calm", "ballad", "sad", "meditation", "downtempo", "спокойн",
+                "грустн", "медляк", "чилл", "колыбельн",
             ],
-            Self::Any | Self::Happy | Self::Calm | Self::Sad => &[],
+            Self::Calm => &[
+                "rage", "hardstyle", "gabber", "hardcore", "metal", "deathcore", "dubstep",
+                "riddim", "tearout", "mosh", "aggressive", "screamo", "phonk", "drill", "rave",
+                "агресс", "мясо", "слэм", "жёстк", "жестк",
+            ],
+            Self::Sad => &[
+                "party", "happy", "summer", "disco", "tropical", "rave", "gym", "workout",
+                "hardstyle", "jumpstyle", "весел", "весё", "туса", "праздник",
+            ],
+            Self::Happy => &[
+                "depress", "doomer", "sad", "cry", "deathcore", "black metal", "funeral",
+                "грустн", "депресс", "тоск", "боль",
+            ],
+            Self::Any => &[],
         }
     }
 }

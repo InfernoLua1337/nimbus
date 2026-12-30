@@ -8,7 +8,7 @@ use crate::views::{
 };
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, Corners, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, RenderImage, SharedString, div, linear_color_stop, linear_gradient, point,
+    MouseMoveEvent, SharedString, div, linear_color_stop, linear_gradient, point,
     prelude::*, px, quad,
 };
 use parking_lot::Mutex;
@@ -19,12 +19,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-
-struct CachedRenderCover {
-    raw_ptr: usize,
-    image: Arc<RenderImage>,
-}
+use std::time::Instant;
 
 struct AmbientCanvasState {
     hovered: bool,
@@ -35,15 +30,10 @@ struct AmbientCanvasState {
     target_sheen_y: f32,
     ken_phase: f32,
     breath_env: f32,
-    cached_game_fs: bool,
-    last_fs_check: Instant,
-    prev_cover: Option<CachedRenderCover>,
-    cur_cover: Option<CachedRenderCover>,
 }
 
 impl Default for AmbientCanvasState {
     fn default() -> Self {
-        let now = Instant::now();
         Self {
             hovered: false,
             hover_alpha: 0.0,
@@ -53,32 +43,8 @@ impl Default for AmbientCanvasState {
             target_sheen_y: 0.0,
             ken_phase: 0.0,
             breath_env: 0.0,
-            cached_game_fs: false,
-            last_fs_check: now - Duration::from_secs(10),
-            prev_cover: None,
-            cur_cover: None,
         }
     }
-}
-
-fn resolve_render_image(
-    slot: &mut Option<CachedRenderCover>,
-    src: Option<&Arc<gpui::Image>>,
-    svg_renderer: &gpui::SvgRenderer,
-) -> Option<Arc<RenderImage>> {
-    let img_arc = src?;
-    let ptr = Arc::as_ptr(img_arc) as usize;
-    if let Some(c) = slot.as_ref()
-        && c.raw_ptr == ptr
-    {
-        return Some(Arc::clone(&c.image));
-    }
-    let decoded = img_arc.to_image_data(svg_renderer.clone()).ok()?;
-    *slot = Some(CachedRenderCover {
-        raw_ptr: ptr,
-        image: Arc::clone(&decoded),
-    });
-    Some(decoded)
 }
 
 /// Paints exact top-left and top-right rounded-corner spandrel masks (quarter-circle arc of `r`).
@@ -134,14 +100,7 @@ fn is_game_mode_paused(mode: GameMode) -> bool {
     match mode {
         GameMode::AlwaysOn => true,
         GameMode::Off => false,
-        GameMode::AutoFullscreen => {
-            let mut st = ambient_store().lock();
-            if st.last_fs_check.elapsed() >= Duration::from_secs(1) {
-                st.cached_game_fs = rc_ui_core::win_sys::is_fullscreen_game_active();
-                st.last_fs_check = Instant::now();
-            }
-            st.cached_game_fs
-        }
+        GameMode::AutoFullscreen => crate::views::settings::is_game_mode_active(),
     }
 }
 
@@ -206,14 +165,9 @@ pub fn render_karaoke_ambient_cover(
 
     let fade_t = app.cover_fade_t.clamp(0.0, 1.0);
     let eased_fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
-    let svg_renderer = cx.svg_renderer();
-    let (prev_render, cur_render) = {
-        let mut st = karaoke_ambient_store().lock();
-        let pr = resolve_render_image(&mut st.prev_cover, app.cover_prev_image.as_ref(), &svg_renderer);
-        let cr = resolve_render_image(&mut st.cur_cover, app.cover_cur_image.as_ref(), &svg_renderer);
-        (pr, cr)
-    };
-    let has_cover = cur_render.is_some() || (eased_fade < 0.995 && prev_render.is_some());
+    let prev_src = app.cover_prev_image.clone();
+    let cur_src = app.cover_cur_image.clone();
+    let has_cover = cur_src.is_some() || (eased_fade < 0.995 && prev_src.is_some());
 
     if !ambient_on || !has_cover {
         return artwork_crossfade_box(
@@ -265,8 +219,8 @@ pub fn render_karaoke_ambient_cover(
     let ab_probe = Rc::clone(&art_bounds);
     let ab_move = Rc::clone(&art_bounds);
 
-    let prev_for_paint = prev_render.clone();
-    let cur_for_paint = cur_render.clone();
+    let prev_for_paint = prev_src.clone();
+    let cur_for_paint = cur_src.clone();
     let mut wrapper = div()
         .id("karaoke_ambient_cover")
         .relative()
@@ -305,7 +259,7 @@ pub fn render_karaoke_ambient_cover(
             div().absolute().inset_0().child(
                 gpui::canvas(
                     move |_, _, _| (),
-                    move |bounds, (), window, _| {
+                    move |bounds, (), window, cx| {
                         let ox = f32::from(bounds.origin.x);
                         let oy = f32::from(bounds.origin.y);
                         let bw = f32::from(bounds.size.width).max(1.0);
@@ -322,27 +276,37 @@ pub fn render_karaoke_ambient_cover(
                                 clip_radius_px: radius_px * sf,
                             },
                         );
+                        let old_render = if eased_fade < 0.995 {
+                            prev_for_paint
+                                .as_ref()
+                                .and_then(|img| Arc::clone(img).use_render_image(window, cx))
+                        } else {
+                            None
+                        };
+                        let new_render = if eased_fade >= 0.995 {
+                            cur_for_paint
+                                .as_ref()
+                                .and_then(|img| Arc::clone(img).use_render_image(window, cx))
+                        } else {
+                            None
+                        };
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            if eased_fade < 0.995
-                                && let Some(ref old_img) = prev_for_paint
-                            {
+                            if let Some(old_img) = old_render {
                                 let _ = window.paint_image(
                                     bounds,
                                     bounds,
                                     corners,
-                                    Arc::clone(old_img),
+                                    old_img,
                                     0,
                                     false,
                                 );
                             }
-                            if eased_fade >= 0.995
-                                && let Some(ref new_img) = cur_for_paint
-                            {
+                            if let Some(new_img) = new_render {
                                 let _ = window.paint_image(
                                     bounds,
                                     bounds,
                                     corners,
-                                    Arc::clone(new_img),
+                                    new_img,
                                     0,
                                     false,
                                 );
@@ -354,22 +318,26 @@ pub fn render_karaoke_ambient_cover(
             ),
         );
     if eased_fade < 0.995
-        && let Some(ref new_img) = cur_render
+        && let Some(ref new_img) = cur_src
     {
         let new_for_fade = Arc::clone(new_img);
         wrapper = wrapper.child(
             div().absolute().inset_0().opacity(eased_fade).child(
                 gpui::canvas(
                     move |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        let _ = window.paint_image(
-                            bounds,
-                            bounds,
-                            corners,
-                            Arc::clone(&new_for_fade),
-                            0,
-                            false,
-                        );
+                    move |bounds, (), window, cx| {
+                        if let Some(render_img) =
+                            Arc::clone(&new_for_fade).use_render_image(window, cx)
+                        {
+                            let _ = window.paint_image(
+                                bounds,
+                                bounds,
+                                corners,
+                                render_img,
+                                0,
+                                false,
+                            );
+                        }
                     },
                 )
                 .size_full(),
@@ -720,6 +688,7 @@ pub fn render_window_controls_only(
                     cx.notify();
                 } else {
                     window.start_window_move();
+                    rc_ui_core::win_sys::start_window_drag(NimbusGpuiApp::window_hwnd(window));
                 }
             }),
         )
@@ -1538,6 +1507,7 @@ pub fn render_topbar(
                     cx.notify();
                 } else {
                     window.start_window_move();
+                    rc_ui_core::win_sys::start_window_drag(NimbusGpuiApp::window_hwnd(window));
                 }
             }),
         )
@@ -2165,14 +2135,9 @@ pub fn render_now_playing_panel(
 
             let fade_t = app.cover_fade_t.clamp(0.0, 1.0);
             let eased_fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
-            let svg_renderer = cx.svg_renderer();
-            let (prev_render, cur_render) = {
-                let mut st = ambient_store().lock();
-                let pr = resolve_render_image(&mut st.prev_cover, app.cover_prev_image.as_ref(), &svg_renderer);
-                let cr = resolve_render_image(&mut st.cur_cover, app.cover_cur_image.as_ref(), &svg_renderer);
-                (pr, cr)
-            };
-            let has_cover = cur_render.is_some() || (eased_fade < 0.995 && prev_render.is_some());
+            let prev_src = app.cover_prev_image.clone();
+            let cur_src = app.cover_cur_image.clone();
+            let has_cover = cur_src.is_some() || (eased_fade < 0.995 && prev_src.is_some());
             let karaoke_is_open = app.karaoke_mode || app.karaoke_anim > 0.004;
 
             // Exact perceived surface color of the translucent panel for a zero-seam vertical dissolve
@@ -2289,13 +2254,13 @@ pub fn render_now_playing_panel(
             // + live GPU subpixel UV transform registered for the exact snapped bounds in device pixels.
             if has_cover {
                 let paint_fade = eased_fade;
-                let prev_for_paint = prev_render.clone();
-                let cur_for_paint = cur_render.clone();
+                let prev_for_paint = prev_src.clone();
+                let cur_for_paint = cur_src.clone();
                 hero_layer = hero_layer.child(
                     div().absolute().inset_0().child(
                         gpui::canvas(
                             move |_, _, _| (),
-                            move |bounds, (), window, _| {
+                            move |bounds, (), window, cx| {
                                 let ox = f32::from(bounds.origin.x);
                                 let oy = f32::from(bounds.origin.y);
                                 let bw = f32::from(bounds.size.width).max(1.0);
@@ -2323,27 +2288,38 @@ pub fn render_now_playing_panel(
                                     );
                                 }
 
+                                let old_render = if paint_fade < 0.995 {
+                                    prev_for_paint
+                                        .as_ref()
+                                        .and_then(|img| Arc::clone(img).use_render_image(window, cx))
+                                } else {
+                                    None
+                                };
+                                let new_render = if paint_fade >= 0.995 {
+                                    cur_for_paint
+                                        .as_ref()
+                                        .and_then(|img| Arc::clone(img).use_render_image(window, cx))
+                                } else {
+                                    None
+                                };
+
                                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                    if paint_fade < 0.995
-                                        && let Some(ref old_img) = prev_for_paint
-                                    {
+                                    if let Some(old_img) = old_render {
                                         let _ = window.paint_image(
                                             bounds,
                                             bounds,
                                             top_corners,
-                                            Arc::clone(old_img),
+                                            old_img,
                                             0,
                                             false,
                                         );
                                     }
-                                    if paint_fade >= 0.995
-                                        && let Some(ref new_img) = cur_for_paint
-                                    {
+                                    if let Some(new_img) = new_render {
                                         let _ = window.paint_image(
                                             bounds,
                                             bounds,
                                             top_corners,
-                                            Arc::clone(new_img),
+                                            new_img,
                                             0,
                                             false,
                                         );
@@ -2359,22 +2335,26 @@ pub fn render_now_playing_panel(
                 );
                 // If crossfading a new track cover, softly blend via GPU element opacity layer
                 if eased_fade < 0.995
-                    && let Some(ref new_img) = cur_render
+                    && let Some(ref new_img) = cur_src
                 {
                     let new_for_fade = Arc::clone(new_img);
                     hero_layer = hero_layer.child(
                         div().absolute().inset_0().opacity(eased_fade).child(
                             gpui::canvas(
                                 move |_, _, _| (),
-                                move |bounds, (), window, _| {
-                                    let _ = window.paint_image(
-                                        bounds,
-                                        bounds,
-                                        top_corners,
-                                        Arc::clone(&new_for_fade),
-                                        0,
-                                        false,
-                                    );
+                                move |bounds, (), window, cx| {
+                                    if let Some(render_img) =
+                                        Arc::clone(&new_for_fade).use_render_image(window, cx)
+                                    {
+                                        let _ = window.paint_image(
+                                            bounds,
+                                            bounds,
+                                            top_corners,
+                                            render_img,
+                                            0,
+                                            false,
+                                        );
+                                    }
                                 },
                             )
                             .size_full(),

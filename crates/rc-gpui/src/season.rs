@@ -1,9 +1,19 @@
 use crate::theme::{GpuiPalette, rgba_u8};
 use chrono::Datelike;
-use gpui::{AnyElement, Bounds, Corners, PathBuilder, canvas, div, fill, point, prelude::*, px, size};
+use gpui::{AnyElement, Bounds, Corners, Path, PathBuilder, Rgba, canvas, div, fill, point, prelude::*, px, size};
 use rc_ui_core::i18n::loc;
+use std::cell::RefCell;
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
+
+struct CachedPinePaths {
+    key: (i32, i32, i32, u32, bool),
+    paths: [Option<Path>; 6],
+}
+
+thread_local! {
+    static PINE_PATH_CACHE: RefCell<Option<CachedPinePaths>> = const { RefCell::new(None) };
+}
 
 /// Storage key used in SQLite settings alongside other UI preferences.
 pub const SEASON_MODE_STORAGE_KEY: &str = "season_mode_v1";
@@ -462,9 +472,13 @@ fn render_winter_pine_branch(time_s: f32, is_light: bool) -> AnyElement {
                         return;
                     }
 
+                    // Quantize slow breeze sway to 24 Hz so 144-240 FPS frames reuse cached
+                    // stroked paths instead of re-tessellating ~500 pine needles every 4 ms.
+                    let sway_bucket = (time_s * 24.0).floor() as u32;
+                    let sway_t = sway_bucket as f32 / 24.0;
                     let mid_x = w * 0.5;
                     let clasp_x = mid_x;
-                    let clasp_y = 20.0_f32 + (time_s * 0.95).sin() * 1.4;
+                    let clasp_y = 20.0_f32 + (sway_t * 0.95).sin() * 1.4;
                     let swag_depth = (w * 0.048).clamp(36.0, 56.0);
 
                     // Dynamic graceful breeze sway (kept smooth & lively per user feedback!)
@@ -483,9 +497,9 @@ fn render_winter_pine_branch(time_s: f32, is_light: bool) -> AnyElement {
                         let (mut bx, mut by) = cubic_bezier(p0, p1, p2, p3, t);
                         let env = (t * std::f32::consts::PI).sin();
                         let phase = if side < 0.0 { 0.0 } else { 1.35 };
-                        let sway_y = (time_s * 1.35 + t * 2.4 + phase).sin() * (5.2 * env)
-                            + (time_s * 0.78 + phase).sin() * (2.0 * env);
-                        let sway_x = (time_s * 0.95 + t * 1.8 + phase).sin() * (2.8 * env);
+                        let sway_y = (sway_t * 1.35 + t * 2.4 + phase).sin() * (5.2 * env)
+                            + (sway_t * 0.78 + phase).sin() * (2.0 * env);
+                        let sway_x = (sway_t * 0.95 + t * 1.8 + phase).sin() * (2.8 * env);
                         bx += sway_x;
                         by += sway_y;
                         (ox + bx, oy + by)
@@ -509,15 +523,33 @@ fn render_winter_pine_branch(time_s: f32, is_light: bool) -> AnyElement {
                         let p2 = (edge_x - side * 28.0, 66.0);
                         let p3 = (edge_x - side * 14.0, 88.0);
                         let (mut bx, mut by) = cubic_bezier(p0, p1, p2, p3, t);
-                        bx += (time_s * 1.18 + if side < 0.0 { 0.6 } else { 2.0 }).sin() * (4.0 * t);
-                        by += (time_s * 1.65 + t).cos() * (1.2 * t);
+                        bx += (sway_t * 1.18 + if side < 0.0 { 0.6 } else { 2.0 }).sin() * (4.0 * t);
+                        by += (sway_t * 1.65 + t).cos() * (1.2 * t);
                         (ox + bx, oy + by)
                     };
 
-                    // Soft dark volume backing behind greenery so the garland silhouette feels lush & 3D
-                    let mut shadow_pb = PathBuilder::stroke(px(24.0));
-                    let mut deep_pb = PathBuilder::stroke(px(1.55));
-                    let mut mid_pb = PathBuilder::stroke(px(1.15));
+                    let cache_key = (
+                        ox.round() as i32,
+                        oy.round() as i32,
+                        w.round() as i32,
+                        sway_bucket,
+                        is_light,
+                    );
+                    let cached_paths: Option<[Option<Path>; 6]> =
+                        PINE_PATH_CACHE.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .filter(|c| c.key == cache_key)
+                                .map(|c| c.paths.clone())
+                        });
+
+                    let paths_to_paint = if let Some(hit) = cached_paths {
+                        hit
+                    } else {
+                        // Soft dark volume backing behind greenery so the garland silhouette feels lush & 3D
+                        let mut shadow_pb = PathBuilder::stroke(px(24.0));
+                        let mut deep_pb = PathBuilder::stroke(px(1.55));
+                        let mut mid_pb = PathBuilder::stroke(px(1.15));
                     let mut bright_pb = PathBuilder::stroke(px(0.95));
                     let mut frost_pb = PathBuilder::stroke(px(0.75));
                     let mut bark_pb = PathBuilder::stroke(px(2.8));
@@ -634,23 +666,35 @@ fn render_winter_pine_branch(time_s: f32, is_light: bool) -> AnyElement {
                         );
                     }
 
-                    if let Ok(p) = shadow_pb.build() {
-                        window.paint_path(p, shadow_col);
-                    }
-                    if let Ok(p) = deep_pb.build() {
-                        window.paint_path(p, needle_deep);
-                    }
-                    if let Ok(p) = mid_pb.build() {
-                        window.paint_path(p, needle_mid);
-                    }
-                    if let Ok(p) = bright_pb.build() {
-                        window.paint_path(p, needle_bright);
-                    }
-                    if let Ok(p) = bark_pb.build() {
-                        window.paint_path(p, bark_col);
-                    }
-                    if let Ok(p) = frost_pb.build() {
-                        window.paint_path(p, needle_frost);
+                    let built: [Option<Path>; 6] = [
+                        shadow_pb.build().ok(),
+                        deep_pb.build().ok(),
+                        mid_pb.build().ok(),
+                        bright_pb.build().ok(),
+                        bark_pb.build().ok(),
+                        frost_pb.build().ok(),
+                    ];
+                    PINE_PATH_CACHE.with(|cell| {
+                        *cell.borrow_mut() = Some(CachedPinePaths {
+                            key: cache_key,
+                            paths: built.clone(),
+                        });
+                    });
+                    built
+                    };
+
+                    let palette: [Rgba; 6] = [
+                        shadow_col,
+                        needle_deep,
+                        needle_mid,
+                        needle_bright,
+                        bark_col,
+                        needle_frost,
+                    ];
+                    for (path_opt, col) in paths_to_paint.into_iter().zip(palette) {
+                        if let Some(p) = path_opt {
+                            window.paint_path(p, col);
+                        }
                     }
 
                     // Delicate frost dusting scattered softly over upper pine crests

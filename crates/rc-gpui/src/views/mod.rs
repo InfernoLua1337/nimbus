@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +68,10 @@ pub fn set_hover_state(key: u64, hovered: bool) {
         }
     } else if hovered {
         if map.len() > 512 {
-            map.retain(|_, v| (v.raw - v.target).abs() > 0.002 || v.target > 0.5);
+            map.retain(|_, v| {
+                ((v.raw - v.target).abs() > 0.002 && now.duration_since(v.last) < Duration::from_secs(2))
+                    || (v.target > 0.5 && now.duration_since(v.last) < Duration::from_secs(5))
+            });
         }
         map.insert(
             key,
@@ -121,9 +124,25 @@ pub fn hover_progress(key: u64, duration_ms: f32, animated: bool) -> f32 {
 
 /// Returns `true` while any button hover interpolation is actively moving.
 /// Hook this into `high_hz` in `app.rs` so hovers animate at full refresh rate even when paused.
+/// Ignores orphaned entries whose elements were unmounted/scrolled off-screen (>450 ms stale).
 pub fn has_active_hover_animations() -> bool {
-    let map = hover_store().lock();
-    map.values().any(|e| (e.raw - e.target).abs() > 0.002)
+    let now = Instant::now();
+    let mut map = hover_store().lock();
+    let mut active = false;
+    map.retain(|_, e| {
+        let moving = (e.raw - e.target).abs() > 0.002;
+        if !moving {
+            return e.target > 0.5 && now.duration_since(e.last) < Duration::from_secs(5);
+        }
+        if now.duration_since(e.last) < Duration::from_millis(450) {
+            active = true;
+            true
+        } else {
+            // Unmounted/scrolled-away hover entry: drop so it never latches high_hz forever.
+            false
+        }
+    });
+    active
 }
 
 /// Immediately clears all tracked hover states so buttons never stay visually stuck
@@ -192,8 +211,7 @@ pub fn has_active_press_animations() -> bool {
 #[derive(Clone, Copy, Debug)]
 struct TabAnimEntry {
     last_value: u64,
-    progress: f32,
-    last_tick: Instant,
+    started: Option<Instant>,
 }
 
 fn tab_anim_store() -> &'static Mutex<HashMap<&'static str, TabAnimEntry>> {
@@ -201,40 +219,52 @@ fn tab_anim_store() -> &'static Mutex<HashMap<&'static str, TabAnimEntry>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const TAB_ANIM_DURATION_S: f32 = 0.24;
+
 /// Smoothly animates content entrance (`0.0 -> 1.0`, ease-out quint) whenever `current_value` changes.
 /// Ideal for Library sub-tabs, Search tabs, Artist/Profile tabs, and artist profile switches.
+/// Driven by wall-clock `started: Instant` so leaving a page mid-transition never latches `high_hz`.
 pub fn tab_transition_progress(key: &'static str, current_value: u64, animated: bool) -> f32 {
     let now = Instant::now();
     let mut map = tab_anim_store().lock();
     let entry = map.entry(key).or_insert(TabAnimEntry {
         last_value: current_value,
-        progress: if animated { 0.0 } else { 1.0 },
-        last_tick: now,
+        started: animated.then_some(now),
     });
     if entry.last_value != current_value {
         entry.last_value = current_value;
-        entry.progress = if animated { 0.0 } else { 1.0 };
-        entry.last_tick = now;
+        entry.started = animated.then_some(now);
     } else if !animated {
-        entry.progress = 1.0;
-        entry.last_tick = now;
-    } else if entry.progress < 1.0 {
-        let dt = now
-            .duration_since(entry.last_tick)
-            .as_secs_f32()
-            .clamp(0.0, 0.04);
-        entry.last_tick = now;
-        entry.progress = (entry.progress + dt / 0.24).min(1.0);
-    } else {
-        entry.last_tick = now;
+        entry.started = None;
     }
-    let inv = 1.0 - entry.progress.clamp(0.0, 1.0);
+    let raw = match entry.started {
+        Some(started) => {
+            let p = (now.duration_since(started).as_secs_f32() / TAB_ANIM_DURATION_S).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                entry.started = None;
+            }
+            p
+        }
+        None => 1.0,
+    };
+    let inv = 1.0 - raw;
     1.0 - inv * inv * inv * inv * inv
 }
 
 pub fn has_active_tab_transitions() -> bool {
-    let map = tab_anim_store().lock();
-    map.values().any(|e| e.progress < 0.998)
+    let now = Instant::now();
+    let mut map = tab_anim_store().lock();
+    let mut active = false;
+    for entry in map.values_mut() {
+        if let Some(started) = entry.started {
+            if now.duration_since(started).as_secs_f32() < TAB_ANIM_DURATION_S + 0.01 {
+                active = true;
+            } else {
+                entry.started = None;
+            }
+        }
+    }
+    active
 }
 
 #[inline]
@@ -2235,10 +2265,11 @@ pub fn borderless_track_tile(
         .or_else(|| track.best_artwork_url())
         .unwrap_or_default();
     let art = app.images.get_or_load(&art_url);
-    let hover_url = art_url.clone();
-    let liked = app.hub.liked_ids.contains(&track.id);
-    let tr_like = track.clone();
-    let tr_ctx = track.clone();
+    let track_id = track.id;
+    let liked = app.hub.liked_ids.contains(&track_id);
+    let q_hov = Arc::clone(&queue);
+    let q_ctx = Arc::clone(&queue);
+    let q_like = Arc::clone(&queue);
     let artist_id = track.user.id;
     let transp = rgba_u8(0, 0, 0, 0);
     let play_fg = if pal.is_light {
@@ -2313,7 +2344,13 @@ pub fn borderless_track_tile(
                 AnimKind::PageSwitch,
             );
             if *hovered {
-                this.set_hovered_cover_url(&hover_url);
+                let tr = q_hov
+                    .get(idx)
+                    .filter(|t| t.id == track_id)
+                    .or_else(|| q_hov.iter().find(|t| t.id == track_id));
+                if let Some(u) = tr.and_then(|t| t.small_artwork_url().or_else(|| t.best_artwork_url())) {
+                    this.set_hovered_cover_url(&u);
+                }
             } else {
                 this.clear_hovered_cover();
             }
@@ -2323,14 +2360,26 @@ pub fn borderless_track_tile(
             if is_playing_track {
                 this.player_toggle_play_pause();
             } else {
-                this.player_play_queue((*queue).clone(), idx);
+                let play_idx = queue
+                    .get(idx)
+                    .filter(|t| t.id == track_id)
+                    .map(|_| idx)
+                    .or_else(|| queue.iter().position(|t| t.id == track_id))
+                    .unwrap_or(0);
+                this.player_play_queue((*queue).clone(), play_idx);
             }
             cx.notify();
         }))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                this.open_track_context_menu(tr_ctx.clone(), ev.position);
+                if let Some(tr) = q_ctx
+                    .get(idx)
+                    .filter(|t| t.id == track_id)
+                    .or_else(|| q_ctx.iter().find(|t| t.id == track_id))
+                {
+                    this.open_track_context_menu(tr.clone(), ev.position);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -2493,7 +2542,13 @@ pub fn borderless_track_tile(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.trigger_like(&tr_like);
+                    if let Some(tr) = q_like
+                        .get(idx)
+                        .filter(|t| t.id == track_id)
+                        .or_else(|| q_like.iter().find(|t| t.id == track_id))
+                    {
+                        this.trigger_like(tr);
+                    }
                     cx.notify();
                 })),
             ),
@@ -2512,14 +2567,37 @@ pub fn borderless_playlist_tile(
     pal: &GpuiPalette,
     cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
+    borderless_playlist_tile_arc(
+        app,
+        id_prefix,
+        idx,
+        Arc::new(pl.clone()),
+        subtitle,
+        tile_w,
+        pal,
+        cx,
+    )
+}
+
+/// Zero-extra-clone variant when the caller already owns an `Arc<Playlist>`.
+pub fn borderless_playlist_tile_arc(
+    app: &mut NimbusGpuiApp,
+    id_prefix: &'static str,
+    idx: usize,
+    pl: Arc<Playlist>,
+    subtitle: String,
+    tile_w: f32,
+    pal: &GpuiPalette,
+    cx: &mut Context<NimbusGpuiApp>,
+) -> AnyElement {
     let art_url = pl
         .small_artwork_url()
         .or_else(|| pl.best_artwork_url())
         .unwrap_or_default();
     let art = app.images.get_or_load(&art_url);
     let hover_url = art_url.clone();
-    let pl_click = pl.clone();
-    let pl_ctx = pl.clone();
+    let pl_click = Arc::clone(&pl);
+    let pl_ctx = Arc::clone(&pl);
     let is_album = pl.is_album_or_release();
     let kind_badge = if is_album {
         Some(loc(pl.release_kind_en(), pl.release_kind_ru()))
@@ -2607,7 +2685,7 @@ pub fn borderless_playlist_tile(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                this.open_playlist_context_menu(pl_ctx.clone(), ev.position);
+                this.open_playlist_context_menu((*pl_ctx).clone(), ev.position);
                 cx.notify();
             }),
         )

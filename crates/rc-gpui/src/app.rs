@@ -13,7 +13,7 @@ use crate::views::{
 };
 use chrono::Timelike;
 use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rc_audio::{AudioEngine, PlaybackSnapshot};
 use rc_core::{TrackLyrics, WaveFilter};
 use rc_ui_core::anim::{AnimKind, AnimSlot, FramePacing, FrameScheduleInput, TransitionManager, compute_frame_pacing};
@@ -25,7 +25,7 @@ use rc_ui_core::theme::{UiMode, UiThemeState};
 use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, wake_ui};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,7 @@ fn game_mode_to_u8(mode: GameMode) -> u8 {
 
 fn spawn_game_mode_monitor(
     mode_atomic: Arc<AtomicU8>,
+    mode_wake: Arc<(Mutex<u8>, Condvar)>,
     active_atomic: Arc<AtomicBool>,
     audio: Arc<AudioEngine>,
     wake_slot: UiWakeSlot,
@@ -59,7 +60,8 @@ fn spawn_game_mode_monitor(
         .spawn(move || {
             let mut last = active_atomic.load(Ordering::Acquire);
             loop {
-                let active = match mode_atomic.load(Ordering::Acquire) {
+                let mode = mode_atomic.load(Ordering::Acquire);
+                let active = match mode {
                     2 => true,
                     1 => rc_ui_core::win_sys::is_fullscreen_game_active(),
                     _ => false,
@@ -71,22 +73,36 @@ fn spawn_game_mode_monitor(
                     crate::views::settings::set_game_mode_active(active);
                     wake_ui(&wake_slot);
                 }
-                std::thread::sleep(Duration::from_millis(1750));
+                let mut g = mode_wake.0.lock();
+                if *g == mode {
+                    if mode == 1 {
+                        // AutoFullscreen: poll every 1750 ms (wakes immediately if setting changes)
+                        mode_wake.1.wait_for(&mut g, Duration::from_millis(1750));
+                    } else {
+                        // Off or AlwaysOn: park indefinitely (0 wakeups/s until setting changes)
+                        mode_wake.1.wait(&mut g);
+                    }
+                }
             }
         });
 }
 
 #[cfg(target_os = "windows")]
+const WM_HOTKEY_SYNC: u32 = 0x8000 + 1; // WM_APP + 1
+
+#[cfg(target_os = "windows")]
 fn spawn_global_like_hotkey_thread(
     enabled_atomic: Arc<AtomicBool>,
+    thread_id_atomic: Arc<AtomicU32>,
     pending_count: Arc<AtomicU64>,
     wake_slot: UiWakeSlot,
 ) {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY,
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_HOTKEY,
     };
     const HOTKEY_ID: i32 = 0x4E49; // "NI"
     const VK_L: u32 = b'L' as u32;
@@ -94,6 +110,12 @@ fn spawn_global_like_hotkey_thread(
     let _ = std::thread::Builder::new()
         .name("nimbus-hotkey-like".into())
         .spawn(move || {
+            // Force message queue creation before publishing thread ID so PostThreadMessageW never fails.
+            let mut init_msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                PeekMessageW(&mut init_msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                thread_id_atomic.store(GetCurrentThreadId(), Ordering::Release);
+            }
             let mut registered = false;
             loop {
                 let want = enabled_atomic.load(Ordering::Acquire);
@@ -116,20 +138,23 @@ fn spawn_global_like_hotkey_thread(
                     registered = false;
                 }
 
-                if registered {
-                    unsafe {
-                        let mut msg: MSG = std::mem::zeroed();
-                        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                            if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
-                                pending_count.fetch_add(1, Ordering::AcqRel);
-                                wake_ui(&wake_slot);
-                                wake_island_thread();
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(60));
-                } else {
-                    std::thread::sleep(Duration::from_millis(250));
+                // Kernel-blocked GetMessageW: 0% idle CPU, wakes instantly on WM_HOTKEY or WM_HOTKEY_SYNC.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+                if ret <= 0 {
+                    break;
+                }
+                if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
+                    pending_count.fetch_add(1, Ordering::AcqRel);
+                    wake_ui(&wake_slot);
+                    wake_island_thread();
+                } else if msg.message == WM_HOTKEY_SYNC {
+                    // Loop back to sync RegisterHotKey / UnregisterHotKey.
+                }
+            }
+            if registered {
+                unsafe {
+                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
                 }
             }
         });
@@ -138,6 +163,7 @@ fn spawn_global_like_hotkey_thread(
 #[cfg(not(target_os = "windows"))]
 fn spawn_global_like_hotkey_thread(
     _enabled_atomic: Arc<AtomicBool>,
+    _thread_id_atomic: Arc<AtomicU32>,
     _pending_count: Arc<AtomicU64>,
     _wake_slot: UiWakeSlot,
 ) {
@@ -164,10 +190,6 @@ pub struct CachedStatsArtist {
 
 static SC_STATS_NEEDS_RELOAD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn sc_stats_dirty() -> bool {
-    SC_STATS_NEEDS_RELOAD.load(std::sync::atomic::Ordering::Acquire)
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct CachedStatsSummary {
@@ -365,9 +387,12 @@ pub struct NimbusGpuiApp {
     island_cover_attempted: (u64, String),
     pub game_mode_active: bool,
     game_mode_setting_atomic: Arc<AtomicU8>,
+    game_mode_wake: Arc<(Mutex<u8>, Condvar)>,
     game_mode_active_atomic: Arc<AtomicBool>,
     hotkey_like_enabled_atomic: Arc<AtomicBool>,
+    hotkey_like_thread_id: Arc<AtomicU32>,
     hotkey_like_pending: Arc<AtomicU64>,
+    last_mouse_notify: Instant,
     last_toast_seq: u64,
     last_island_update_ver: Option<String>,
     last_auto_track_id: u64,
@@ -570,7 +595,9 @@ impl NimbusGpuiApp {
         }
 
         // Background Game Mode auto-detector & Global Like Hotkey (Ctrl+Alt+L)
-        let game_mode_setting_atomic = Arc::new(AtomicU8::new(game_mode_to_u8(hub.prefs.game_mode)));
+        let initial_gm_u8 = game_mode_to_u8(hub.prefs.game_mode);
+        let game_mode_setting_atomic = Arc::new(AtomicU8::new(initial_gm_u8));
+        let game_mode_wake = Arc::new((Mutex::new(initial_gm_u8), Condvar::new()));
         let initial_gm_active = match hub.prefs.game_mode {
             GameMode::AlwaysOn => true,
             GameMode::AutoFullscreen => rc_ui_core::win_sys::is_fullscreen_game_active(),
@@ -583,14 +610,17 @@ impl NimbusGpuiApp {
         let main_wake_slot = wake_for_threads.clone();
         spawn_game_mode_monitor(
             Arc::clone(&game_mode_setting_atomic),
+            Arc::clone(&game_mode_wake),
             Arc::clone(&game_mode_active_atomic),
             Arc::clone(&audio),
             main_wake_slot.clone(),
         );
         let hotkey_like_enabled_atomic = Arc::new(AtomicBool::new(hub.prefs.hotkey_like_enabled));
+        let hotkey_like_thread_id = Arc::new(AtomicU32::new(0));
         let hotkey_like_pending = Arc::new(AtomicU64::new(0));
         spawn_global_like_hotkey_thread(
             Arc::clone(&hotkey_like_enabled_atomic),
+            Arc::clone(&hotkey_like_thread_id),
             Arc::clone(&hotkey_like_pending),
             main_wake_slot,
         );
@@ -731,9 +761,12 @@ impl NimbusGpuiApp {
             island_cover_attempted: (0, String::new()),
             game_mode_active: initial_gm_active,
             game_mode_setting_atomic,
+            game_mode_wake,
             game_mode_active_atomic,
             hotkey_like_enabled_atomic,
+            hotkey_like_thread_id,
             hotkey_like_pending,
+            last_mouse_notify: Instant::now() - Duration::from_secs(1),
             last_toast_seq: 0,
             last_island_update_ver: None,
             last_auto_track_id: 0,
@@ -2595,13 +2628,35 @@ impl NimbusGpuiApp {
     }
 
     fn sync_background_flags(&mut self) {
-        self.hotkey_like_enabled_atomic
-            .store(self.hub.prefs.hotkey_like_enabled, Ordering::Release);
+        let prev_hk = self
+            .hotkey_like_enabled_atomic
+            .swap(self.hub.prefs.hotkey_like_enabled, Ordering::AcqRel);
+        if prev_hk != self.hub.prefs.hotkey_like_enabled {
+            #[cfg(target_os = "windows")]
+            {
+                let tid = self.hotkey_like_thread_id.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            tid,
+                            WM_HOTKEY_SYNC,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
         let desired_gm_u8 = game_mode_to_u8(self.hub.prefs.game_mode);
         let prev_gm_u8 = self
             .game_mode_setting_atomic
             .swap(desired_gm_u8, Ordering::AcqRel);
         if prev_gm_u8 != desired_gm_u8 {
+            {
+                let mut g = self.game_mode_wake.0.lock();
+                *g = desired_gm_u8;
+                self.game_mode_wake.1.notify_one();
+            }
             let immediate = match self.hub.prefs.game_mode {
                 GameMode::AlwaysOn => true,
                 GameMode::Off => false,
@@ -3359,12 +3414,30 @@ impl NimbusGpuiApp {
         }
     }
 
+    /// Reclaims cached cover textures, D3D11 glass buffers, idle TLS sockets, and dormant
+    /// Windows working set when minimizing or hiding to tray. Restores smoothly from disk cache.
+    pub fn reclaim_dormant_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_resume_dt_reset = true;
+        self.cover_prev_image = None;
+        self.cover_cur_image = None;
+        self.cover_cur_url.clear();
+        self.images.clear_cache();
+        self.images.drain_evictions(window, cx);
+        crate::shader_bridge::set_nimbus_shader_state(Default::default());
+        self.hub.api.net().prune_idle_connections(true);
+        let playing = self.audio.snapshot().state.is_active();
+        self.audio
+            .set_spectrum_enabled(self.island_enabled && playing && !self.game_mode_active);
+        rc_ui_core::win_sys::trim_process_working_set();
+    }
+
     pub fn handle_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.hub.prefs.close_behavior {
             CloseBehavior::MinimizeToTray => {
                 if self.tray_rx.is_some() {
                     self.reset_pointer_interactions();
                     self.cancel_frame_ticker();
+                    self.reclaim_dormant_memory(window, cx);
                     rc_ui_core::win_sys::hide_window_to_tray(Self::window_hwnd(window));
                     self.was_minimized = true;
                     self.pending_resume_dt_reset = true;
@@ -4003,12 +4076,16 @@ impl NimbusGpuiApp {
             }
             return;
         }
+        if matches!(pacing, FramePacing::Idle) && !high_hz_active {
+            self.cancel_frame_ticker();
+            return;
+        }
         if self.ticker_scheduled {
             return;
         }
         let delay = match pacing {
-            FramePacing::Immediate => unreachable!(),
-            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(4, 500)),
+            FramePacing::Immediate | FramePacing::Idle => unreachable!(),
+            FramePacing::AfterMs(ms) => Duration::from_millis(ms.clamp(4, 1000)),
         };
         let now = Instant::now();
         let next_due = match self.next_frame_due {
@@ -4055,11 +4132,15 @@ impl gpui::Render for NimbusGpuiApp {
             || cur_sz[1] < 16.0
             || rc_ui_core::win_sys::is_window_effectively_hidden(hwnd);
         if is_min_now {
+            let just_minimized = !self.was_minimized;
             self.was_minimized = true;
             self.pending_resume_dt_reset = true;
             self.ambient_was_playing = false;
             self.frame_dt_s = 0.0;
             crate::views::shell::pause_ambient_canvas();
+            if just_minimized {
+                self.reclaim_dormant_memory(window, cx);
+            }
             self.drain_tray_and_ipc(window, cx);
             self.process_global_hotkey_likes(cx);
             self.sync_background_flags();
@@ -4067,6 +4148,10 @@ impl gpui::Render for NimbusGpuiApp {
             let _ = self.hub.poll();
             self.audio.poll_events();
             let snap = self.audio.snapshot();
+            // Disable realtime FFT + 4-band filterbank while hidden unless Dynamic Island is active & playing.
+            self.audio.set_spectrum_enabled(
+                self.island_enabled && snap.state.is_active() && !self.game_mode_active,
+            );
             self.sync_jam_and_presence(&snap);
             if self.hub.jam_room.is_some() {
                 let monitor_hz = self.current_monitor_hz(hwnd, window, cx);
@@ -4231,7 +4316,9 @@ impl gpui::Render for NimbusGpuiApp {
         self.sync_background_flags();
         let has_more_hub = self.hub.poll();
         let has_more_img = self.images.poll_decoded();
-        self.images.drain_evictions(cx);
+        self.images
+            .set_pinned_covers(self.cover_cur_image.as_ref(), self.cover_prev_image.as_ref());
+        self.images.drain_evictions(window, cx);
         self.audio.poll_events();
         let snap = self.audio.snapshot();
         self.sync_reels_from_player(&snap);
@@ -4819,8 +4906,7 @@ impl gpui::Render for NimbusGpuiApp {
             && (crate::views::has_active_hover_animations()
                 || crate::views::has_active_press_animations()
                 || crate::views::has_active_tab_transitions()
-                || shell::is_topbar_collapse_animating()
-                || (self.active_field == ActiveTextField::Search && anim_on));
+                || shell::is_topbar_collapse_animating());
         let ambient_eligible = self.hub.prefs.ambient_canvas
             && matches!(self.hub.auth, AuthPhase::Authenticated(_))
             && (self.karaoke_mode
@@ -4879,20 +4965,8 @@ impl gpui::Render for NimbusGpuiApp {
             && !gm_active
             && !is_lite
             && anim_on;
-        // Silently precompute Year Recap stats & pre-warm its audio cache once authenticated
-        // so opening «Итоги года» starts music instantaneously with zero network delay!
-        if matches!(self.hub.auth, AuthPhase::Authenticated(_))
-            && !self.hub.history.is_empty()
-            && !self.stats_loading.load(std::sync::atomic::Ordering::Acquire)
-        {
-            if self.stats_loaded_period != Some(4) || sc_stats_dirty() {
-                self.stats_period = 4;
-                self.ensure_stats_loaded(false);
-            } else {
-                crate::views::pages::stats::maybe_background_warm_recap(self);
-            }
-        }
-        // Restore user's saved main track (paused, untouched) whenever leaving Year Recap or Reels!
+        // Restore user's saved main track (paused, untouched) and release Recap prebuffers
+        // whenever leaving Year Recap or Reels. Recap audio is now warmed lazily on entering Stats.
         if self.hub.page != NavPage::Stats {
             crate::views::pages::stats::on_leave_recap(self);
         }
@@ -4905,6 +4979,17 @@ impl gpui::Render for NimbusGpuiApp {
             && crate::views::settings::is_settings_animating();
         let wave_upnext_anim_active = self.hub.page == NavPage::Home
             && crate::views::pages::home::is_wave_upnext_animating();
+        // Snow (`season_anim_active`) is always throttled to 30 FPS (15 FPS Lite) instead of
+        // burning full 144-240 Hz VSync. Slow idle ambient/lava/stats/live-pulse animations also
+        // throttle to ~30 FPS while paused, keeping full monitor refresh rate when playing/interacting.
+        let bg_slow_anim = !win_minimized
+            && !gm_active
+            && (season_anim_active
+                || (!snap.state.is_active()
+                    && (ambient_animating
+                        || lava_anim_active
+                        || stats_anim_active
+                        || live_pulse_active)));
         let high_hz = !win_minimized
             && !gm_active
             && ((self.anims.has_active() && anim_on)
@@ -4920,17 +5005,25 @@ impl gpui::Render for NimbusGpuiApp {
                 || context_menu_animating
                 || comments_animating
                 || hover_animating
-                || ambient_animating
-                || season_anim_active
-                || lava_anim_active
-                || stats_anim_active
+                || (snap.state.is_active()
+                    && (ambient_animating
+                        || lava_anim_active
+                        || stats_anim_active
+                        || live_pulse_active))
                 || friends_anim_active
                 || settings_anim_active
                 || wave_upnext_anim_active
-                || live_pulse_active
                 || snap.state == rc_audio::PlayState::Loading
                 || (like_pulse > 0.001 && anim_on)
                 || (active_audio_anim && (win_focused || self.karaoke_mode)));
+
+        // Gate heavy realtime FFT + 4-band Butterworth filterbank in rc-audio to only when
+        // audio is actively playing and a visible consumer (UI visualizers/lava/karaoke/island) needs it.
+        let spectrum_needed = !gm_active
+            && snap.state.is_active()
+            && ((!win_minimized && (win_focused || self.karaoke_mode) && (!is_lite || self.karaoke_mode))
+                || self.island_enabled);
+        self.audio.set_spectrum_enabled(spectrum_needed);
 
         self.lava_anim_active = lava_anim_active;
         // Real pre-gain, pre-FX 4-band auto-gained audio features from rc-audio (independent of DSP/FX).
@@ -5217,7 +5310,7 @@ impl gpui::Render for NimbusGpuiApp {
                 monitor_hz,
                 fps_limit: self.hub.prefs.fps_limit,
                 animations_active: high_hz,
-                recent_interaction: self.active_field != ActiveTextField::None,
+                recent_interaction: false,
                 playing_audio: snap.state.is_active(),
                 visualizer_visible: !gm_active
                     && (self.karaoke_mode
@@ -5230,21 +5323,26 @@ impl gpui::Render for NimbusGpuiApp {
                 lite: is_lite,
                 has_pending_work: has_more_hub || has_more_img || img_m.in_flight > 0,
             });
+            let cap_after = |cur: FramePacing, ms: u64| match cur {
+                FramePacing::Immediate => FramePacing::Immediate,
+                FramePacing::AfterMs(old) => FramePacing::AfterMs(old.min(ms)),
+                FramePacing::Idle => FramePacing::AfterMs(ms),
+            };
             let in_jam = self.hub.jam_room.is_some();
+            let mut out = base;
             if in_jam && !high_hz {
-                match base {
-                    FramePacing::Immediate => FramePacing::Immediate,
-                    FramePacing::AfterMs(ms) => FramePacing::AfterMs(ms.min(250)),
-                }
-            } else if (season_anim_active || lava_anim_active) && !high_hz {
-                let target_ms = if is_lite { 66 } else { 33 };
-                match base {
-                    FramePacing::Immediate => FramePacing::Immediate,
-                    FramePacing::AfterMs(ms) => FramePacing::AfterMs(ms.min(target_ms)),
-                }
-            } else {
-                base
+                out = cap_after(out, 250);
             }
+            if bg_slow_anim && !high_hz {
+                // Smooth ~30 FPS (15 FPS Lite) for snow & calm paused ambient/lava without burning 144-240 Hz.
+                let target_ms = if is_lite { 66 } else { 33 };
+                out = cap_after(out, target_ms);
+            }
+            if self.active_field != ActiveTextField::None && win_focused && !high_hz {
+                // Keep text cursor blinking crisply at 2 Hz instead of 240 Hz.
+                out = cap_after(out, 500);
+            }
+            out
         };
         self.schedule_frame_ticker(pacing, high_hz, monitor_hz, window, cx);
 
@@ -5433,9 +5531,14 @@ impl gpui::Render for NimbusGpuiApp {
                 }
                 let nx = f32::from(ev.position.x);
                 let ny = f32::from(ev.position.y);
-                if (nx - this.mouse_pos[0]).abs() > 4.0 || (ny - this.mouse_pos[1]).abs() > 4.0 {
+                if (nx - this.mouse_pos[0]).abs() > 12.0 || (ny - this.mouse_pos[1]).abs() > 12.0 {
                     this.mouse_pos = [nx, ny];
-                    if !this.theme.mode.eq(&UiMode::SoundCloudClassic) {
+                    if !this.theme.mode.eq(&UiMode::SoundCloudClassic)
+                        && !this.game_mode_active
+                        && !this.hub.prefs.performance_profile.is_lite()
+                        && this.last_mouse_notify.elapsed() >= Duration::from_millis(33)
+                    {
+                        this.last_mouse_notify = Instant::now();
                         cx.notify();
                     }
                 }

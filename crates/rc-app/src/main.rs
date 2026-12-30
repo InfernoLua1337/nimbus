@@ -164,8 +164,14 @@ fn main() {
     let tray_snapshot: Arc<Mutex<TrayMenuSnapshot>> =
         Arc::new(Mutex::new(TrayMenuSnapshot::default()));
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
-    let _tray_guard = setup_system_tray(tray_tx.clone(), wake_slot.clone(), tray_snapshot.clone());
-    spawn_window_icon_setter(tray_tx, wake_slot.clone(), tray_snapshot.clone());
+    let decoded_logo = image::load_from_memory(LOGO_HD_PNG).ok().map(Arc::new);
+    let _tray_guard = setup_system_tray(
+        tray_tx.clone(),
+        wake_slot.clone(),
+        tray_snapshot.clone(),
+        decoded_logo.as_deref(),
+    );
+    spawn_window_icon_setter(tray_tx, wake_slot.clone(), tray_snapshot.clone(), decoded_logo);
 
     #[cfg(feature = "gpui-ui")]
     let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
@@ -459,13 +465,11 @@ fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<Sing
     }
 }
 
-/// Resizes the full-color high-resolution Nimbus squircle app icon (`LOGO_HD_PNG`) cleanly for tray/taskbar icons.
-fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(LOGO_HD_PNG).ok()?;
-    let resized = img
-        .resize_exact(target_sz, target_sz, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    Some(resized.into_raw())
+/// Resizes a pre-decoded Nimbus app icon cleanly for tray/taskbar icons (avoids 3x 1024x1024 PNG decodes).
+fn resize_badge_rgba(img: &image::DynamicImage, target_sz: u32) -> Vec<u8> {
+    img.resize_exact(target_sz, target_sz, image::imageops::FilterType::Lanczos3)
+        .to_rgba8()
+        .into_raw()
 }
 
 /// Converts RGBA pixels into a 32-bit alpha Windows `HICON`.
@@ -542,10 +546,11 @@ fn spawn_window_icon_setter(
     tray_tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+    decoded_logo: Option<Arc<image::DynamicImage>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("rc-window-icon".to_string())
-        .spawn(|| {
+        .spawn(move || {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 FindWindowW, GetSystemMetrics, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
                 SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
@@ -576,15 +581,15 @@ fn spawn_window_icon_setter(
             let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.clamp(32, 256) as u32;
             let sm_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
 
-            if let Some(big_rgba) = render_crisp_badge_rgba(big_sz) {
+            if let Some(ref logo) = decoded_logo {
+                let big_rgba = resize_badge_rgba(logo, big_sz);
                 let hicon_big = unsafe { create_hicon_from_rgba(&big_rgba, big_sz as i32, big_sz as i32) };
                 if !hicon_big.is_null() {
                     unsafe {
                         SendMessageW(target_hwnd, WM_SETICON, ICON_BIG as usize, hicon_big as isize);
                     }
                 }
-            }
-            if let Some(sm_rgba) = render_crisp_badge_rgba(sm_sz) {
+                let sm_rgba = resize_badge_rgba(logo, sm_sz);
                 let hicon_sm = unsafe { create_hicon_from_rgba(&sm_rgba, sm_sz as i32, sm_sz as i32) };
                 if !hicon_sm.is_null() {
                     unsafe {
@@ -592,6 +597,8 @@ fn spawn_window_icon_setter(
                     }
                 }
             }
+            // Release the decoded 1024x1024 image immediately after icons are applied.
+            drop(decoded_logo);
             taskbar_thumbbar::install(target_hwnd as usize, tray_tx, wake_slot, tray_snapshot);
         });
 }
@@ -601,6 +608,7 @@ fn spawn_window_icon_setter(
     _tray_tx: mpsc::Sender<TrayCommand>,
     _wake_slot: UiWakeSlot,
     _tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+    _decoded_logo: Option<Arc<image::DynamicImage>>,
 ) {
 }
 
@@ -609,8 +617,12 @@ fn setup_system_tray(
     tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+    decoded_logo: Option<&image::DynamicImage>,
 ) -> Option<TrayIcon> {
-    let icon = render_crisp_badge_rgba(64).and_then(|rgba| Icon::from_rgba(rgba, 64, 64).ok());
+    let icon = decoded_logo.and_then(|img| {
+        let rgba = resize_badge_rgba(img, 64);
+        Icon::from_rgba(rgba, 64, 64).ok()
+    });
     let Some(icon) = icon else {
         return None;
     };
@@ -661,10 +673,12 @@ fn setup_system_tray(
     tx: mpsc::Sender<TrayCommand>,
     wake_slot: UiWakeSlot,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+    decoded_logo: Option<&image::DynamicImage>,
 ) -> Option<TrayIcon> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 
-    let icon = render_crisp_badge_rgba(64).and_then(|rgba| Icon::from_rgba(rgba, 64, 64).ok())?;
+    let icon = decoded_logo
+        .and_then(|img| Icon::from_rgba(resize_badge_rgba(img, 64), 64, 64).ok())?;
     let ru = tray_snapshot.lock().is_russian;
     let menu = Menu::new();
     let item_open = MenuItem::new(if ru { "Открыть Nimbus" } else { "Open Nimbus" }, true, None);
