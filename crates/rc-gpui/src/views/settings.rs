@@ -3099,13 +3099,14 @@ pub fn render_settings(
                 ),
         );
 
+        let force_relay = app.hub.net_draft.force_chunked_relay;
         let mut mode_row = div().flex().flex_wrap().gap(px(6.0));
         for (m, lbl) in [
             (NetMode::AutoAntiBlock, loc("Auto bypass", "Авто обход")),
             (NetMode::UpstreamProxy, loc("Proxy", "Прокси")),
             (NetMode::Direct, loc("Direct", "Прямое")),
         ] {
-            let sel = mode_cur == m;
+            let sel = mode_cur == m && !(m == NetMode::AutoAntiBlock && force_relay);
             mode_row = mode_row.child(
                 action_pill(
                     ("set_net_m", m as usize),
@@ -3116,9 +3117,34 @@ pub fn render_settings(
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let saved = this.hub.api.net().config();
-                    if this.hub.net_draft.set_mode(m, &saved) {
+                    let was_force = this.hub.net_draft.force_chunked_relay;
+                    this.hub.net_draft.force_chunked_relay = false;
+                    let changed = this.hub.net_draft.set_mode(m, &saved)
+                        || (was_force && m == NetMode::AutoAntiBlock);
+                    if changed {
+                        this.hub.net_draft.mark_dirty();
                         this.hub.apply_net_draft(None, false);
                     }
+                    cx.notify();
+                })),
+            );
+        }
+        {
+            let sel = mode_cur == NetMode::AutoAntiBlock && force_relay;
+            mode_row = mode_row.child(
+                action_pill(
+                    "set_net_force_relay",
+                    loc("Relay only", "Только релей"),
+                    if sel { act_bg } else { pal.surface },
+                    if sel { act_fg } else { pal.text_primary },
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let saved = this.hub.api.net().config();
+                    this.hub.net_draft.force_chunked_relay = true;
+                    let _ = this.hub.net_draft.set_mode(NetMode::AutoAntiBlock, &saved);
+                    this.hub.net_draft.mark_dirty();
+                    this.hub.apply_net_draft(None, false);
                     cx.notify();
                 })),
             );
@@ -3142,7 +3168,7 @@ pub fn render_settings(
         );
         net_card = net_card.child(mode_row);
 
-        if mode_cur == NetMode::AutoAntiBlock {
+        if mode_cur == NetMode::AutoAntiBlock && !force_relay {
             let cur_desync = app.hub.net_draft.desync;
             let mut drow = div().flex().flex_wrap().gap(px(6.0));
             for (idx, (ds, lbl)) in [

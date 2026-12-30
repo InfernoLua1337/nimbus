@@ -826,8 +826,16 @@ impl NetClient {
     }
 
     pub fn update_config(&self, new_cfg: NetConfig) {
+        let force_relay = new_cfg.mode == NetMode::AutoAntiBlock
+            && new_cfg.force_chunked_relay
+            && new_cfg
+                .chunked_relay_base
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
         self.telemetry.desync_active.store(
-            new_cfg.mode == NetMode::AutoAntiBlock && new_cfg.desync != DesyncStrategy::Disabled,
+            !force_relay
+                && new_cfg.mode == NetMode::AutoAntiBlock
+                && new_cfg.desync != DesyncStrategy::Disabled,
             Ordering::Relaxed,
         );
         self.telemetry.connected_ok.store(false, Ordering::Relaxed);
@@ -835,11 +843,13 @@ impl NetClient {
         *self.telemetry.active_strategy.write() = match new_cfg.mode {
             NetMode::Direct => "Direct (No Desync)".to_string(),
             NetMode::UpstreamProxy => "Upstream Proxy".to_string(),
+            NetMode::AutoAntiBlock if force_relay => "Chunked Relay (Forced)".to_string(),
             NetMode::AutoAntiBlock => new_cfg.desync.title().to_string(),
         };
         *self.telemetry.status_label.write() = match new_cfg.mode {
             NetMode::Direct => "Direct mode".to_string(),
             NetMode::UpstreamProxy => "Proxy mode".to_string(),
+            NetMode::AutoAntiBlock if force_relay => "Relay-only mode".to_string(),
             NetMode::AutoAntiBlock => "Auto bypass (probing…)".to_string(),
         };
         *self.config.write() = new_cfg;
@@ -918,6 +928,28 @@ impl NetClient {
 
         let start = Instant::now();
         let res = match cfg.mode {
+            NetMode::AutoAntiBlock if cfg.force_chunked_relay => {
+                if let Some((relay_base, relay_token)) = self.relay_cfg_for("https://api-v2.soundcloud.com/tracks/1") {
+                    match self
+                        .try_chunked_relay(
+                            "api-v2.soundcloud.com",
+                            HostGroup::Api,
+                            &relay_base,
+                            relay_token.as_deref(),
+                            &Method::GET,
+                            "https://api-v2.soundcloud.com/tracks/1",
+                            &[],
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => Ok(start.elapsed().as_millis().max(1) as u64),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(anyhow!("Relay URL is not configured"))
+                }
+            }
             NetMode::AutoAntiBlock => {
                 let doh_ips = self
                     .doh
@@ -1977,6 +2009,16 @@ impl NetClient {
         Err((err, format!("AutoAntiBlock ({cats_summary})"), attempts_count, primary_cat))
     }
 
+    fn is_force_relay(&self) -> bool {
+        let cfg = self.config.read();
+        cfg.mode == NetMode::AutoAntiBlock
+            && cfg.force_chunked_relay
+            && cfg
+                .chunked_relay_base
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
     fn relay_cfg_for(&self, url: &str) -> Option<(String, Option<String>)> {
         let cfg = self.config.read();
         if cfg.mode != NetMode::AutoAntiBlock || !crate::chunked_relay::is_relay_allowed_url(url) {
@@ -2196,30 +2238,45 @@ impl NetClient {
 
             let host_group = HostGroup::from_host(&host);
             let relay_cfg = self.relay_cfg_for(parsed.as_str());
+            let force_relay = relay_cfg.is_some() && self.is_force_relay();
             let mut resp_opt = None;
             let mut last_err = None;
 
-            // Fast path: if this host group is already pinned to the chunked relay, skip dead direct probes!
+            // Fast path: force-relay or pinned host group skips direct/desync probes completely.
             if let Some((ref relay_base, ref relay_token)) = relay_cfg
-                && self.is_relay_pinned(host_group)
+                && (force_relay || self.is_relay_pinned(host_group))
             {
-                match self
-                    .try_chunked_relay(
-                        &host,
-                        host_group,
-                        relay_base,
-                        relay_token.as_deref(),
-                        &method,
-                        parsed.as_str(),
-                        extra_headers,
-                        body.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(r) => resp_opt = Some(r),
-                    Err(e) => {
-                        tracing::warn!(host = %host, err = %e, "Pinned chunked relay failed; falling back to direct");
+                let max_relay_tries = if force_relay { 2 } else { 1 };
+                for r_try in 0..max_relay_tries {
+                    match self
+                        .try_chunked_relay(
+                            &host,
+                            host_group,
+                            relay_base,
+                            relay_token.as_deref(),
+                            &method,
+                            parsed.as_str(),
+                            extra_headers,
+                            body.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(r) => {
+                            resp_opt = Some(r);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if !force_relay {
+                                tracing::warn!(host = %host, "Pinned chunked relay failed; falling back to direct");
+                            } else if r_try + 1 < max_relay_tries {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                        }
                     }
+                }
+                if force_relay && resp_opt.is_none() {
+                    return Err(last_err.unwrap_or_else(|| anyhow!("Chunked relay failed")));
                 }
             }
 
@@ -2359,14 +2416,16 @@ impl NetClient {
                         {
                             Ok(r) => r,
                             Err(re) => {
+                                let base = last_err
+                                    .map(|e| format!("{e:#}"))
+                                    .unwrap_or_else(|| "Direct bypassed".to_string());
                                 return Err(anyhow!(
-                                    "{:#}; chunked relay fallback failed: {re:#}",
-                                    last_err.unwrap()
+                                    "{base}; chunked relay fallback failed: {re:#}"
                                 ));
                             }
                         }
                     } else {
-                        return Err(last_err.unwrap());
+                        return Err(last_err.unwrap_or_else(|| anyhow!("Network request failed")));
                     }
                 }
             };

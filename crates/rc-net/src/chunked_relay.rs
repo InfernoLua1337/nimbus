@@ -26,6 +26,7 @@ const MAX_TOTAL_RELAY_BYTES: usize = 64 * 1024 * 1024;
 const RELAY_POOL_MAX_IDLE: usize = 12;
 const RELAY_POOL_IDLE_TTL: Duration = Duration::from_secs(15);
 const RELAY_STALE_CONN_TIMEOUT: Duration = Duration::from_millis(3500);
+const RELAY_KEEPALIVE_DISABLE_TTL: Duration = Duration::from_secs(300);
 
 const END_HEADER: &str = "x-pro-end";
 const TOTAL_HEADER: &str = "x-pro-total";
@@ -224,23 +225,58 @@ struct PooledRelayConn {
 
 /// Persistent HTTP/1.1 keep-alive pool for the chunked relay endpoint so parallel chunk fetches
 /// reuse warm TLS connections instead of performing a fresh TCP+TLS handshake per piece.
+/// Automatically disables reuse for 5 minutes if middleboxes (e.g. winws2/VPN) stall reused sockets.
 #[derive(Default)]
 pub struct RelayPool {
     idle: Mutex<Vec<PooledRelayConn>>,
+    stale_streak: AtomicUsize,
+    disable_until: Mutex<Option<Instant>>,
 }
 
 impl RelayPool {
     pub fn new() -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
+            stale_streak: AtomicUsize::new(0),
+            disable_until: Mutex::new(None),
         }
     }
 
     pub fn clear(&self) {
         self.idle.lock().clear();
+        self.stale_streak.store(0, Ordering::Relaxed);
+        *self.disable_until.lock() = None;
+    }
+
+    fn reuse_allowed(&self) -> bool {
+        let mut until = self.disable_until.lock();
+        if let Some(deadline) = *until {
+            if Instant::now() < deadline {
+                return false;
+            }
+            *until = None;
+            self.stale_streak.store(0, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn note_reused_ok(&self) {
+        self.stale_streak.store(0, Ordering::Relaxed);
+    }
+
+    fn note_reused_failed(&self) {
+        let streak = self.stale_streak.fetch_add(1, Ordering::Relaxed) + 1;
+        if streak >= 2 {
+            self.stale_streak.store(0, Ordering::Relaxed);
+            *self.disable_until.lock() = Some(Instant::now() + RELAY_KEEPALIVE_DISABLE_TTL);
+            self.idle.lock().clear();
+        }
     }
 
     fn take(&self, key: &str) -> Option<hyper::client::conn::http1::SendRequest<http_body_util::Full<Bytes>>> {
+        if !self.reuse_allowed() {
+            return None;
+        }
         let mut guard = self.idle.lock();
         guard.retain(|c| c.last_used.elapsed() <= RELAY_POOL_IDLE_TTL && c.sender.is_ready());
         let idx = guard.iter().rposition(|c| c.key == key)?;
@@ -252,7 +288,7 @@ impl RelayPool {
         key: String,
         sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<Bytes>>,
     ) {
-        if !sender.is_ready() {
+        if !sender.is_ready() || !self.reuse_allowed() {
             return;
         }
         let mut guard = self.idle.lock();
@@ -388,6 +424,9 @@ async fn relay_http_once(
 
         match exchange_res {
             Ok(Ok((status, headers, body_bytes, server_close))) => {
+                if reused {
+                    pool.note_reused_ok();
+                }
                 if !server_close && sender.is_ready() {
                     pool.put(pool_key.clone(), sender);
                 }
@@ -395,6 +434,7 @@ async fn relay_http_once(
             }
             Ok(Err(_)) | Err(_) if reused && attempt == 0 => {
                 // Drop the stale/stalled keep-alive socket and immediately retry fresh.
+                pool.note_reused_failed();
                 drop(sender);
                 continue;
             }

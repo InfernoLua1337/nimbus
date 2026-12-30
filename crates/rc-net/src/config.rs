@@ -114,6 +114,10 @@ pub struct NetConfig {
     /// Optional bearer token for `chunked_relay_base`.
     #[serde(default)]
     pub chunked_relay_token: Option<String>,
+    /// Always route SoundCloud API/audio/artwork directly through `chunked_relay_base`
+    /// (skips Direct/Desync probes and 5s failover waits). Only active in `AutoAntiBlock`.
+    #[serde(default)]
+    pub force_chunked_relay: bool,
     /// Keep local SOCKS5/HTTP bridge running on 127.0.0.1 for external browser auth.
     #[serde(default)]
     pub keep_local_bridge_running: bool,
@@ -153,6 +157,7 @@ impl Default for NetConfig {
             api_relay_base: None,
             chunked_relay_base: default_chunked_relay_base(),
             chunked_relay_token: None,
+            force_chunked_relay: false,
             keep_local_bridge_running: false,
             local_bridge_port: 17890,
             timeout_secs: 16,
@@ -174,8 +179,11 @@ impl NetConfig {
             NetMode::Direct => {
                 self.use_doh = false;
                 self.use_cf_edge_pool = false;
+                self.force_chunked_relay = false;
             }
-            NetMode::UpstreamProxy => {}
+            NetMode::UpstreamProxy => {
+                self.force_chunked_relay = false;
+            }
         }
     }
 }

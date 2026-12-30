@@ -12,6 +12,7 @@ pub struct NetConfigDraft {
     pub mode: NetMode,
     pub use_doh: bool,
     pub use_cf_edge_pool: bool,
+    pub force_chunked_relay: bool,
     pub auto_refresh_routes: bool,
     pub desync: DesyncStrategy,
     pub data_saver_mode: bool,
@@ -30,6 +31,7 @@ impl Default for NetConfigDraft {
             mode: NetMode::Direct,
             use_doh: false,
             use_cf_edge_pool: false,
+            force_chunked_relay: false,
             auto_refresh_routes: true,
             desync: DesyncStrategy::Auto,
             data_saver_mode: false,
@@ -63,6 +65,7 @@ impl NetConfigDraft {
         self.mode = cfg.mode;
         self.use_doh = cfg.use_doh;
         self.use_cf_edge_pool = cfg.use_cf_edge_pool;
+        self.force_chunked_relay = cfg.force_chunked_relay;
         self.auto_refresh_routes = cfg.auto_refresh_routes;
         self.desync = cfg.desync;
         self.data_saver_mode = cfg.data_saver_mode;
@@ -90,8 +93,11 @@ impl NetConfigDraft {
             NetMode::Direct => {
                 self.use_doh = false;
                 self.use_cf_edge_pool = false;
+                self.force_chunked_relay = false;
             }
-            NetMode::UpstreamProxy => {}
+            NetMode::UpstreamProxy => {
+                self.force_chunked_relay = false;
+            }
         }
         self.dirty = true;
         self.last_validation_error = None;
@@ -144,6 +150,7 @@ impl NetConfigDraft {
         self.mode != active_saved.mode
             || self.use_doh != active_saved.use_doh
             || self.use_cf_edge_pool != active_saved.use_cf_edge_pool
+            || self.force_chunked_relay != active_saved.force_chunked_relay
             || self.auto_refresh_routes != active_saved.auto_refresh_routes
             || self.desync != active_saved.desync
             || self.data_saver_mode != active_saved.data_saver_mode
@@ -166,6 +173,7 @@ impl NetConfigDraft {
         cfg.mode = self.mode;
         cfg.use_doh = self.use_doh;
         cfg.use_cf_edge_pool = self.use_cf_edge_pool;
+        cfg.force_chunked_relay = self.force_chunked_relay;
         cfg.auto_refresh_routes = self.auto_refresh_routes;
         cfg.desync = self.desync;
         cfg.data_saver_mode = self.data_saver_mode;
