@@ -22,8 +22,67 @@ use tokio_rustls::TlsConnector;
 const STALE_FALLBACK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_RETRY_GRACE: Duration = Duration::from_secs(30);
 const STAGGER_BACKUP_DELAY: Duration = Duration::from_millis(300);
+const GARBAGE_DISTRUST_TTL: Duration = Duration::from_secs(10 * 60);
+const MISMATCH_DISTRUST_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_DNS_CACHE_ENTRIES: usize = 512;
 const MAX_DOH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Known ISP/censor DNS sinkhole stub addresses (not in RFC reserved ranges).
+pub const SINKHOLE_IPS: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::new(2, 26, 93, 81))];
+
+/// Returns true for unspecified, loopback, private, link-local, multicast, broadcast, or TEST-NET IPs.
+pub fn is_bogus_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || a == 0
+                || a >= 240
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || first & 0xFE00 == 0xFC00
+                || first & 0xFFC0 == 0xFE80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_bogus_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Returns true for fake-IP tunnel / CGNAT ranges (`198.18.0.0/15`, `100.64.0.0/10`) used by VPN clients.
+pub fn is_tunnelled_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            (a == 198 && (b == 18 || b == 19)) || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Drops bogus and known DNS sinkhole addresses.
+pub fn filter_usable_ips(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.into_iter()
+        .filter(|&ip| !is_bogus_ip(ip) && !SINKHOLE_IPS.contains(&ip))
+        .collect()
+}
+
+/// Filters system DNS results while preserving fake-IP / CGNAT addresses when a VPN tunnel is active.
+pub fn filter_system_ips(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.into_iter()
+        .filter(|&ip| is_tunnelled_ip(ip) || (!is_bogus_ip(ip) && !SINKHOLE_IPS.contains(&ip)))
+        .collect()
+}
 
 fn is_valid_dns_domain(domain: &str) -> bool {
     let d = domain.trim_end_matches('.');
@@ -138,6 +197,7 @@ pub struct DohResolver {
     in_flight: Mutex<HashMap<String, InFlightTx>>,
     last_provider: RwLock<String>,
     last_provider_idx: AtomicUsize,
+    system_distrusted_until: RwLock<Option<Instant>>,
 }
 
 impl DohResolver {
@@ -148,7 +208,20 @@ impl DohResolver {
             in_flight: Mutex::new(HashMap::new()),
             last_provider: RwLock::new("AdGuard / Cloudflare DoH".to_string()),
             last_provider_idx: AtomicUsize::new(usize::MAX),
+            system_distrusted_until: RwLock::new(None),
         }
+    }
+
+    pub fn is_system_distrusted(&self) -> bool {
+        self.system_distrusted_until
+            .read()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn distrust_system(&self, duration: Duration) {
+        let until = Instant::now() + duration;
+        let mut slot = self.system_distrusted_until.write();
+        *slot = Some(slot.map_or(until, |prev| prev.max(until)));
     }
 
     pub fn last_provider(&self) -> String {
@@ -157,6 +230,7 @@ impl DohResolver {
 
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+        *self.system_distrusted_until.write() = None;
     }
 
     fn insert_cache(&self, key: String, entry: CachedDns) {
@@ -314,10 +388,11 @@ impl DohResolver {
                         .await
                         .ok()?
                         .ok()?;
-                        if res.0.is_empty() {
+                        let clean_ips = filter_usable_ips(res.0);
+                        if clean_ips.is_empty() {
                             return None;
                         }
-                        Some((ep_idx, ep.name, res.0, res.1))
+                        Some((ep_idx, ep.name, clean_ips, res.1))
                     });
                 }
             }
@@ -346,8 +421,19 @@ impl DohResolver {
             tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, 443)))
                 .await;
         if let Ok(Ok(iter)) = sys_res {
-            let addrs: Vec<IpAddr> = iter.map(|sa| sa.ip()).collect();
+            let raw_addrs: Vec<IpAddr> = iter.map(|sa| sa.ip()).collect();
+            let has_tunnel = raw_addrs.iter().copied().any(is_tunnelled_ip);
+            let addrs = filter_system_ips(raw_addrs.clone());
+            if !raw_addrs.is_empty() && addrs.is_empty() && !has_tunnel {
+                self.distrust_system(GARBAGE_DISTRUST_TTL);
+                tracing::warn!(
+                    "System DNS returned only bogus/sinkhole IPs for {host}; distrusting for 10m"
+                );
+            }
             if !addrs.is_empty() {
+                if use_doh && !has_tunnel {
+                    self.distrust_system(MISMATCH_DISTRUST_TTL);
+                }
                 *self.last_provider.write() = "System DNS (fallback)".to_string();
                 let now = Instant::now();
                 self.insert_cache(
@@ -514,5 +600,26 @@ mod tests {
             .await
             .expect("stale fallback must succeed when network DNS fails");
         assert_eq!(ips, vec![stale_ip]);
+    }
+
+    #[test]
+    fn filters_bogus_and_sinkhole_ips_while_preserving_tunnelled_system_ips() {
+        let raw = vec![
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(2, 26, 93, 81)),
+            IpAddr::V4(Ipv4Addr::new(13, 35, 166, 94)),
+        ];
+        assert_eq!(
+            filter_usable_ips(raw),
+            vec![IpAddr::V4(Ipv4Addr::new(13, 35, 166, 94))]
+        );
+        let fake_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 15));
+        assert!(is_tunnelled_ip(fake_ip));
+        assert_eq!(
+            filter_system_ips(vec![fake_ip, IpAddr::V4(Ipv4Addr::new(2, 26, 93, 81))]),
+            vec![fake_ip]
+        );
     }
 }

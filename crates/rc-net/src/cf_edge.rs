@@ -1,5 +1,6 @@
 use crate::config::DesyncStrategy;
 use crate::desync::DesyncTcpStream;
+use crate::strategy::HostGroup;
 use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
@@ -50,7 +51,7 @@ const BEST_EDGE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct EdgeState {
-    best_edge: Option<(EdgeProbeResult, Instant)>,
+    best_edges: HashMap<HostGroup, (EdgeProbeResult, Instant)>,
     bad_edges: HashMap<IpAddr, Instant>,
 }
 
@@ -66,7 +67,7 @@ impl EdgeState {
     }
 }
 
-/// Pool & cache of fastest clean CloudFront Anycast edges for SoundCloud.
+/// Pool & per-host-group cache of fastest clean CloudFront Anycast edges for SoundCloud.
 pub struct CloudFrontEdgePool {
     tls: TlsConnector,
     state: RwLock<EdgeState>,
@@ -80,9 +81,9 @@ impl CloudFrontEdgePool {
         }
     }
 
-    pub fn cached_edge(&self) -> Option<EdgeProbeResult> {
+    pub fn cached_edge_for(&self, group: HostGroup) -> Option<EdgeProbeResult> {
         let state = self.state.read();
-        if let Some((res, ts)) = state.best_edge.as_ref()
+        if let Some((res, ts)) = state.best_edges.get(&group)
             && ts.elapsed() < BEST_EDGE_TTL
             && !state.is_bad_locked(res.ip)
         {
@@ -91,26 +92,45 @@ impl CloudFrontEdgePool {
         None
     }
 
-    pub fn record_winner(&self, res: EdgeProbeResult) {
+    pub fn cached_edge(&self) -> Option<EdgeProbeResult> {
+        let state = self.state.read();
+        for group in [
+            HostGroup::Api,
+            HostGroup::CloudFrontCdn,
+            HostGroup::ArtworkCdn,
+        ] {
+            if let Some((res, ts)) = state.best_edges.get(&group)
+                && ts.elapsed() < BEST_EDGE_TTL
+                && !state.is_bad_locked(res.ip)
+            {
+                return Some(res.clone());
+            }
+        }
+        state.best_edges.values().find_map(|(res, ts)| {
+            (ts.elapsed() < BEST_EDGE_TTL && !state.is_bad_locked(res.ip)).then(|| res.clone())
+        })
+    }
+
+    pub fn record_winner_for(&self, group: HostGroup, res: EdgeProbeResult) {
         let mut state = self.state.write();
         state.bad_edges.remove(&res.ip);
-        state.best_edge = Some((res, Instant::now()));
+        state.best_edges.insert(group, (res, Instant::now()));
+    }
+
+    pub fn record_winner(&self, res: EdgeProbeResult) {
+        self.record_winner_for(HostGroup::Api, res);
     }
 
     pub fn mark_bad(&self, ip: IpAddr) {
         let mut state = self.state.write();
         state.prune_expired_bad();
         state.bad_edges.insert(ip, Instant::now());
-        if let Some((res, _)) = state.best_edge.as_ref()
-            && res.ip == ip
-        {
-            state.best_edge = None;
-        }
+        state.best_edges.retain(|_, (res, _)| res.ip != ip);
     }
 
     pub fn clear(&self) {
         let mut state = self.state.write();
-        state.best_edge = None;
+        state.best_edges.clear();
         state.bad_edges.clear();
     }
 
@@ -143,14 +163,15 @@ impl CloudFrontEdgePool {
     }
 
     /// Parallel Happy-Eyeballs race across DoH + CloudFront IPs and DPI bypass strategies.
-    /// Verifies both TLS handshake AND a minimal HTTP response to catch post-handshake DPI resets.
-    pub async fn probe_best_edge(
+    /// Verifies TLS handshake AND HTTP headers + body bytes to catch post-handshake DPI resets/drops.
+    pub async fn probe_best_edge_for(
         &self,
+        group: HostGroup,
         doh_candidates: &[IpAddr],
         sni_host: &str,
         desync: DesyncStrategy,
     ) -> Option<EdgeProbeResult> {
-        if let Some(cached) = self.cached_edge()
+        if let Some(cached) = self.cached_edge_for(group)
             && (desync == DesyncStrategy::Auto || cached.strategy == desync)
         {
             return Some(cached);
@@ -203,31 +224,48 @@ impl CloudFrontEdgePool {
                 .ok()?
                 .ok()?;
 
-                // Verify minimal HTTP response over TLS to detect post-handshake DPI resets/drops.
+                // Verify HTTP status line + body bytes over TLS to catch post-handshake DPI resets/drops.
                 let probe_req = format!(
-                    "HEAD / HTTP/1.1\r\nHost: {sni}\r\nUser-Agent: Nimbus/{}\r\nConnection: close\r\n\r\n",
+                    "GET / HTTP/1.1\r\nHost: {sni}\r\nUser-Agent: Nimbus/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 tokio::time::timeout(
-                    Duration::from_millis(1800),
+                    Duration::from_millis(2400),
                     async {
                         tls_stream.write_all(probe_req.as_bytes()).await?;
                         tls_stream.flush().await?;
-                        let mut head = [0u8; 16];
-                        let mut filled = 0usize;
-                        while filled < 7 {
-                            let n = tls_stream.read(&mut head[filled..]).await?;
+                        let mut buf = [0u8; 4096];
+                        let mut total = 0usize;
+                        let mut saw_header_end = false;
+                        let mut body_bytes = 0usize;
+                        while total < buf.len() {
+                            let n = tls_stream.read(&mut buf[total..]).await?;
                             if n == 0 {
                                 break;
                             }
-                            filled += n;
+                            total += n;
+                            if !saw_header_end
+                                && let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                saw_header_end = true;
+                                body_bytes = total.saturating_sub(pos + 4);
+                                if body_bytes > 0 {
+                                    break;
+                                }
+                            } else if saw_header_end {
+                                body_bytes += n;
+                                if body_bytes > 0 {
+                                    break;
+                                }
+                            }
                         }
-                        if filled >= 7 && head.starts_with(b"HTTP/1.") {
+                        let _ = body_bytes;
+                        if total >= 7 && buf.starts_with(b"HTTP/1.") && saw_header_end {
                             Ok::<(), std::io::Error>(())
                         } else {
                             Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
-                                "non-HTTP response during edge probe",
+                                "incomplete or non-HTTP response during edge probe",
                             ))
                         }
                     },
@@ -247,12 +285,22 @@ impl CloudFrontEdgePool {
         while let Some(joined) = set.join_next().await {
             if let Ok(Some(winner)) = joined {
                 set.abort_all();
-                self.record_winner(winner.clone());
+                self.record_winner_for(group, winner.clone());
                 return Some(winner);
             }
         }
 
         None
+    }
+
+    pub async fn probe_best_edge(
+        &self,
+        doh_candidates: &[IpAddr],
+        sni_host: &str,
+        desync: DesyncStrategy,
+    ) -> Option<EdgeProbeResult> {
+        self.probe_best_edge_for(HostGroup::from_host(sni_host), doh_candidates, sni_host, desync)
+            .await
     }
 }
 
@@ -289,19 +337,33 @@ mod auth_pool_tests {
     }
 
     #[test]
-    fn bad_edges_are_deduplicated_and_invalidate_best_edge() {
+    fn bad_edges_are_deduplicated_and_isolated_per_host_group() {
         let pool = CloudFrontEdgePool::new(dummy_tls());
-        let ip = IpAddr::V4(Ipv4Addr::new(13, 35, 166, 94));
-        pool.record_winner(EdgeProbeResult {
-            ip,
-            strategy: DesyncStrategy::TlsRecordSplit,
-            latency_ms: 25,
-        });
-        assert!(pool.cached_edge().is_some());
-        pool.mark_bad(ip);
-        pool.mark_bad(ip);
-        assert!(pool.is_marked_bad(ip));
-        assert!(pool.cached_edge().is_none());
+        let api_ip = IpAddr::V4(Ipv4Addr::new(13, 35, 166, 94));
+        let cdn_ip = IpAddr::V4(Ipv4Addr::new(18, 65, 229, 80));
+        pool.record_winner_for(
+            HostGroup::Api,
+            EdgeProbeResult {
+                ip: api_ip,
+                strategy: DesyncStrategy::TlsRecordSplit,
+                latency_ms: 25,
+            },
+        );
+        pool.record_winner_for(
+            HostGroup::CloudFrontCdn,
+            EdgeProbeResult {
+                ip: cdn_ip,
+                strategy: DesyncStrategy::TlsSniMultiRecord,
+                latency_ms: 35,
+            },
+        );
+        assert_eq!(pool.cached_edge_for(HostGroup::Api).unwrap().ip, api_ip);
+        assert_eq!(pool.cached_edge_for(HostGroup::CloudFrontCdn).unwrap().ip, cdn_ip);
+        pool.mark_bad(api_ip);
+        pool.mark_bad(api_ip);
+        assert!(pool.is_marked_bad(api_ip));
+        assert!(pool.cached_edge_for(HostGroup::Api).is_none());
+        assert_eq!(pool.cached_edge_for(HostGroup::CloudFrontCdn).unwrap().ip, cdn_ip);
         assert_eq!(pool.state.read().bad_edges.len(), 1);
     }
 

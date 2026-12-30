@@ -1,6 +1,24 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+
+const ATTEMPT_RING_CAP: usize = 32;
+
+/// One recorded network attempt (sanitized host/stage/outcome) for support diagnostics.
+#[derive(Debug, Clone)]
+pub struct AttemptEvent {
+    pub host: String,
+    pub group: String,
+    pub ip: Option<String>,
+    pub strategy: String,
+    pub stage: String,
+    pub ok: bool,
+    pub status: Option<u16>,
+    pub bytes: u64,
+    pub ms: u64,
+    pub error: Option<String>,
+}
 
 /// Operating mode of the `rc-net` networking core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -164,6 +182,7 @@ pub struct NetTelemetry {
     pub pool_hits: AtomicU64,
     pub bytes_rx: AtomicU64,
     pub bridge_port: AtomicU16,
+    attempts: Mutex<VecDeque<AttemptEvent>>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +200,7 @@ pub struct NetTelemetrySnapshot {
     pub pool_hits: u64,
     pub bytes_rx: u64,
     pub bridge_port: u16,
+    pub recent_attempts: Vec<AttemptEvent>,
 }
 
 impl NetTelemetry {
@@ -191,6 +211,18 @@ impl NetTelemetry {
             status_label: RwLock::new("Initializing network core...".to_string()),
             ..Default::default()
         }
+    }
+
+    pub fn record_attempt(&self, ev: AttemptEvent) {
+        let mut ring = self.attempts.lock();
+        if ring.len() >= ATTEMPT_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(ev);
+    }
+
+    pub fn recent_attempts(&self) -> Vec<AttemptEvent> {
+        self.attempts.lock().iter().cloned().collect()
     }
 
     pub fn snapshot(&self) -> NetTelemetrySnapshot {
@@ -208,6 +240,7 @@ impl NetTelemetry {
             pool_hits: self.pool_hits.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
             bridge_port: self.bridge_port.load(Ordering::Relaxed),
+            recent_attempts: self.recent_attempts(),
         }
     }
 }

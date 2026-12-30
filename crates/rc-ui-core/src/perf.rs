@@ -107,6 +107,10 @@ pub struct SupportReportContext {
     pub audio_stage: String,
     pub auth_stage: String,
     pub network_mode: String,
+    pub network_details: String,
+    pub audio_last_error: Option<String>,
+    pub network_routes: Vec<String>,
+    pub network_attempts: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -366,6 +370,18 @@ impl PerfTelemetry {
             sanitize_diagnostic_text(&ctx.auth_stage),
             sanitize_diagnostic_text(&ctx.network_mode)
         ));
+        if !ctx.network_details.is_empty() {
+            out.push_str(&format!(
+                "Network Details: {}\n",
+                sanitize_diagnostic_text(&ctx.network_details)
+            ));
+        }
+        if let Some(ref err) = ctx.audio_last_error {
+            out.push_str(&format!(
+                "Audio Last Error: {}\n",
+                sanitize_diagnostic_text(err)
+            ));
+        }
 
         out.push_str("\n--- Startup Timings ---\n");
         if let Some(ms) = g.startup.storage_open_ms {
@@ -427,6 +443,20 @@ impl PerfTelemetry {
                     ev.duration_ms,
                     sanitize_diagnostic_text(&ev.phase)
                 ));
+            }
+        }
+
+        if !ctx.network_routes.is_empty() {
+            out.push_str("\n--- Network Routes (per Host Group) ---\n");
+            for line in &ctx.network_routes {
+                out.push_str(&format!("{}\n", sanitize_diagnostic_text(line)));
+            }
+        }
+
+        if !ctx.network_attempts.is_empty() {
+            out.push_str("\n--- Recent Network Attempts (up to 20) ---\n");
+            for line in ctx.network_attempts.iter().rev().take(20) {
+                out.push_str(&format!("{}\n", sanitize_diagnostic_text(line)));
             }
         }
 

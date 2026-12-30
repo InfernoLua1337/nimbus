@@ -3759,9 +3759,11 @@ pub fn render_bottom_player(
     cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
     let cur = snap.current_track.clone();
-    let art = app
-        .images
-        .get_or_load_current_track(cur.as_ref().and_then(|t| t.small_artwork_url()).as_deref());
+    let art = app.images.get_or_load_current_track(
+        cur.as_ref()
+            .and_then(|t| t.best_artwork_url().or_else(|| t.small_artwork_url()))
+            .as_deref(),
+    );
     let playing = snap.state.is_active();
     let is_loading = snap.state == rc_audio::PlayState::Loading;
     let transp = rgba_u8(0, 0, 0, 0);

@@ -1,7 +1,9 @@
 use crate::cf_edge::{CloudFrontEdgePool, EdgeProbeResult, is_cloudfront_soundcloud_host};
-use crate::config::{DesyncStrategy, NetConfig, NetMode, NetTelemetry, NetTelemetrySnapshot};
+use crate::config::{
+    AttemptEvent, DesyncStrategy, NetConfig, NetMode, NetTelemetry, NetTelemetrySnapshot,
+};
 use crate::desync::DesyncTcpStream;
-use crate::doh::DohResolver;
+use crate::doh::{DohResolver, filter_system_ips, is_tunnelled_ip};
 use crate::strategy::{
     DiagnosticReport, DiagnosticStep, HostGroup, PersistedStrategyEntry, StrategyCache,
 };
@@ -859,6 +861,15 @@ impl NetClient {
         self.telemetry.snapshot()
     }
 
+    /// Returns cached winning route entries per host group for diagnostics reports.
+    pub fn route_snapshot(&self) -> Vec<(HostGroup, DesyncStrategy, Option<String>, u64)> {
+        self.strategies
+            .export_persisted()
+            .into_iter()
+            .map(|e| (e.group, e.strategy, e.preferred_ip, e.latency_ms))
+            .collect()
+    }
+
     pub fn tls_config(&self) -> Arc<rustls::ClientConfig> {
         self.tls_config.clone()
     }
@@ -904,7 +915,7 @@ impl NetClient {
                 if cfg.use_cf_edge_pool
                     && let Some(edge) = self
                         .cf_pool
-                        .probe_best_edge(&doh_ips, "api-v2.soundcloud.com", cfg.desync)
+                        .probe_best_edge_for(HostGroup::Api, &doh_ips, "api-v2.soundcloud.com", cfg.desync)
                         .await
                 {
                     self.strategies.record(
@@ -1247,7 +1258,7 @@ impl NetClient {
         let ip_block_suspected = !api_tcp_ok || !cdn_tcp_ok;
         let overall_ok = api_ok && audio_cdn_ok && website_ok && assets_ok;
         let active_strategy = self.telemetry.active_strategy.read().clone();
-        let cached_cf = self.cf_pool.cached_edge();
+        let cached_cf = self.cf_pool.cached_edge_for(HostGroup::Api).or_else(|| self.cf_pool.cached_edge());
         let cf_edge_ip = cached_cf
             .as_ref()
             .map(|e| e.ip.to_string())
@@ -1316,11 +1327,12 @@ impl NetClient {
         };
 
         let mut ips = Vec::new();
+        let group = HostGroup::from_host(host);
         if cfg.mode == NetMode::AutoAntiBlock
             && cfg.use_cf_edge_pool
             && is_cloudfront_soundcloud_host(host)
         {
-            if let Some(edge) = self.cf_pool.cached_edge() {
+            if let Some(edge) = self.cf_pool.cached_edge_for(group) {
                 ips.push(edge.ip);
             }
             for ip in self.cf_pool.candidate_ips(&doh_ips) {
@@ -1332,7 +1344,11 @@ impl NetClient {
             ips = doh_ips;
         }
 
-        if ips.is_empty() || (cfg.mode == NetMode::AutoAntiBlock && cfg.use_doh && ips.len() < 4) {
+        let skip_sys = cfg.mode == NetMode::AutoAntiBlock
+            && cfg.use_doh
+            && !ips.is_empty()
+            && self.doh.is_system_distrusted();
+        if !skip_sys && (ips.is_empty() || (cfg.mode == NetMode::AutoAntiBlock && cfg.use_doh && ips.len() < 4)) {
             if let Ok(sys_iter) = tokio::time::timeout(
                 Duration::from_millis(900),
                 tokio::net::lookup_host((host, 443)),
@@ -1340,13 +1356,13 @@ impl NetClient {
             .await
                 && let Ok(sys_addrs) = sys_iter
             {
-                for addr in sys_addrs {
-                    let ip = addr.ip();
-                    let is_bogon = match ip {
-                        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
-                        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-                    };
-                    if !is_bogon && !ips.contains(&ip) {
+                let raw: Vec<IpAddr> = sys_addrs.map(|addr| addr.ip()).collect();
+                let filtered = filter_system_ips(raw.clone());
+                if !raw.is_empty() && filtered.is_empty() && !raw.iter().copied().any(is_tunnelled_ip) {
+                    self.doh.distrust_system(Duration::from_secs(600));
+                }
+                for ip in filtered {
+                    if !ips.contains(&ip) {
                         ips.push(ip);
                     }
                 }
@@ -1804,13 +1820,28 @@ impl NetClient {
                         set.abort_all();
                         self.strategies.record(group, strat, Some(ip), ms);
                         if is_cf {
-                            self.cf_pool.record_winner(EdgeProbeResult {
-                                ip,
-                                strategy: strat,
-                                latency_ms: ms,
-                            });
+                            self.cf_pool.record_winner_for(
+                                group,
+                                EdgeProbeResult {
+                                    ip,
+                                    strategy: strat,
+                                    latency_ms: ms,
+                                },
+                            );
                             *self.telemetry.active_edge_ip.write() = Some(ip.to_string());
                         }
+                        self.telemetry.record_attempt(AttemptEvent {
+                            host: host.to_string(),
+                            group: group.label().to_string(),
+                            ip: Some(ip.to_string()),
+                            strategy: strat.title().to_string(),
+                            stage: "TLS".to_string(),
+                            ok: true,
+                            status: None,
+                            bytes: 0,
+                            ms,
+                            error: None,
+                        });
                         *self.telemetry.active_strategy.write() = strat.title().to_string();
                         self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                         self.telemetry.connected_ok.store(true, Ordering::Relaxed);
@@ -1904,6 +1935,18 @@ impl NetClient {
             "All TLS connection attempts failed"
         );
 
+        self.telemetry.record_attempt(AttemptEvent {
+            host: host.to_string(),
+            group: group.label().to_string(),
+            ip: None,
+            strategy: format!("AutoAntiBlock ({attempts_count} tries)"),
+            stage: "TLS".to_string(),
+            ok: false,
+            status: None,
+            bytes: 0,
+            ms: elapsed_ms,
+            error: Some(primary_cat.clone()),
+        });
         let err = anyhow!(
             "TLS для {host}:{port} не удался ({attempts_count} попыток за {elapsed_ms} мс; категории: {cats_summary}; {fallback_note}; первая: {first_err}; последняя: {last_err})"
         );
@@ -2081,12 +2124,41 @@ impl NetClient {
                     Err(e) => {
                         self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
                         let host_group = HostGroup::from_host(&host);
-                        if proxy_route.is_none()
-                            && host_group == HostGroup::CloudFrontCdn
-                            && let Some(edge) = self.cf_pool.cached_edge()
-                            && is_cloudfront_soundcloud_host(&host)
-                        {
-                            self.cf_pool.mark_bad(edge.ip);
+                        let err_msg = format!("{e:#}");
+                        let err_cat = classify_network_error(&err_msg).to_string();
+                        let route_strat = if proxy_route.is_some() {
+                            "Fallback Proxy".to_string()
+                        } else {
+                            self.strategies
+                                .get(host_group)
+                                .map(|r| r.strategy.title().to_string())
+                                .unwrap_or_else(|| self.telemetry.active_strategy.read().clone())
+                        };
+                        let failed_ip = if proxy_route.is_none() && is_cloudfront_soundcloud_host(&host) {
+                            self.cf_pool.cached_edge_for(host_group).map(|ed| ed.ip)
+                        } else {
+                            None
+                        };
+                        self.telemetry.record_attempt(AttemptEvent {
+                            host: host.clone(),
+                            group: host_group.label().to_string(),
+                            ip: failed_ip.map(|ip| ip.to_string()),
+                            strategy: route_strat,
+                            stage: "HTTP".to_string(),
+                            ok: false,
+                            status: None,
+                            bytes: 0,
+                            ms: now.elapsed().as_millis().max(1) as u64,
+                            error: Some(err_cat),
+                        });
+                        // Drop any stale keep-alive socket for this host after a transport/body failure.
+                        self.pool.idle.lock().remove(&PoolKey {
+                            scheme: scheme.to_string(),
+                            host: host.to_ascii_lowercase(),
+                            port,
+                        });
+                        if let Some(ip) = failed_ip {
+                            self.cf_pool.mark_bad(ip);
                         }
                         self.strategies.invalidate(host_group);
                         if proxy_route.is_some() {

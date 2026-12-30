@@ -221,6 +221,12 @@ fn drain_pending_overlay_toasts(app: &mut NimbusGpuiApp) {
     }
 }
 
+/// Returns true when user is selecting lyric lines for a quote or video snippet.
+pub fn is_quote_mode_active() -> bool {
+    let st = OVERLAY_UI.lock();
+    st.quote_mode || st.quote_range.is_some()
+}
+
 /// Applies click/Shift+click selection logic for 1–4 consecutive Karaoke lyric lines.
 fn select_quote_line(st: &mut OverlayUiState, track_id: u64, idx: usize, shift: bool) {
     if st.quote_track_id != track_id {
@@ -3122,15 +3128,17 @@ pub fn render_karaoke_view(
         }
         stage = stage.child(stack);
 
-        // Subtle floating pill while user is manually scrolling through lyrics (auto-resumes after 1.5s)
-        if is_user_browsing && quote_bar_anim < 0.05 {
+        // Floating pill while user is manually scrolling through lyrics (auto-resumes after 8s of playback idle,
+        // and stays pinned while paused or selecting quote/snippet lines).
+        if is_user_browsing {
             let sync_hkey = crate::views::hover_key_str("kar_resync_btn");
             let sync_ht = crate::views::hover_progress(sync_hkey, 125.0, anim_on);
+            let pill_bottom = if quote_bar_anim >= 0.05 { 72.0 } else { 14.0 };
             stage = stage.child(
                 div()
                     .id("kar_resync_pill")
                     .absolute()
-                    .bottom(px(14.0))
+                    .bottom(px(pill_bottom))
                     .right(px(16.0))
                     .px(px(12.0))
                     .py(px(6.0))
@@ -3167,7 +3175,7 @@ pub fn render_karaoke_view(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_primary)
-                            .child(loc("Resync", "Синхронизация…")),
+                            .child(loc("Current line", "К текущей строке")),
                     ),
             );
         }

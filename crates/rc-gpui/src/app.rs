@@ -3478,8 +3478,60 @@ impl NimbusGpuiApp {
     }
 
     pub fn build_support_report_text(&self, snap: &PlaybackSnapshot) -> String {
-        let cfg = self.hub.api.net().config();
-        let telem = self.hub.api.net().telemetry_snapshot();
+        let net = self.hub.api.net();
+        let cfg = net.config();
+        let telem = net.telemetry_snapshot();
+        let net_env = rc_net::detect_net_env();
+        let network_routes: Vec<String> = net
+            .route_snapshot()
+            .into_iter()
+            .map(|(group, strat, ip, ms)| {
+                format!(
+                    "{}: {} | ip={} | {} ms",
+                    group.label(),
+                    strat.title(),
+                    ip.as_deref().unwrap_or("none"),
+                    ms
+                )
+            })
+            .collect();
+        let network_attempts: Vec<String> = telem
+            .recent_attempts
+            .iter()
+            .map(|ev| {
+                let outcome = if ev.ok {
+                    match ev.status {
+                        Some(code) => format!("OK {code}"),
+                        None => "OK".to_string(),
+                    }
+                } else {
+                    format!("ERR {}", ev.error.as_deref().unwrap_or("unknown"))
+                };
+                format!(
+                    "[{}] {} ({}) via {} ip={} -> {} ({} ms, {} B)",
+                    ev.stage,
+                    ev.host,
+                    ev.group,
+                    ev.strategy,
+                    ev.ip.as_deref().unwrap_or("-"),
+                    outcome,
+                    ev.ms,
+                    ev.bytes
+                )
+            })
+            .collect();
+        let network_details = format!(
+            "edge={} ({} ms) | desync={} | ok={} err={} pool_hits={} rx={} B | env={} | last_err={}",
+            telem.active_edge_ip.as_deref().unwrap_or("none"),
+            telem.edge_latency_ms,
+            telem.desync_active,
+            telem.requests_ok,
+            telem.requests_err,
+            telem.pool_hits,
+            telem.bytes_rx,
+            net_env.summary(),
+            telem.last_error.as_deref().unwrap_or("none")
+        );
         let hz = self.cached_monitor_hz.max(30);
         let ui_mode = match self.theme.mode {
             UiMode::CustomGlassStudio => "Glass Studio",
@@ -3525,6 +3577,10 @@ impl NimbusGpuiApp {
                 "{:?} | strategy={} | doh={}",
                 cfg.mode, telem.active_strategy, telem.doh_provider
             ),
+            network_details,
+            audio_last_error: snap.error.clone(),
+            network_routes,
+            network_attempts,
         };
         self.perf.build_support_report(&ctx)
     }
@@ -4348,10 +4404,15 @@ impl gpui::Render for NimbusGpuiApp {
                 self.lyrics_scroll_target = 0.0;
                 self.lyrics_user_scrolled_at = None;
             } else {
-                // Auto-resume live sync smoothly after 1.5s of scroll inactivity
-                let idle_resumed = self
-                    .lyrics_user_scrolled_at
-                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(1500));
+                // Keep lyrics pinned whenever user is picking quote/snippet lines or playback is paused.
+                // During normal playback browsing, wait a comfortable 8s before smoothly resuming live sync.
+                let hold_manual_scroll = overlays::is_quote_mode_active()
+                    || self.snippet_modal.is_some()
+                    || !snap.state.is_active();
+                let idle_resumed = !hold_manual_scroll
+                    && self
+                        .lyrics_user_scrolled_at
+                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(8));
                 if idle_resumed {
                     self.lyrics_user_scrolled_at = None;
                     self.lyrics_scroll_target = 0.0;
@@ -4443,6 +4504,21 @@ impl gpui::Render for NimbusGpuiApp {
         }
 
         if let Some(ref err) = snap.error {
+            static LAST_LOGGED_AUDIO_ERR: std::sync::OnceLock<parking_lot::Mutex<String>> =
+                std::sync::OnceLock::new();
+            let slot = LAST_LOGGED_AUDIO_ERR.get_or_init(|| parking_lot::Mutex::new(String::new()));
+            let should_record = {
+                let mut prev = slot.lock();
+                if *prev != *err {
+                    *prev = err.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_record {
+                self.perf.record_error("audio", err);
+            }
             self.hub.push_dedup_audio_toast(format!("Audio: {err}"));
         }
 
