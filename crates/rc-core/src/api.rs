@@ -408,7 +408,6 @@ pub struct SoundCloudApi {
     client_id: RwLock<String>,
     client_id_refresh: Mutex<Option<RecentClientIdRefresh>>,
     app_version: RwLock<String>,
-    app_version_refresh: Mutex<Option<Instant>>,
     session_cookies: RwLock<HashMap<String, String>>,
     captcha_gate: Mutex<()>,
     browser_session: Arc<Mutex<Option<crate::captcha::PersistentBrowserSession>>>,
@@ -443,7 +442,6 @@ impl SoundCloudApi {
             client_id: RwLock::new(cached_cid),
             client_id_refresh: Mutex::new(None),
             app_version: RwLock::new(cached_app_version),
-            app_version_refresh: Mutex::new(None),
             session_cookies: RwLock::new(cached_cookies),
             captcha_gate: Mutex::new(()),
             browser_session: Arc::new(Mutex::new(None)),
@@ -552,42 +550,9 @@ impl SoundCloudApi {
         headers
     }
 
+    /// Non-blocking `app_version` lookup: returns the cached value immediately without stalling
+    /// API requests on `soundcloud.com` HTML. Refreshes opportunistically via `refresh_app_version`.
     async fn ensure_app_version(&self) -> String {
-        let current = self.app_version.read().clone();
-        let needs_refresh = current == DEFAULT_APP_VERSION;
-        if !needs_refresh {
-            let last = self.app_version_refresh.lock().await;
-            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(12 * 3600)) {
-                return current;
-            }
-        }
-        let mut last = self.app_version_refresh.lock().await;
-        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(300)) {
-            return self.app_version.read().clone();
-        }
-        *last = Some(Instant::now());
-        drop(last);
-
-        if let Ok((ver_opt, cookies)) = auth::fetch_fresh_app_version(&self.net).await {
-            if !cookies.is_empty() {
-                let snapshot = {
-                    let mut guard = self.session_cookies.write();
-                    if crate::captcha::merge_cookies(&mut guard, &cookies) {
-                        Some(guard.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(updated) = snapshot {
-                    let _ = self.storage.save_session_cookies(&updated);
-                }
-            }
-            if let Some(ver) = ver_opt {
-                let _ = self.storage.save_app_version(&ver);
-                *self.app_version.write() = ver.clone();
-                return ver;
-            }
-        }
         self.app_version.read().clone()
     }
 
@@ -1051,7 +1016,7 @@ impl SoundCloudApi {
             }
             if let Some(recent) = refresh.as_ref()
                 && recent.rejected.as_deref() == rejected
-                && recent.at.elapsed() < Duration::from_secs(5)
+                && recent.at.elapsed() < Duration::from_secs(45)
             {
                 if recent.succeeded && current.len() >= 20 {
                     return Ok(current.clone());
@@ -1181,10 +1146,18 @@ impl SoundCloudApi {
         auth: Option<String>,
         generation: u64,
     ) -> Result<Value> {
-        let cid = self.ensure_client_id().await?;
+        // Prefer cached/configured client_id instantly. When authenticated via OAuth and
+        // client_id isn't cached yet (e.g. soundcloud.com HTML is blocked by ISP), hit
+        // api-v2.soundcloud.com directly with `Authorization: OAuth ...` instead of stalling
+        // every Home / Wave / Library request on soundcloud.com!
+        let cid = match self.cached_or_configured_client_id() {
+            Some(c) => Some(c),
+            None if auth.is_some() => None,
+            None => Some(self.ensure_client_id().await?),
+        };
         let app_ver = self.ensure_app_version().await;
         anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
-        let url = with_client_id_and_version(full.clone(), &cid, &app_ver);
+        let url = with_optional_client_id_and_version(full.clone(), cid.as_deref(), &app_ver);
         let header_pairs = self.build_api_headers(auth.as_deref(), false);
         let headers: Vec<(&str, &str)> = header_pairs
             .iter()
@@ -1196,7 +1169,7 @@ impl SoundCloudApi {
         anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
         if resp.status.as_u16() == 401 || resp.status.as_u16() == 403 {
             // Пробуем обновить client_id 1 раз
-            if let Ok(new_cid) = self.refresh_client_id(Some(&cid)).await {
+            if let Ok(new_cid) = self.refresh_client_id(cid.as_deref()).await {
                 anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
                 let retry_url = with_client_id_and_version(full, &new_cid, &app_ver);
                 let retry_pairs = self.build_api_headers(auth.as_deref(), false);
@@ -1299,14 +1272,11 @@ impl SoundCloudApi {
                 .ok_or(SessionVerifyError::MissingToken)?;
             (*generation, auth)
         };
-        let cid = self
-            .ensure_client_id()
-            .await
-            .map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
+        let cid = self.cached_or_configured_client_id();
         let full =
             official_api_url("/me").map_err(|e| SessionVerifyError::Transient(e.to_string()))?;
         let app_ver = self.ensure_app_version().await;
-        let url = with_client_id_and_version(full.clone(), &cid, &app_ver);
+        let url = with_optional_client_id_and_version(full.clone(), cid.as_deref(), &app_ver);
         let header_pairs = self.build_api_headers(Some(auth.as_str()), false);
         let headers: Vec<(&str, &str)> = header_pairs
             .iter()
@@ -1321,7 +1291,7 @@ impl SoundCloudApi {
         self.capture_response_cookies(&resp.headers);
 
         let final_resp = if resp.status.as_u16() == 401 {
-            match self.refresh_client_id(Some(&cid)).await {
+            match self.refresh_client_id(cid.as_deref()).await {
                 Ok(new_cid) => {
                     let retry_url = with_client_id_and_version(full, &new_cid, &app_ver);
                     let retry = self
@@ -1421,106 +1391,121 @@ impl SoundCloudApi {
     /// Персональные подборки и тренды для главной страницы (без рекламы и промо-блоков).
     pub async fn get_home_shelves(&self) -> Result<Vec<HomeShelf>> {
         let mut shelves = Vec::new();
+        let mut first_err: Option<anyhow::Error> = None;
 
-        if let Ok(val) = self
-            .get_api_value("/mixed-selections?variant_ids=&limit=12")
-            .await
-            && let Some(collection) = val.get("collection").and_then(|c| c.as_array())
-        {
-            for shelf_val in collection {
-                if is_ad_or_promoted(shelf_val) {
-                    continue;
-                }
-                let title = shelf_val
-                    .get("title")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("Подборка")
-                    .to_string();
-                let subtitle = shelf_val
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .map(|s| s.to_string());
-                let mut playlists = Vec::new();
-                let mut tracks = Vec::new();
-                if let Some(items) = shelf_val
-                    .get("items")
-                    .and_then(|i| i.get("collection"))
-                    .and_then(|c| c.as_array())
-                {
-                    for item in items {
-                        if is_ad_or_promoted(item) {
+        // Fetch personalized mixes and trending charts in parallel (2x faster Home load).
+        let (mixed_res, charts_res) = tokio::join!(
+            self.get_api_value("/mixed-selections?variant_ids=&limit=12"),
+            self.get_public_api_value(
+                "/charts?kind=trending&genre=soundcloud%3Agenres%3Aall-music&limit=25",
+            ),
+        );
+
+        match mixed_res {
+            Ok(val) => {
+                if let Some(collection) = val.get("collection").and_then(|c| c.as_array()) {
+                    for shelf_val in collection {
+                        if is_ad_or_promoted(shelf_val) {
                             continue;
                         }
-                        let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-                        if kind == "playlist" || kind == "system-playlist" {
-                            let mut item_val = item.clone();
-                            if item_val.get("urn").is_none()
-                                && let Some(raw_id) = item_val.get("id").and_then(|v| v.as_str()).map(str::to_owned)
-                                && let Some(obj) = item_val.as_object_mut()
-                            {
-                                obj.insert("urn".to_string(), Value::String(raw_id));
-                            }
-                            if let Ok(mut pl) = serde_json::from_value::<Playlist>(item_val)
-                                && !pl.title.is_empty()
-                            {
-                                if pl.kind.is_none() {
-                                    pl.kind = Some(kind.to_string());
-                                }
-                                playlists.push(pl);
-                            }
-                        } else if kind == "track"
-                            && let Ok(tr) = serde_json::from_value::<Track>(item.clone())
-                            && tr.id != 0
-                            && !tr.title.is_empty()
+                        let title = shelf_val
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Подборка")
+                            .to_string();
+                        let subtitle = shelf_val
+                            .get("description")
+                            .and_then(|d| d.as_str())
+                            .map(|s| s.to_string());
+                        let mut playlists = Vec::new();
+                        let mut tracks = Vec::new();
+                        if let Some(items) = shelf_val
+                            .get("items")
+                            .and_then(|i| i.get("collection"))
+                            .and_then(|c| c.as_array())
                         {
-                            tracks.push(tr);
+                            for item in items {
+                                if is_ad_or_promoted(item) {
+                                    continue;
+                                }
+                                let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                if kind == "playlist" || kind == "system-playlist" {
+                                    let mut item_val = item.clone();
+                                    if item_val.get("urn").is_none()
+                                        && let Some(raw_id) =
+                                            item_val.get("id").and_then(|v| v.as_str()).map(str::to_owned)
+                                        && let Some(obj) = item_val.as_object_mut()
+                                    {
+                                        obj.insert("urn".to_string(), Value::String(raw_id));
+                                    }
+                                    if let Ok(mut pl) = serde_json::from_value::<Playlist>(item_val)
+                                        && !pl.title.is_empty()
+                                    {
+                                        if pl.kind.is_none() {
+                                            pl.kind = Some(kind.to_string());
+                                        }
+                                        playlists.push(pl);
+                                    }
+                                } else if kind == "track"
+                                    && let Ok(tr) = serde_json::from_value::<Track>(item.clone())
+                                    && tr.id != 0
+                                    && !tr.title.is_empty()
+                                {
+                                    tracks.push(tr);
+                                }
+                            }
+                        }
+                        if !playlists.is_empty() || !tracks.is_empty() {
+                            shelves.push(HomeShelf {
+                                title,
+                                subtitle,
+                                playlists,
+                                tracks,
+                            });
                         }
                     }
                 }
-                if !playlists.is_empty() || !tracks.is_empty() {
-                    shelves.push(HomeShelf {
-                        title,
-                        subtitle,
-                        playlists,
-                        tracks,
-                    });
-                }
+            }
+            Err(e) => {
+                first_err = Some(e);
             }
         }
 
         // Добавляем полку актуальных трендов / чартов
-        if let Ok(charts) = self
-            .get_public_api_value(
-                "/charts?kind=trending&genre=soundcloud%3Agenres%3Aall-music&limit=25",
-            )
-            .await
-        {
-            let mut chart_tracks = Vec::new();
-            if let Some(coll) = charts.get("collection").and_then(|c| c.as_array()) {
-                for entry in coll {
-                    if is_ad_or_promoted(entry) {
-                        continue;
-                    }
-                    let tr_val = entry.get("track").unwrap_or(entry);
-                    if !is_ad_or_promoted(tr_val)
-                        && let Ok(t) = serde_json::from_value::<Track>(tr_val.clone())
-                        && t.id != 0
-                        && !t.title.is_empty()
-                    {
-                        chart_tracks.push(t);
+        match charts_res {
+            Ok(charts) => {
+                let mut chart_tracks = Vec::new();
+                if let Some(coll) = charts.get("collection").and_then(|c| c.as_array()) {
+                    for entry in coll {
+                        if is_ad_or_promoted(entry) {
+                            continue;
+                        }
+                        let tr_val = entry.get("track").unwrap_or(entry);
+                        if !is_ad_or_promoted(tr_val)
+                            && let Ok(t) = serde_json::from_value::<Track>(tr_val.clone())
+                            && t.id != 0
+                            && !t.title.is_empty()
+                        {
+                            chart_tracks.push(t);
+                        }
                     }
                 }
+                if !chart_tracks.is_empty() {
+                    shelves.insert(
+                        0,
+                        HomeShelf {
+                            title: "Тренды SoundCloud".to_string(),
+                            subtitle: Some("Актуальные хиты без рекламы".to_string()),
+                            playlists: Vec::new(),
+                            tracks: chart_tracks,
+                        },
+                    );
+                }
             }
-            if !chart_tracks.is_empty() {
-                shelves.insert(
-                    0,
-                    HomeShelf {
-                        title: "Тренды SoundCloud".to_string(),
-                        subtitle: Some("Актуальные хиты без рекламы".to_string()),
-                        playlists: Vec::new(),
-                        tracks: chart_tracks,
-                    },
-                );
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
         }
 
@@ -1598,6 +1583,11 @@ impl SoundCloudApi {
             }
         }
 
+        if shelves.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
         Ok(shelves)
     }
 
@@ -3848,7 +3838,15 @@ fn with_client_id(url: Url, cid: &str) -> Url {
     with_client_id_and_version(url, cid, DEFAULT_APP_VERSION)
 }
 
-fn with_client_id_and_version(mut url: Url, cid: &str, app_version: &str) -> Url {
+fn with_client_id_and_version(url: Url, cid: &str, app_version: &str) -> Url {
+    with_optional_client_id_and_version(url, Some(cid), app_version)
+}
+
+fn with_optional_client_id_and_version(
+    mut url: Url,
+    cid: Option<&str>,
+    app_version: &str,
+) -> Url {
     let mut has_version = false;
     let mut has_locale = false;
     let other: Vec<_> = url
@@ -3861,10 +3859,10 @@ fn with_client_id_and_version(mut url: Url, cid: &str, app_version: &str) -> Url
         .collect();
     {
         let mut query = url.query_pairs_mut();
-        query
-            .clear()
-            .extend_pairs(other)
-            .append_pair("client_id", cid);
+        query.clear().extend_pairs(other);
+        if let Some(c) = cid.filter(|s| !s.is_empty()) {
+            query.append_pair("client_id", c);
+        }
         if !has_version {
             query.append_pair("app_version", app_version);
         }

@@ -193,7 +193,7 @@ pub async fn fetch_fresh_app_version(
     net: &NetClient,
 ) -> Result<(Option<String>, std::collections::HashMap<String, String>)> {
     let resp = tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(10),
         net.get_bytes(
             "https://soundcloud.com/",
             &[

@@ -2,7 +2,7 @@ use crate::app::NimbusGpuiApp;
 use crate::assets::icon_svg;
 use crate::theme::{GpuiPalette, rgba_u8};
 use crate::views::{
-    artwork_box, borderless_playlist_tile_arc, borderless_track_tile,
+    action_pill, artwork_box, borderless_playlist_tile_arc, borderless_track_tile,
     horizontal_shelf_scroll, hover_key, hover_key_str, hover_progress, icon_btn_smooth,
     lerp_rgba, set_hover_state, shelf_header_with_arrows, unavailable_badge,
 };
@@ -1401,7 +1401,27 @@ pub fn render_home(
     }
 
     if let Some(ref err) = app.hub.home_error {
-        body_inner = body_inner.child(div().text_xs().text_color(pal.err_red).child(err.clone()));
+        body_inner = body_inner.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(div().flex_1().min_w_0().text_xs().text_color(pal.err_red).child(err.clone()))
+                .child(
+                    action_pill(
+                        "home_retry_btn",
+                        loc("Retry", "Повторить"),
+                        pal.surface,
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.home_error = None;
+                        this.hub.load_home();
+                        cx.notify();
+                    })),
+                ),
+        );
     }
     if app.hub.loading_home && app.hub.home_shelves.is_empty() {
         body_inner = body_inner.child(
@@ -1409,6 +1429,35 @@ pub fn render_home(
                 .text_sm()
                 .text_color(pal.text_secondary)
                 .child(loc("Loading mixes and picks…", "Загрузка миксов и подборок…")),
+        );
+    } else if !app.hub.loading_home && app.hub.home_shelves.is_empty() && app.hub.home_error.is_none() {
+        body_inner = body_inner.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.text_secondary)
+                        .child(loc(
+                            "Could not load mixes yet. Check network or try again.",
+                            "Подборки пока не загрузились. Проверь сеть и попробуй снова.",
+                        )),
+                )
+                .child(
+                    action_pill(
+                        "home_empty_retry_btn",
+                        loc("Retry", "Повторить"),
+                        pal.surface,
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub.load_home();
+                        cx.notify();
+                    })),
+                ),
         );
     }
 
