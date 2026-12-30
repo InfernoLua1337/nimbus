@@ -1230,11 +1230,11 @@ async fn prepare_track(
                     std::process::id()
                 )));
                 tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
+                    std::time::Duration::from_secs(12),
                     net.download_to_file(&cand_url, &audio.0, |_, _| {}),
                 )
                 .await
-                .map_err(|_| anyhow!("Превышено время старта progressive-потока (20с)"))?
+                .map_err(|_| anyhow!("Превышено время старта progressive-потока (12с)"))?
                 .map_err(|e| {
                     let cat = rc_net::classify_network_error(&format!("{e:#}"));
                     anyhow!("Progressive download failed ({cat})")
@@ -1272,38 +1272,47 @@ async fn prepare_track(
         // 3. HLS: decode in order; seek within decoded disk cache; refresh expired CDN URLs.
         let mut stream_url = cand_url;
         let initial_res = match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(12),
             initial_hls_data(&net, &stream_url, &ext_hint, &cancel_flag),
-        ).await.unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS"))) {
+        ).await.unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (12с)"))) {
             Ok(data) => Ok(data),
             Err(first_err) => {
                 if cancel_flag.load(Ordering::Relaxed) {
                     anyhow::bail!("Загрузка трека отменена");
                 }
-                tracing::warn!(
-                    candidate = cand_idx,
-                    ext = %ext_hint,
-                    err = %first_err,
-                    "Initial HLS start failed, refreshing signed URL"
-                );
-                // Refresh once for matching format before falling back to next transcoding candidate
-                if let Ok(fresh_list) = api.resolve_fresh_stream_candidates(&track, data_saver).await
-                    && let Some((fresh_url, true, _)) = fresh_list
-                        .into_iter()
-                        .find(|(_, hls, hint)| *hls && hint == &ext_hint)
-                {
-                    stream_url = fresh_url;
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
-                        initial_hls_data(&net, &stream_url, &ext_hint, &cancel_flag),
-                    )
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS")))
-                        .map_err(|e2| {
-                            anyhow!("first: {first_err}; retry: {e2}")
-                        })
-                } else {
+                let err_text = format!("{first_err:#}");
+                let looks_expired = err_text.contains("403")
+                    || err_text.contains("401")
+                    || err_text.contains("404")
+                    || err_text.contains("410");
+                if !looks_expired {
                     Err(first_err)
+                } else {
+                    tracing::warn!(
+                        candidate = cand_idx,
+                        ext = %ext_hint,
+                        err = %first_err,
+                        "Initial HLS start failed, refreshing signed URL"
+                    );
+                    // Refresh once for matching format before falling back to next transcoding candidate
+                    if let Ok(fresh_list) = api.resolve_fresh_stream_candidates(&track, data_saver).await
+                        && let Some((fresh_url, true, _)) = fresh_list
+                            .into_iter()
+                            .find(|(_, hls, hint)| *hls && hint == &ext_hint)
+                    {
+                        stream_url = fresh_url;
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            initial_hls_data(&net, &stream_url, &ext_hint, &cancel_flag),
+                        )
+                            .await
+                            .unwrap_or_else(|_| Err(anyhow!("Превышено время загрузки HLS (12с)")))
+                            .map_err(|e2| {
+                                anyhow!("first: {first_err}; retry: {e2}")
+                            })
+                    } else {
+                        Err(first_err)
+                    }
                 }
             }
         };

@@ -820,7 +820,18 @@ impl NetClient {
             new_cfg.mode == NetMode::AutoAntiBlock && new_cfg.desync != DesyncStrategy::Disabled,
             Ordering::Relaxed,
         );
-        *self.telemetry.active_strategy.write() = new_cfg.desync.title().to_string();
+        self.telemetry.connected_ok.store(false, Ordering::Relaxed);
+        *self.telemetry.active_edge_ip.write() = None;
+        *self.telemetry.active_strategy.write() = match new_cfg.mode {
+            NetMode::Direct => "Direct (No Desync)".to_string(),
+            NetMode::UpstreamProxy => "Upstream Proxy".to_string(),
+            NetMode::AutoAntiBlock => new_cfg.desync.title().to_string(),
+        };
+        *self.telemetry.status_label.write() = match new_cfg.mode {
+            NetMode::Direct => "Direct mode".to_string(),
+            NetMode::UpstreamProxy => "Proxy mode".to_string(),
+            NetMode::AutoAntiBlock => "Auto bypass (probing…)".to_string(),
+        };
         *self.config.write() = new_cfg;
         self.doh.clear_cache();
         self.cf_pool.clear();
@@ -2069,13 +2080,15 @@ impl NetClient {
                     }
                     Err(e) => {
                         self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
+                        let host_group = HostGroup::from_host(&host);
                         if proxy_route.is_none()
+                            && host_group == HostGroup::CloudFrontCdn
                             && let Some(edge) = self.cf_pool.cached_edge()
                             && is_cloudfront_soundcloud_host(&host)
                         {
                             self.cf_pool.mark_bad(edge.ip);
                         }
-                        self.strategies.invalidate(HostGroup::from_host(&host));
+                        self.strategies.invalidate(host_group);
                         if proxy_route.is_some() {
                             self.working_proxies.write().remove(&host);
                         }

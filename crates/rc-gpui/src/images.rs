@@ -105,7 +105,9 @@ impl GpuiImageStore {
             evictions: 0,
             last_current_cover: None,
             pinned_covers: [None, None],
-            semaphore: Arc::new(tokio::sync::Semaphore::new(12)),
+            // Cap concurrent artwork fetches to 4 so cover storms never saturate DPI-filtered ISPs
+            // or starve audio stream handshakes.
+            semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 

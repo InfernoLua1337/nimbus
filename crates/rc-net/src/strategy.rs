@@ -12,6 +12,7 @@ pub enum HostGroup {
     Api,
     Website,
     WebAssets,
+    ArtworkCdn,
     CloudFrontCdn,
     MediaCdn,
     Lyrics,
@@ -35,7 +36,10 @@ impl HostGroup {
             Self::Website
         } else if h == "a-v2.sndcdn.com" {
             Self::WebAssets
-        } else if h.starts_with("cf-") || h == "i1.sndcdn.com" || h == "wis.sndcdn.com" {
+        } else if h == "i1.sndcdn.com" {
+            // Isolate cover art from audio CDN so image load storms/timeouts never invalidate audio routes.
+            Self::ArtworkCdn
+        } else if h.starts_with("cf-") || h == "wis.sndcdn.com" {
             Self::CloudFrontCdn
         } else if h.ends_with(".sndcdn.com") || h.ends_with(".soundcloud.cloud") {
             Self::MediaCdn
@@ -63,6 +67,7 @@ impl HostGroup {
             Self::Api => "API",
             Self::Website => "Website",
             Self::WebAssets => "Web assets",
+            Self::ArtworkCdn => "Artwork CDN",
             Self::CloudFrontCdn => "CloudFront CDN",
             Self::MediaCdn => "Media CDN",
             Self::Lyrics => "Lyrics",
