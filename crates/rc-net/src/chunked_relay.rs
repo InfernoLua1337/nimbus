@@ -24,7 +24,8 @@ pub const MAX_PARALLEL_PIECES: usize = 6;
 const MAX_PIECE_ATTEMPTS: usize = 4;
 const MAX_TOTAL_RELAY_BYTES: usize = 64 * 1024 * 1024;
 const RELAY_POOL_MAX_IDLE: usize = 12;
-const RELAY_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const RELAY_POOL_IDLE_TTL: Duration = Duration::from_secs(15);
+const RELAY_STALE_CONN_TIMEOUT: Duration = Duration::from_millis(3500);
 
 const END_HEADER: &str = "x-pro-end";
 const TOTAL_HEADER: &str = "x-pro-total";
@@ -317,13 +318,13 @@ async fn relay_http_once(
         Ok(req_builder.body(Full::new(raw_bytes.clone()))?)
     };
 
-    tokio::time::timeout(timeout, async {
-        for attempt in 0..2 {
-            let (mut sender, reused) = if attempt == 0
-                && let Some(warm) = pool.take(&pool_key)
-            {
-                (warm, true)
-            } else {
+    for attempt in 0..2 {
+        let (mut sender, reused) = if attempt == 0
+            && let Some(warm) = pool.take(&pool_key)
+        {
+            (warm, true)
+        } else {
+            let connect_res = tokio::time::timeout(timeout, async {
                 let tcp = TcpStream::connect((host, port))
                     .await
                     .with_context(|| format!("Relay TCP connect failed ({host}:{port})"))?;
@@ -347,15 +348,23 @@ async fn relay_http_once(
                     });
                     s
                 };
-                (s, false)
-            };
+                Ok::<_, anyhow::Error>(s)
+            })
+            .await
+            .context("Relay request timeout")??;
+            (connect_res, false)
+        };
 
-            let req = build_req()?;
-            let resp = match sender.send_request(req).await {
-                Ok(r) => r,
-                Err(_) if reused && attempt == 0 => continue,
-                Err(e) => return Err(e.into()),
-            };
+        // Give reused keep-alive sockets a tight timeout so a half-open Cloudflare/NAT/DPI
+        // socket never stalls the whole request for 12-20s before retrying on a fresh connection.
+        let req_timeout = if reused {
+            timeout.min(RELAY_STALE_CONN_TIMEOUT)
+        } else {
+            timeout
+        };
+        let req = build_req()?;
+        let exchange_res = tokio::time::timeout(req_timeout, async {
+            let resp = sender.send_request(req).await?;
             let status = resp.status();
             let headers = resp.headers().clone();
             let server_close = headers
@@ -364,38 +373,36 @@ async fn relay_http_once(
                 .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
             let mut body_stream = resp.into_body();
             let mut out = bytes::BytesMut::new();
-            let mut read_err = None;
             while let Some(frame) = body_stream.frame().await {
-                match frame {
-                    Ok(f) => {
-                        if let Some(data) = f.data_ref() {
-                            if out.len() + data.len() > MAX_TOTAL_RELAY_BYTES {
-                                return Err(anyhow!("Relay response exceeded safety cap"));
-                            }
-                            out.extend_from_slice(data);
-                        }
+                let f = frame?;
+                if let Some(data) = f.data_ref() {
+                    if out.len() + data.len() > MAX_TOTAL_RELAY_BYTES {
+                        return Err(anyhow!("Relay response exceeded safety cap"));
                     }
-                    Err(e) => {
-                        read_err = Some(e);
-                        break;
-                    }
+                    out.extend_from_slice(data);
                 }
             }
-            if let Some(e) = read_err {
-                if reused && attempt == 0 {
-                    continue;
+            Ok::<_, anyhow::Error>((status, headers, out.freeze(), server_close))
+        })
+        .await;
+
+        match exchange_res {
+            Ok(Ok((status, headers, body_bytes, server_close))) => {
+                if !server_close && sender.is_ready() {
+                    pool.put(pool_key.clone(), sender);
                 }
-                return Err(e.into());
+                return Ok((status, headers, body_bytes));
             }
-            if !server_close && sender.is_ready() {
-                pool.put(pool_key.clone(), sender);
+            Ok(Err(_)) | Err(_) if reused && attempt == 0 => {
+                // Drop the stale/stalled keep-alive socket and immediately retry fresh.
+                drop(sender);
+                continue;
             }
-            return Ok((status, headers, out.freeze()));
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(anyhow!("Relay request timeout")),
         }
-        Err(anyhow!("Relay request exhausted keep-alive retry"))
-    })
-    .await
-    .context("Relay request timeout")?
+    }
+    Err(anyhow!("Relay request exhausted keep-alive retry"))
 }
 
 /// Fetches a SoundCloud HTTPS resource through `rc-relay-server` using adaptive chunked reads.
@@ -434,7 +441,7 @@ pub async fn fetch_via_chunked_relay(
         &format!("{base_path}/open"),
         relay_token,
         Some(open_body),
-        Duration::from_secs(20),
+        Duration::from_secs(10),
     )
     .await?;
     if !status.is_success() {
