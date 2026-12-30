@@ -630,13 +630,13 @@ impl SoundCloudApi {
             (method.to_string(), url.to_string())
         } else {
             let method = if like { "PUT" } else { "DELETE" };
-            let cid = self.ensure_client_id().await?;
+            let cid = self.cached_or_configured_client_id();
             let app_ver = self.ensure_app_version().await;
             let full = official_api_url_with_base(
                 OFFICIAL_API_BASE,
                 &format!("/users/{user_id}/track_likes/{track_id}"),
             )?;
-            let url = with_client_id_and_version(full, &cid, &app_ver);
+            let url = with_optional_client_id_and_version(full, cid.as_deref(), &app_ver);
             (method.to_string(), url.to_string())
         };
 
@@ -730,14 +730,14 @@ impl SoundCloudApi {
                 if !self.has_refresh_session() =>
             {
                 // Retry `/me/track_likes/{track_id}` inside the browser session if `/users/{id}/...` returned 404/405.
-                let cid = self.ensure_client_id().await?;
+                let cid = self.cached_or_configured_client_id();
                 let app_ver = self.ensure_app_version().await;
-                let fallback_url = with_client_id_and_version(
+                let fallback_url = with_optional_client_id_and_version(
                     official_api_url_with_base(
                         OFFICIAL_API_BASE,
                         &format!("/me/track_likes/{track_id}"),
                     )?,
-                    &cid,
+                    cid.as_deref(),
                     &app_ver,
                 );
                 let fallback_req = crate::captcha::BrowserFetchRequest {
@@ -1191,6 +1191,11 @@ impl SoundCloudApi {
         }
 
         if !resp.status.is_success() {
+            if resp.status.as_u16() == 401 && cid.is_none() {
+                return Err(anyhow!(
+                    "Нужен client_id SoundCloud, но soundcloud.com заблокирован провайдером (API и аудио доступны). Укажи прокси/API-релей в Настройках → Импорт и сеть."
+                ));
+            }
             return Err(anyhow!("SoundCloud API ошибка HTTP {}", resp.status));
         }
         resp.json()
@@ -1221,10 +1226,10 @@ impl SoundCloudApi {
         let url = if use_official_oauth_host {
             full
         } else {
-            let cid = self.ensure_client_id().await?;
+            let cid = self.cached_or_configured_client_id();
             let app_ver = self.ensure_app_version().await;
             anyhow::ensure!(*self.session_epoch.lock() == epoch, "Аккаунт изменился");
-            with_client_id_and_version(full, &cid, &app_ver)
+            with_optional_client_id_and_version(full, cid.as_deref(), &app_ver)
         };
         let body_bytes = match json_body {
             Some(v) => Some(Bytes::from(serde_json::to_vec(&v)?)),
@@ -2371,7 +2376,11 @@ impl SoundCloudApi {
             });
         }
 
-        let cid = self.ensure_client_id().await?;
+        let cid = match self.cached_or_configured_client_id() {
+            Some(c) => Some(c),
+            None if auth.is_some() => None,
+            None => Some(self.ensure_client_id().await?),
+        };
         anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
         let mut headers: Vec<(&str, &str)> = vec![
             ("Origin", "https://soundcloud.com"),
@@ -2404,8 +2413,10 @@ impl SoundCloudApi {
                 } else {
                     "mp3".to_string()
                 };
-                let req_url = official_api_url(&transcoding.url).map(|url| {
-                    let mut req_url = with_client_id(url, &cid);
+                let req_url = official_api_url(&transcoding.url).map(|mut req_url| {
+                    if let Some(ref c) = cid {
+                        req_url = with_client_id(req_url, c);
+                    }
                     if let Some(ref ta) = active_track.track_authorization
                         && !ta.is_empty()
                     {
