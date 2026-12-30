@@ -182,20 +182,38 @@ pub fn backdrop_appearance(
         };
     }
     #[cfg(target_os = "windows")]
-    match theme.mode {
-        UiMode::SoundCloudClassic => {
-            if transparent_window {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
+    {
+        // Windows 10's DWM `ACCENT_ENABLE_ACRYLICBLURBEHIND` stutters badly (~5-15 FPS)
+        // when dragging or animating alongside WebView2/D3D11. Keep crisp opaque dark/light
+        // surfaces on Win10; use native Acrylic/Mica on Win11+.
+        let is_win11 = rc_ui_core::win_sys::is_windows_11();
+        match theme.mode {
+            UiMode::SoundCloudClassic => {
+                if transparent_window && is_win11 {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                }
             }
+            UiMode::CustomGlassStudio => match theme.studio.dwm_backdrop {
+                DwmBackdrop::Acrylic => {
+                    if is_win11 {
+                        WindowBackgroundAppearance::Blurred
+                    } else {
+                        WindowBackgroundAppearance::Opaque
+                    }
+                }
+                DwmBackdrop::Mica => {
+                    if is_win11 {
+                        WindowBackgroundAppearance::MicaBackdrop
+                    } else {
+                        WindowBackgroundAppearance::Opaque
+                    }
+                }
+                DwmBackdrop::Transparent => WindowBackgroundAppearance::Transparent,
+                DwmBackdrop::Solid => WindowBackgroundAppearance::Opaque,
+            },
         }
-        UiMode::CustomGlassStudio => match theme.studio.dwm_backdrop {
-            DwmBackdrop::Acrylic => WindowBackgroundAppearance::Blurred,
-            DwmBackdrop::Mica => WindowBackgroundAppearance::MicaBackdrop,
-            DwmBackdrop::Transparent => WindowBackgroundAppearance::Transparent,
-            DwmBackdrop::Solid => WindowBackgroundAppearance::Opaque,
-        },
     }
 }
 

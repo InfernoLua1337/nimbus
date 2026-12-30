@@ -50,15 +50,19 @@ impl DesyncStrategy {
         }
     }
 
-    /// Concrete strategies tested in order/parallel during Auto-Probe.
+    /// Concrete strategies tested during Auto-Probe.
+    /// `Disabled` is placed first so users running zapret/GoodbyeDPI/VPN (or unblocked ISPs)
+    /// connect cleanly without competing userspace fragmentation.
     pub fn all_probe_candidates() -> &'static [DesyncStrategy] {
         &[
+            DesyncStrategy::Disabled,
             DesyncStrategy::TlsSniMultiRecord,
             DesyncStrategy::TlsRecordSplit,
-            DesyncStrategy::TlsRecordMicro,
             DesyncStrategy::SplitSni,
+            DesyncStrategy::TlsRecordMicro,
             DesyncStrategy::Split1Byte,
-            DesyncStrategy::Disabled,
+            DesyncStrategy::MicroChunks(3),
+            DesyncStrategy::MicroChunks(2),
         ]
     }
 }

@@ -48,16 +48,18 @@ pub fn render_auth_screen(
         rgba_u8(255, 255, 255, 42)
     };
 
-    let mut card = div()
-        .relative()
-        .w(px(416.0))
-        .max_w(px(440.0))
-        .p(px(34.0))
-        .rounded(px(card_r))
-        .bg(card_bg)
-        .border_1()
-        .border_color(glass.rim)
-        .shadow(vec![
+    let is_win11 = rc_ui_core::win_sys::is_windows_11();
+    let use_light_shadow = !is_win11 || app.hub.prefs.performance_profile.is_lite();
+    let card_shadows = if use_light_shadow {
+        vec![gpui::BoxShadow {
+            color: rgba_u8(0, 0, 0, primary_shadow_alpha.min(96)).into(),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
+    } else {
+        vec![
             gpui::BoxShadow {
                 color: rgba_u8(0, 0, 0, primary_shadow_alpha).into(),
                 offset: point(px(0.0), px(24.0)),
@@ -72,7 +74,19 @@ pub fn render_auth_screen(
                 spread_radius: px(0.0),
                 inset: true,
             },
-        ])
+        ]
+    };
+
+    let mut card = div()
+        .relative()
+        .w(px(416.0))
+        .max_w(px(440.0))
+        .p(px(34.0))
+        .rounded(px(card_r))
+        .bg(card_bg)
+        .border_1()
+        .border_color(glass.rim)
+        .shadow(card_shadows)
         .flex()
         .flex_col()
         .gap(px(20.0));
@@ -915,7 +929,8 @@ pub fn render_auth_screen(
     }
 
     // Quiet atmospheric depth behind the centered monolith (soft ambient halo + concentric hairline ring)
-    let auth_bg: gpui::Background = if cfg!(target_os = "windows") && !pal.is_legacy {
+    // On Windows 10 we fall back to an opaque smooth gradient to avoid laggy DWM Acrylic blur.
+    let auth_bg: gpui::Background = if cfg!(target_os = "windows") && is_win11 && !pal.is_legacy {
         rgba_u8(0, 0, 0, 0).into()
     } else if pal.is_legacy {
         pal.bg.into()
@@ -932,7 +947,11 @@ pub fn render_auth_screen(
             if pal.is_light { 0.10 } else { 0.10 },
             None,
         );
-        let a = (pal.bg.a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let a = if cfg!(target_os = "windows") && !is_win11 {
+            255
+        } else {
+            (pal.bg.a * 255.0).round().clamp(0.0, 255.0) as u8
+        };
         linear_gradient(
             155.0,
             linear_color_stop(rgba_u8(top[0], top[1], top[2], a), 0.0),

@@ -1398,12 +1398,14 @@ impl SoundCloudApi {
             anyhow!("Введённая строка не похожа на токен SoundCloud (проверь формат токена)")
         })?;
         let generation = *self.session_epoch.lock();
-        let cid = self.ensure_client_id().await?;
+        // Do not hard-fail sign-in if soundcloud.com HTML is blocked by ISP: try verifying
+        // the OAuth token against api-v2.soundcloud.com/me directly when client_id isn't available.
+        let cid = self.ensure_client_id().await.ok();
         let (token, profile) = auth::verify_token(
             &self.net,
             &parsed_token,
-            &cid,
-            self.refresh_client_id(Some(&cid)),
+            cid.as_deref(),
+            self.refresh_client_id(cid.as_deref()),
         )
         .await?;
         let mut current = self.session_epoch.lock();

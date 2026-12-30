@@ -283,9 +283,10 @@ impl DohResolver {
                 other => other,
             };
 
+            // Always try plain TLS (`Disabled`) first so zapret/VPN users aren't disrupted by extra splits.
             let mut strategies = vec![DesyncStrategy::Disabled];
             if eff_desync != DesyncStrategy::Disabled {
-                strategies.insert(0, eff_desync);
+                strategies.push(eff_desync);
             }
 
             // Staggered race: launch the last known working provider immediately,

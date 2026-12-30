@@ -1321,12 +1321,25 @@ impl NetClient {
             ips = doh_ips;
         }
 
-        if ips.is_empty() {
-            let sys: Vec<IpAddr> = tokio::net::lookup_host((host, 443))
-                .await
-                .map(|it| it.map(|s| s.ip()).collect())
-                .unwrap_or_default();
-            ips = sys;
+        if ips.is_empty() || (cfg.mode == NetMode::AutoAntiBlock && cfg.use_doh && ips.len() < 4) {
+            if let Ok(sys_iter) = tokio::time::timeout(
+                Duration::from_millis(900),
+                tokio::net::lookup_host((host, 443)),
+            )
+            .await
+                && let Ok(sys_addrs) = sys_iter
+            {
+                for addr in sys_addrs {
+                    let ip = addr.ip();
+                    let is_bogon = match ip {
+                        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+                        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+                    };
+                    if !is_bogon && !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
         }
 
         if ips.is_empty() {
@@ -1647,17 +1660,13 @@ impl NetClient {
         };
 
         let is_bootstrap = matches!(group, HostGroup::Website | HostGroup::WebAssets);
-        let tls_timeout_ms = if is_bootstrap {
-            cfg.timeout_secs.clamp(5, 8) * 1000
-        } else {
-            3200
-        };
-        let race_budget = Duration::from_secs(cfg.timeout_secs.clamp(6, 16));
+        let race_budget = Duration::from_secs(cfg.timeout_secs.clamp(8, 16));
         let mut attempts_count = 0u32;
         let mut errors: Vec<(String, String)> = Vec::new();
         let mut category_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         // 1. Fast path: try the cached winning strategy + IP first
+        let fast_timeout_ms = if is_bootstrap { 4200 } else { 3200 };
         if let Some(cached) = self.strategies.get(group) {
             let eff_strat = if cfg.desync == DesyncStrategy::Auto {
                 cached.strategy
@@ -1676,7 +1685,7 @@ impl NetClient {
                 port,
                 host.to_string(),
                 eff_strat,
-                tls_timeout_ms.max(4200),
+                fast_timeout_ms,
             )
             .await
             {
@@ -1700,97 +1709,132 @@ impl NetClient {
             }
         }
 
-        // 2. Smart Auto-Probe Race across diverse IPs & strategies with overall budget
-        let strategies: Vec<DesyncStrategy> = if cfg.desync == DesyncStrategy::Auto {
-            DesyncStrategy::all_probe_candidates().to_vec()
-        } else {
-            let mut v = vec![cfg.desync];
-            for fb in [
-                DesyncStrategy::TlsRecordSplit,
-                DesyncStrategy::TlsRecordMicro,
-                DesyncStrategy::Disabled,
-            ] {
-                if !v.contains(&fb) {
-                    v.push(fb);
-                }
-            }
-            v
-        };
-
-        let mut pairs: Vec<(IpAddr, DesyncStrategy)> = Vec::new();
-        let ip_slice = &ips[..ips.len().min(if is_bootstrap { 2 } else { 6 })];
-        for (s_idx, &strat) in strategies.iter().enumerate() {
-            let primary_ip = ip_slice[s_idx % ip_slice.len()];
-            pairs.push((primary_ip, strat));
-            if ip_slice.len() > 1 {
-                let alt_ip = ip_slice[(s_idx + 1) % ip_slice.len()];
-                if alt_ip != primary_ip {
-                    pairs.push((alt_ip, strat));
-                }
-            }
-        }
-
-        let mut set = JoinSet::new();
-        for (ip, strat) in pairs.into_iter().take(12) {
-            let tls = self.tls.clone();
-            let h = host.to_string();
-            set.spawn(async move {
-                Self::try_single_tls(tls, ip, port, h, strat, tls_timeout_ms)
-                    .await
-                    .map(|(stream, ms)| (stream, ip, strat, ms))
-                    .map_err(|e| (strat, e))
-            });
-        }
-
-        let race_deadline = tokio::time::Instant::now() + race_budget;
-        loop {
-            match tokio::time::timeout_at(race_deadline, set.join_next()).await {
-                Ok(Some(Ok(Ok((stream, ip, strat, ms))))) => {
-                    attempts_count += 1;
-                    set.abort_all();
-                    self.strategies.record(group, strat, Some(ip), ms);
-                    if is_cf {
-                        self.cf_pool.record_winner(EdgeProbeResult {
-                            ip,
-                            strategy: strat,
-                            latency_ms: ms,
-                        });
-                        *self.telemetry.active_edge_ip.write() = Some(ip.to_string());
+        // 2. Two-wave Smart Auto-Probe Race across diverse IPs & strategies:
+        //    - Wave 1 always includes `Disabled` first so zapret / GoodbyeDPI / VPN users
+        //      connect cleanly with zero competing userspace fragmentation, alongside core splits.
+        //    - Wave 2 fires aggressive splits (`TlsRecordMicro`, `Split1Byte`, `MicroChunks(3/2)`)
+        //      only if Wave 1 completely fails under harsh ISP DPI.
+        let (wave1_strats, wave2_strats): (Vec<DesyncStrategy>, Vec<DesyncStrategy>) =
+            if cfg.desync == DesyncStrategy::Auto {
+                (
+                    vec![
+                        DesyncStrategy::Disabled,
+                        DesyncStrategy::TlsSniMultiRecord,
+                        DesyncStrategy::TlsRecordSplit,
+                        DesyncStrategy::SplitSni,
+                    ],
+                    vec![
+                        DesyncStrategy::TlsRecordMicro,
+                        DesyncStrategy::Split1Byte,
+                        DesyncStrategy::MicroChunks(3),
+                        DesyncStrategy::MicroChunks(2),
+                    ],
+                )
+            } else {
+                let mut w1 = vec![cfg.desync];
+                for fb in [DesyncStrategy::Disabled, DesyncStrategy::TlsRecordSplit] {
+                    if !w1.contains(&fb) {
+                        w1.push(fb);
                     }
-                    *self.telemetry.active_strategy.write() = strat.title().to_string();
-                    self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
-                    self.telemetry.connected_ok.store(true, Ordering::Relaxed);
-                    tracing::info!(
-                        "Auto-probe winner for {} ({}): {} via {} ({} ms)",
-                        host,
-                        group.label(),
-                        strat.title(),
-                        ip,
-                        ms
-                    );
-                    return Ok((stream, format!("{} ({ip})", strat.title()), attempts_count));
                 }
-                Ok(Some(Ok(Err((strat, e))))) => {
-                    attempts_count += 1;
-                    let msg = e.to_string();
-                    *category_counts.entry(classify_network_error(&msg)).or_insert(0) += 1;
-                    errors.push((strat.title().to_string(), msg));
+                let mut w2 = Vec::new();
+                for fb in [
+                    DesyncStrategy::TlsRecordMicro,
+                    DesyncStrategy::MicroChunks(3),
+                ] {
+                    if !w1.contains(&fb) {
+                        w2.push(fb);
+                    }
                 }
-                Ok(Some(Err(e))) => {
-                    attempts_count += 1;
-                    let msg = format!("TLS task: {e}");
-                    *category_counts.entry("TLS task").or_insert(0) += 1;
-                    errors.push(("Task".to_string(), msg));
+                (w1, w2)
+            };
+
+        let max_ips = if is_bootstrap { 4 } else { 6 };
+        let ip_slice = &ips[..ips.len().min(max_ips)];
+        let race_deadline = tokio::time::Instant::now() + race_budget;
+        let waves: &[(&[DesyncStrategy], u64)] = &[
+            (&wave1_strats, if is_bootstrap { 3800 } else { 3000 }),
+            (&wave2_strats, if is_bootstrap { 4500 } else { 3600 }),
+        ];
+
+        for (wave_strats, wave_timeout_ms) in waves {
+            if wave_strats.is_empty() || tokio::time::Instant::now() >= race_deadline {
+                break;
+            }
+            let mut pairs: Vec<(IpAddr, DesyncStrategy)> = Vec::new();
+            for (s_idx, &strat) in wave_strats.iter().enumerate() {
+                let primary_ip = ip_slice[s_idx % ip_slice.len()];
+                pairs.push((primary_ip, strat));
+                if ip_slice.len() > 1 {
+                    let alt_ip = ip_slice[(s_idx + 1) % ip_slice.len()];
+                    if alt_ip != primary_ip {
+                        pairs.push((alt_ip, strat));
+                    }
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    set.abort_all();
-                    *category_counts.entry("Route budget timeout").or_insert(0) += 1;
-                    errors.push((
-                        "Budget".to_string(),
-                        format!("Route probe exceeded {}s budget", race_budget.as_secs()),
-                    ));
-                    break;
+            }
+
+            let mut set = JoinSet::new();
+            for (ip, strat) in pairs.into_iter().take(10) {
+                let tls = self.tls.clone();
+                let h = host.to_string();
+                let to = *wave_timeout_ms;
+                set.spawn(async move {
+                    Self::try_single_tls(tls, ip, port, h, strat, to)
+                        .await
+                        .map(|(stream, ms)| (stream, ip, strat, ms))
+                        .map_err(|e| (strat, e))
+                });
+            }
+
+            loop {
+                match tokio::time::timeout_at(race_deadline, set.join_next()).await {
+                    Ok(Some(Ok(Ok((stream, ip, strat, ms))))) => {
+                        attempts_count += 1;
+                        set.abort_all();
+                        self.strategies.record(group, strat, Some(ip), ms);
+                        if is_cf {
+                            self.cf_pool.record_winner(EdgeProbeResult {
+                                ip,
+                                strategy: strat,
+                                latency_ms: ms,
+                            });
+                            *self.telemetry.active_edge_ip.write() = Some(ip.to_string());
+                        }
+                        *self.telemetry.active_strategy.write() = strat.title().to_string();
+                        self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
+                        self.telemetry.connected_ok.store(true, Ordering::Relaxed);
+                        tracing::info!(
+                            "Auto-probe winner for {} ({}): {} via {} ({} ms)",
+                            host,
+                            group.label(),
+                            strat.title(),
+                            ip,
+                            ms
+                        );
+                        return Ok((stream, format!("{} ({ip})", strat.title()), attempts_count));
+                    }
+                    Ok(Some(Ok(Err((strat, e))))) => {
+                        attempts_count += 1;
+                        let msg = e.to_string();
+                        *category_counts.entry(classify_network_error(&msg)).or_insert(0) += 1;
+                        errors.push((strat.title().to_string(), msg));
+                    }
+                    Ok(Some(Err(e))) => {
+                        attempts_count += 1;
+                        let msg = format!("TLS task: {e}");
+                        *category_counts.entry("TLS task").or_insert(0) += 1;
+                        errors.push(("Task".to_string(), msg));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        set.abort_all();
+                        *category_counts.entry("Route budget timeout").or_insert(0) += 1;
+                        errors.push((
+                            "Budget".to_string(),
+                            format!("Route probe exceeded {}s budget", race_budget.as_secs()),
+                        ));
+                        break;
+                    }
                 }
             }
         }

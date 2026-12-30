@@ -42,7 +42,7 @@ pub fn monitor_refresh_hz(_hwnd: isize) -> u32 {
 }
 
 #[cfg(target_os = "windows")]
-pub fn windows_version_string() -> String {
+fn windows_version_tuple() -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     #[repr(C)]
     struct RtlOsVersionInfoW {
@@ -64,19 +64,41 @@ pub fn windows_version_string() -> String {
             let mut info: RtlOsVersionInfoW = std::mem::zeroed();
             info.dw_os_version_info_size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
             if rtl_get_version(&mut info) == 0 {
-                let win_name = if info.dw_major_version == 10 && info.dw_build_number >= 22000 {
-                    "Windows 11"
-                } else if info.dw_major_version == 10 {
-                    "Windows 10"
-                } else {
-                    "Windows"
-                };
-                return format!(
-                    "{win_name} ({}.{}.{})",
-                    info.dw_major_version, info.dw_minor_version, info.dw_build_number
-                );
+                return Some((info.dw_major_version, info.dw_minor_version, info.dw_build_number));
             }
         }
+    }
+    None
+}
+
+/// Returns true on Windows 11 (build >= 22000). Cached once via `OnceLock`.
+/// Used to avoid Windows 10's notoriously laggy DWM `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
+pub fn is_windows_11() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        static IS_WIN11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_WIN11.get_or_init(|| {
+            windows_version_tuple()
+                .is_some_and(|(maj, _, build)| maj > 10 || (maj == 10 && build >= 22000))
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn windows_version_string() -> String {
+    if let Some((maj, min, build)) = windows_version_tuple() {
+        let win_name = if maj == 10 && build >= 22000 {
+            "Windows 11"
+        } else if maj == 10 {
+            "Windows 10"
+        } else {
+            "Windows"
+        };
+        return format!("{win_name} ({maj}.{min}.{build})");
     }
     "Windows (unknown build)".to_string()
 }

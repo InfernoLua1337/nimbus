@@ -63,64 +63,82 @@ pub fn parse_oauth_token_input(raw: &str) -> Option<String> {
     clean(raw)
 }
 
-/// Автоматически извлекает актуальный публичный `client_id` из JS-бандлов `soundcloud.com`.
+/// Автоматически извлекает актуальный публичный `client_id` из JS-бандлов `soundcloud.com`
+/// (с резервным переходом на `m.soundcloud.com`, если основной домен заблокирован провайдером).
 pub async fn fetch_fresh_client_id(net: &NetClient) -> Result<String> {
-    // NetClient already retries GET requests. Do not start a second outer retry loop.
-    let html_resp = tokio::time::timeout(
-        Duration::from_secs(40),
-        net.get_bytes("https://soundcloud.com/", &[]),
-    )
-    .await
-    .context("Таймаут загрузки soundcloud.com (40 с), этап получения client_id")?
-    .context("Не удалось загрузить soundcloud.com для получения client_id")?;
-    if !html_resp.status.is_success() {
-        anyhow::bail!(
-            "SoundCloud вернул HTTP {} при получении client_id",
-            html_resp.status
-        );
-    }
-    let html = html_resp.text()?;
-
-    let mut script_urls = Vec::new();
-    let mut rest = html.as_str();
-    let marker = "https://a-v2.sndcdn.com/assets/";
-    while let Some(idx) = rest.find(marker) {
-        let after = &rest[idx..];
-        if let Some(end) = after.find(['"', '\'']) {
-            let candidate = &after[..end];
-            if candidate.ends_with(".js") && !script_urls.contains(&candidate.to_string()) {
-                script_urls.push(candidate.to_string());
+    let mut last_err: Option<anyhow::Error> = None;
+    for page_url in ["https://soundcloud.com/", "https://m.soundcloud.com/"] {
+        let html_resp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            net.get_bytes(page_url, &[]),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = Some(e.context(format!("Не удалось загрузить {page_url} для получения client_id")));
+                continue;
             }
-            rest = &after[end..];
-        } else {
-            break;
-        }
-    }
-
-    let candidates: Vec<String> = script_urls.into_iter().rev().take(10).collect();
-    let mut fetches = futures_util::stream::iter(candidates)
-        .map(|url| async move {
-            let resp = tokio::time::timeout(Duration::from_secs(15), net.get_bytes(&url, &[]))
-                .await
-                .ok()?
-                .ok()?;
-            if !resp.status.is_success() {
-                return None;
+            Err(_) => {
+                last_err = Some(anyhow!("Таймаут загрузки {page_url} (12 с), этап получения client_id"));
+                continue;
             }
-            let js = resp.text().ok()?;
-            extract_client_id_from_js(&js)
-        })
-        .buffer_unordered(4);
-
-    while let Some(found) = fetches.next().await {
-        if let Some(cid) = found {
-            return Ok(cid);
+        };
+        if !html_resp.status.is_success() {
+            last_err = Some(anyhow!(
+                "SoundCloud ({page_url}) вернул HTTP {} при получении client_id",
+                html_resp.status
+            ));
+            continue;
         }
+        let Ok(html) = html_resp.text() else {
+            continue;
+        };
+
+        let mut script_urls = Vec::new();
+        let mut rest = html.as_str();
+        let marker = "https://a-v2.sndcdn.com/assets/";
+        while let Some(idx) = rest.find(marker) {
+            let after = &rest[idx..];
+            if let Some(end) = after.find(['"', '\'']) {
+                let candidate = &after[..end];
+                if candidate.ends_with(".js") && !script_urls.contains(&candidate.to_string()) {
+                    script_urls.push(candidate.to_string());
+                }
+                rest = &after[end..];
+            } else {
+                break;
+            }
+        }
+
+        let candidates: Vec<String> = script_urls.into_iter().rev().take(10).collect();
+        let mut fetches = futures_util::stream::iter(candidates)
+            .map(|url| async move {
+                let resp = tokio::time::timeout(Duration::from_secs(15), net.get_bytes(&url, &[]))
+                    .await
+                    .ok()?
+                    .ok()?;
+                if !resp.status.is_success() {
+                    return None;
+                }
+                let js = resp.text().ok()?;
+                extract_client_id_from_js(&js)
+            })
+            .buffer_unordered(4);
+
+        while let Some(found) = fetches.next().await {
+            if let Some(cid) = found {
+                return Ok(cid);
+            }
+        }
+        last_err = Some(anyhow!(
+            "Не удалось автоматически получить client_id со страницы {page_url}"
+        ));
     }
 
-    Err(anyhow!(
-        "Не удалось автоматически получить client_id со страницы SoundCloud"
-    ))
+    Err(last_err.unwrap_or_else(|| {
+        anyhow!("Не удалось автоматически получить client_id со страницы SoundCloud")
+    }))
 }
 
 pub fn extract_client_id_from_js(js: &str) -> Option<String> {
@@ -266,7 +284,7 @@ pub fn open_in_default_browser(url: &str) -> bool {
 pub(crate) async fn verify_token(
     net: &NetClient,
     raw_input: &str,
-    client_id: &str,
+    client_id: Option<&str>,
     refresh_client_id: impl Future<Output = Result<String>>,
 ) -> Result<(String, UserProfile)> {
     let token = parse_oauth_token_input(raw_input)
@@ -282,7 +300,10 @@ pub(crate) async fn verify_token(
         ("Referer", "https://soundcloud.com/"),
     ];
 
-    let url = format!("{base}/me?client_id={client_id}");
+    let url = match client_id.filter(|s| s.len() >= 20) {
+        Some(cid) => format!("{base}/me?client_id={cid}"),
+        None => format!("{base}/me"),
+    };
     let mut resp = net
         .get_bytes(&url, &headers)
         .await

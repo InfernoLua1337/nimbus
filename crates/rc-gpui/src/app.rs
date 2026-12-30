@@ -4897,8 +4897,13 @@ impl gpui::Render for NimbusGpuiApp {
         let active_audio_anim = snap.state.is_active() && !is_lite && anim_on && !gm_active;
         let win_minimized = cur_sz[0] < 16.0 || cur_sz[1] < 16.0;
         let active_season = self.season_state.active_season(self.season_mode);
-        let season_anim_active =
-            active_season.is_active() && anim_on && !gm_active && win_focused && !win_minimized;
+        let signing_in_overlay = matches!(self.hub.auth, AuthPhase::SigningIn);
+        let season_anim_active = active_season.is_active()
+            && anim_on
+            && !gm_active
+            && win_focused
+            && !win_minimized
+            && !signing_in_overlay;
         if season_anim_active {
             self.season_state.step(dt_s, active_season);
         }
@@ -5335,8 +5340,18 @@ impl gpui::Render for NimbusGpuiApp {
             }
             if bg_slow_anim && !high_hz {
                 // Smooth ~30 FPS (15 FPS Lite) for snow & calm paused ambient/lava without burning 144-240 Hz.
-                let target_ms = if is_lite { 66 } else { 33 };
+                // Use 29ms (instead of 33ms) so OS timer jitter on 60Hz displays lands cleanly on the
+                // 33.3ms (2-VSync) slot instead of slipping to 50.0ms (3-VSync / 20 FPS).
+                let target_ms = if is_lite { 62 } else { 29 };
                 out = cap_after(out, target_ms);
+            }
+            if matches!(self.hub.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved)
+                && win_focused
+                && !win_minimized
+                && !high_hz
+            {
+                // Gentle ~18 FPS spinner while WebView2 sign-in window is open so DWM/GPU stays smooth.
+                out = cap_after(out, 55);
             }
             if self.active_field != ActiveTextField::None && win_focused && !high_hz {
                 // Keep text cursor blinking crisply at 2 Hz instead of 240 Hz.
