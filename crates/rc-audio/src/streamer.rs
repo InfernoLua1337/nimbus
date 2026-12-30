@@ -1713,7 +1713,7 @@ async fn load_hls_playlist(
             is_allowed_hls_scheme(&url),
             "manifest: HLS playlist must use HTTPS"
         );
-        let r = tokio::time::timeout(Duration::from_secs(20), net.get_bytes(url.as_str(), &[]))
+        let r = tokio::time::timeout(Duration::from_secs(25), net.get_bytes(url.as_str(), &[]))
             .await
             .map_err(|_| anyhow!("manifest: timeout"))?
             .map_err(|e| {
@@ -1979,7 +1979,7 @@ async fn fetch_segment_status(
             return Err(SegmentError::Cancelled);
         }
         match tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(22),
             net.get_bytes(url, headers.as_ref().map_or(&[], |h| &h[..])),
         )
         .await

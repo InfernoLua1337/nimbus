@@ -767,6 +767,7 @@ pub struct NetClient {
     cf_pool: CloudFrontEdgePool,
     strategies: StrategyCache,
     working_proxies: RwLock<HashMap<String, Instant>>,
+    relay_pinned: RwLock<HashMap<HostGroup, Instant>>,
     pool: ConnectionPool,
     relay_piece_size: Arc<crate::chunked_relay::PieceSize>,
     outbound_sem: Arc<Semaphore>,
@@ -802,6 +803,7 @@ impl NetClient {
             cf_pool: CloudFrontEdgePool::new(tls_config.clone()),
             strategies: StrategyCache::default(),
             working_proxies: RwLock::new(HashMap::new()),
+            relay_pinned: RwLock::new(HashMap::new()),
             pool: ConnectionPool::new(),
             relay_piece_size: Arc::new(crate::chunked_relay::PieceSize::new()),
             outbound_sem: Arc::new(Semaphore::new(48)),
@@ -842,6 +844,7 @@ impl NetClient {
         self.strategies.clear();
         self.pool.clear();
         self.working_proxies.write().clear();
+        self.relay_pinned.write().clear();
     }
 
     pub fn export_strategy_cache(&self) -> Vec<PersistedStrategyEntry> {
@@ -895,6 +898,7 @@ impl NetClient {
         self.strategies.clear();
         self.pool.clear();
         self.working_proxies.write().clear();
+        self.relay_pinned.write().clear();
         self.probe_connectivity().await
     }
 
@@ -1965,6 +1969,102 @@ impl NetClient {
         Err((err, format!("AutoAntiBlock ({cats_summary})"), attempts_count, primary_cat))
     }
 
+    fn relay_cfg_for(&self, url: &str) -> Option<(String, Option<String>)> {
+        let cfg = self.config.read();
+        if cfg.mode != NetMode::AutoAntiBlock || !crate::chunked_relay::is_relay_allowed_url(url) {
+            return None;
+        }
+        cfg.chunked_relay_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|base| (base.to_owned(), cfg.chunked_relay_token.clone()))
+    }
+
+    fn is_relay_pinned(&self, group: HostGroup) -> bool {
+        self.relay_pinned
+            .read()
+            .get(&group)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(600))
+    }
+
+    fn pin_relay(&self, group: HostGroup) {
+        self.relay_pinned.write().insert(group, Instant::now());
+    }
+
+    fn unpin_relay(&self, group: HostGroup) {
+        self.relay_pinned.write().remove(&group);
+    }
+
+    async fn try_chunked_relay(
+        &self,
+        host: &str,
+        host_group: HostGroup,
+        relay_base: &str,
+        relay_token: Option<&str>,
+        method: &Method,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Bytes>,
+    ) -> Result<HttpResponse> {
+        let r_start = Instant::now();
+        match crate::chunked_relay::fetch_via_chunked_relay(
+            &self.tls,
+            &self.relay_piece_size,
+            relay_base,
+            relay_token,
+            method,
+            url,
+            extra_headers,
+            body,
+        )
+        .await
+        {
+            Ok((status, headers, raw)) => {
+                let decoded = decode_content_encoding(&headers, raw)?;
+                let ok = status.is_success() || status.is_redirection();
+                if ok || status.as_u16() < 500 {
+                    self.pin_relay(host_group);
+                }
+                self.telemetry.record_attempt(AttemptEvent {
+                    host: host.to_string(),
+                    group: host_group.label().to_string(),
+                    ip: None,
+                    strategy: "Chunked Relay".to_string(),
+                    stage: "RELAY".to_string(),
+                    ok,
+                    status: Some(status.as_u16()),
+                    bytes: decoded.len() as u64,
+                    ms: r_start.elapsed().as_millis().max(1) as u64,
+                    error: (!ok).then(|| format!("HTTP {}", status.as_u16())),
+                });
+                *self.telemetry.active_strategy.write() = "Chunked Relay".to_string();
+                self.telemetry.connected_ok.store(true, Ordering::Relaxed);
+                Ok(HttpResponse {
+                    status,
+                    headers,
+                    body: decoded,
+                })
+            }
+            Err(re) => {
+                self.unpin_relay(host_group);
+                self.telemetry.record_attempt(AttemptEvent {
+                    host: host.to_string(),
+                    group: host_group.label().to_string(),
+                    ip: None,
+                    strategy: "Chunked Relay".to_string(),
+                    stage: "RELAY".to_string(),
+                    ok: false,
+                    status: None,
+                    bytes: 0,
+                    ms: r_start.elapsed().as_millis().max(1) as u64,
+                    error: Some(classify_network_error(&format!("{re:#}")).to_string()),
+                });
+                Err(re)
+            }
+        }
+    }
+
     pub async fn get_bytes(
         &self,
         url: &str,
@@ -2078,114 +2178,149 @@ impl NetClient {
                 .context("Network request deadline exceeded in queue")?
                 .map_err(|_| anyhow!("Network semaphore closed"))?;
 
+            let host_group = HostGroup::from_host(&host);
+            let relay_cfg = self.relay_cfg_for(parsed.as_str());
             let mut resp_opt = None;
             let mut last_err = None;
-            let max_attempts = if matches!(method, Method::GET | Method::HEAD) {
-                2
-            } else {
-                1
-            };
-            let proxy = (max_attempts > 1).then(|| self.fallback_proxy(scheme)).flatten();
-            let proxy_first = proxy.is_some() && self.prefers_proxy(&host);
-            for attempt in 0..max_attempts {
-                let use_proxy = if proxy_first { attempt == 0 } else { attempt > 0 };
-                let proxy_route = if use_proxy { proxy.as_deref() } else { None };
-                let retry_available = attempt + 1 < max_attempts;
-                let now = tokio::time::Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
-                let attempt_deadline = if retry_available && remaining > Duration::from_secs(8) {
-                    // A route that stalls should leave time for a fresh connection.
-                    now + remaining.mul_f32(0.65)
-                } else {
-                    deadline
-                };
-                match tokio::time::timeout_at(
-                    attempt_deadline,
-                    self.execute_pooled(
-                        scheme,
+
+            // Fast path: if this host group is already pinned to the chunked relay, skip dead direct probes!
+            if let Some((ref relay_base, ref relay_token)) = relay_cfg
+                && self.is_relay_pinned(host_group)
+            {
+                match self
+                    .try_chunked_relay(
                         &host,
-                        port,
-                        &build_req,
-                        matches!(method, Method::GET | Method::HEAD),
-                        proxy_route,
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("Network request deadline exceeded")))
+                        host_group,
+                        relay_base,
+                        relay_token.as_deref(),
+                        &method,
+                        parsed.as_str(),
+                        extra_headers,
+                        body.as_ref(),
+                    )
+                    .await
                 {
-                    Ok(r) => {
-                        if retry_available
-                            && matches!(r.status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
-                        {
+                    Ok(r) => resp_opt = Some(r),
+                    Err(e) => {
+                        tracing::warn!(host = %host, err = %e, "Pinned chunked relay failed; falling back to direct");
+                    }
+                }
+            }
+
+            if resp_opt.is_none() {
+                let has_relay = relay_cfg.is_some();
+                let max_attempts = if matches!(method, Method::GET | Method::HEAD) && !has_relay {
+                    2
+                } else {
+                    1
+                };
+                let proxy = (matches!(method, Method::GET | Method::HEAD))
+                    .then(|| self.fallback_proxy(scheme))
+                    .flatten();
+                let proxy_first = proxy.is_some() && self.prefers_proxy(&host);
+                for attempt in 0..max_attempts {
+                    let use_proxy = if proxy_first { attempt == 0 } else { attempt > 0 };
+                    let proxy_route = if use_proxy { proxy.as_deref() } else { None };
+                    let retry_available = attempt + 1 < max_attempts;
+                    let now = tokio::time::Instant::now();
+                    let remaining = deadline.saturating_duration_since(now);
+                    let attempt_deadline = if has_relay && proxy_route.is_none() {
+                        // Fail over to the chunked relay quickly (8s) so caller HLS timeouts (15-24s)
+                        // never cancel the request before the relay gets a chance to run!
+                        now + remaining.min(Duration::from_secs(8))
+                    } else if retry_available && remaining > Duration::from_secs(8) {
+                        // A route that stalls should leave time for a fresh connection.
+                        now + remaining.mul_f32(0.65)
+                    } else {
+                        deadline
+                    };
+                    match tokio::time::timeout_at(
+                        attempt_deadline,
+                        self.execute_pooled(
+                            scheme,
+                            &host,
+                            port,
+                            &build_req,
+                            matches!(method, Method::GET | Method::HEAD),
+                            proxy_route,
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("Network request deadline exceeded")))
+                    {
+                        Ok(r) => {
+                            if retry_available
+                                && matches!(r.status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
+                            {
+                                self.pool.idle.lock().remove(&PoolKey {
+                                    scheme: scheme.to_string(),
+                                    host: host.to_ascii_lowercase(),
+                                    port,
+                                });
+                                last_err = Some(anyhow!("Upstream gateway error: {}", r.status));
+                                continue;
+                            }
+                            if let Some(proxy) = proxy_route
+                                && (r.status.is_success() || r.status.is_redirection())
+                            {
+                                self.remember_proxy(&host, proxy);
+                            }
+                            resp_opt = Some(r);
+                            break;
+                        }
+                        Err(e) => {
+                            self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
+                            let err_msg = format!("{e:#}");
+                            let err_cat = classify_network_error(&err_msg).to_string();
+                            let route_strat = if proxy_route.is_some() {
+                                "Fallback Proxy".to_string()
+                            } else {
+                                self.strategies
+                                    .get(host_group)
+                                    .map(|r| r.strategy.title().to_string())
+                                    .unwrap_or_else(|| self.telemetry.active_strategy.read().clone())
+                            };
+                            let failed_ip = if proxy_route.is_none() && is_cloudfront_soundcloud_host(&host) {
+                                self.cf_pool.cached_edge_for(host_group).map(|ed| ed.ip)
+                            } else {
+                                None
+                            };
+                            self.telemetry.record_attempt(AttemptEvent {
+                                host: host.clone(),
+                                group: host_group.label().to_string(),
+                                ip: failed_ip.map(|ip| ip.to_string()),
+                                strategy: route_strat,
+                                stage: "HTTP".to_string(),
+                                ok: false,
+                                status: None,
+                                bytes: 0,
+                                ms: now.elapsed().as_millis().max(1) as u64,
+                                error: Some(err_cat),
+                            });
+                            // Drop any stale keep-alive socket for this host after a transport/body failure.
                             self.pool.idle.lock().remove(&PoolKey {
                                 scheme: scheme.to_string(),
                                 host: host.to_ascii_lowercase(),
                                 port,
                             });
-                            last_err = Some(anyhow!("Upstream gateway error: {}", r.status));
-                            continue;
-                        }
-                        if let Some(proxy) = proxy_route
-                            && (r.status.is_success() || r.status.is_redirection())
-                        {
-                            self.remember_proxy(&host, proxy);
-                        }
-                        resp_opt = Some(r);
-                        break;
-                    }
-                    Err(e) => {
-                        self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
-                        let host_group = HostGroup::from_host(&host);
-                        let err_msg = format!("{e:#}");
-                        let err_cat = classify_network_error(&err_msg).to_string();
-                        let route_strat = if proxy_route.is_some() {
-                            "Fallback Proxy".to_string()
-                        } else {
-                            self.strategies
-                                .get(host_group)
-                                .map(|r| r.strategy.title().to_string())
-                                .unwrap_or_else(|| self.telemetry.active_strategy.read().clone())
-                        };
-                        let failed_ip = if proxy_route.is_none() && is_cloudfront_soundcloud_host(&host) {
-                            self.cf_pool.cached_edge_for(host_group).map(|ed| ed.ip)
-                        } else {
-                            None
-                        };
-                        self.telemetry.record_attempt(AttemptEvent {
-                            host: host.clone(),
-                            group: host_group.label().to_string(),
-                            ip: failed_ip.map(|ip| ip.to_string()),
-                            strategy: route_strat,
-                            stage: "HTTP".to_string(),
-                            ok: false,
-                            status: None,
-                            bytes: 0,
-                            ms: now.elapsed().as_millis().max(1) as u64,
-                            error: Some(err_cat),
-                        });
-                        // Drop any stale keep-alive socket for this host after a transport/body failure.
-                        self.pool.idle.lock().remove(&PoolKey {
-                            scheme: scheme.to_string(),
-                            host: host.to_ascii_lowercase(),
-                            port,
-                        });
-                        if let Some(ip) = failed_ip {
-                            self.cf_pool.mark_bad(ip);
-                        }
-                        self.strategies.invalidate(host_group);
-                        if proxy_route.is_some() {
-                            self.working_proxies.write().remove(&host);
-                        }
-                        last_err = Some(e);
-                        if retry_available {
-                            // Stagger retries from concurrent callers without retrying mutations.
-                            let jitter = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 151;
-                            tokio::time::timeout_at(
-                                deadline,
-                                tokio::time::sleep(Duration::from_millis(150 + jitter)),
-                            )
-                            .await
-                            .context("Network request deadline exceeded during retry")?;
+                            if let Some(ip) = failed_ip {
+                                self.cf_pool.mark_bad(ip);
+                            }
+                            self.strategies.invalidate(host_group);
+                            if proxy_route.is_some() {
+                                self.working_proxies.write().remove(&host);
+                            }
+                            last_err = Some(e);
+                            if retry_available {
+                                // Stagger retries from concurrent callers without retrying mutations.
+                                let jitter = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 151;
+                                tokio::time::timeout_at(
+                                    deadline,
+                                    tokio::time::sleep(Duration::from_millis(150 + jitter)),
+                                )
+                                .await
+                                .context("Network request deadline exceeded during retry")?;
+                            }
                         }
                     }
                 }
@@ -2193,66 +2328,22 @@ impl NetClient {
             let resp = match resp_opt {
                 Some(r) => r,
                 None => {
-                    // Last-resort chunked HTTP/1.1 tunnel fallback (`rc-relay-server`) if configured.
-                    let relay_cfg = {
-                        let cfg = self.config.read();
-                        cfg.chunked_relay_base
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|base| (base.to_owned(), cfg.chunked_relay_token.clone()))
-                    };
-                    if let Some((relay_base, relay_token)) = relay_cfg
-                        && crate::chunked_relay::is_relay_allowed_url(parsed.as_str())
-                    {
-                        let r_start = Instant::now();
-                        match crate::chunked_relay::fetch_via_chunked_relay(
-                            &self.tls,
-                            &self.relay_piece_size,
-                            &relay_base,
-                            relay_token.as_deref(),
-                            &method,
-                            parsed.as_str(),
-                            extra_headers,
-                            body.as_ref(),
-                        )
-                        .await
+                    if let Some((relay_base, relay_token)) = relay_cfg {
+                        match self
+                            .try_chunked_relay(
+                                &host,
+                                host_group,
+                                &relay_base,
+                                relay_token.as_deref(),
+                                &method,
+                                parsed.as_str(),
+                                extra_headers,
+                                body.as_ref(),
+                            )
+                            .await
                         {
-                            Ok((status, headers, raw)) => {
-                                let decoded = decode_content_encoding(&headers, raw)?;
-                                self.telemetry.record_attempt(AttemptEvent {
-                                    host: host.clone(),
-                                    group: HostGroup::from_host(&host).label().to_string(),
-                                    ip: None,
-                                    strategy: "Chunked Relay".to_string(),
-                                    stage: "RELAY".to_string(),
-                                    ok: status.is_success() || status.is_redirection(),
-                                    status: Some(status.as_u16()),
-                                    bytes: decoded.len() as u64,
-                                    ms: r_start.elapsed().as_millis().max(1) as u64,
-                                    error: None,
-                                });
-                                *self.telemetry.active_strategy.write() =
-                                    "Chunked Relay".to_string();
-                                HttpResponse {
-                                    status,
-                                    headers,
-                                    body: decoded,
-                                }
-                            }
+                            Ok(r) => r,
                             Err(re) => {
-                                self.telemetry.record_attempt(AttemptEvent {
-                                    host: host.clone(),
-                                    group: HostGroup::from_host(&host).label().to_string(),
-                                    ip: None,
-                                    strategy: "Chunked Relay".to_string(),
-                                    stage: "RELAY".to_string(),
-                                    ok: false,
-                                    status: None,
-                                    bytes: 0,
-                                    ms: r_start.elapsed().as_millis().max(1) as u64,
-                                    error: Some(classify_network_error(&format!("{re:#}")).to_string()),
-                                });
                                 return Err(anyhow!(
                                     "{:#}; chunked relay fallback failed: {re:#}",
                                     last_err.unwrap()
