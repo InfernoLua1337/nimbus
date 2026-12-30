@@ -92,10 +92,25 @@ pub struct ServerUpdateCheck {
     pub current_release: Option<AppReleaseInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicServerConfig {
     #[serde(default)]
     pub yearly_recap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub relay_enabled: bool,
+}
+
+impl Default for PublicServerConfig {
+    fn default() -> Self {
+        Self {
+            yearly_recap_enabled: false,
+            relay_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

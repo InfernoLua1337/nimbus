@@ -333,6 +333,7 @@ pub struct CoreHub {
     pub leaderboard_loading: bool,
     pub leaderboard_error: Option<String>,
     pub yearly_recap_enabled: bool,
+    pub relay_enabled: bool,
     pub artist_nimbus_status: HashMap<u64, rc_core::UserNimbusStatus>,
     pub cloud_sync_in_flight: bool,
     pub cloud_last_synced_at: Option<Instant>,
@@ -615,6 +616,7 @@ impl CoreHub {
             leaderboard_loading: false,
             leaderboard_error: None,
             yearly_recap_enabled: false,
+            relay_enabled: true,
             artist_nimbus_status: HashMap::new(),
             cloud_sync_in_flight: false,
             cloud_last_synced_at: None,
@@ -1763,8 +1765,14 @@ impl CoreHub {
             }
             CoreMsg::PublicConfigLoaded(cfg) => {
                 self.yearly_recap_enabled = cfg.yearly_recap_enabled;
+                self.relay_enabled = cfg.relay_enabled;
                 if !cfg.yearly_recap_enabled && self.page == NavPage::Stats {
                     self.page = NavPage::Home;
+                }
+                if !cfg.relay_enabled && self.net_draft.force_chunked_relay {
+                    self.net_draft.force_chunked_relay = false;
+                    self.net_draft.mark_dirty();
+                    self.apply_net_draft(None, false);
                 }
             }
             CoreMsg::LeaderboardLoaded(period, res) => {
@@ -3426,7 +3434,12 @@ impl CoreHub {
                     }
                 }
                 JamIncoming::ServerError(msg) => {
-                    self.push_error_toast(format!("Jam: {msg}"));
+                    // Race during WS reconnect / room close: client already clears local room state.
+                    if msg.to_ascii_lowercase().contains("not in a jam room") {
+                        tracing::debug!("suppressed benign Jam error: {msg}");
+                    } else {
+                        self.push_error_toast(format!("Jam: {msg}"));
+                    }
                 }
             }
         }

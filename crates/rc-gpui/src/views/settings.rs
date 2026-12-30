@@ -3129,7 +3129,7 @@ pub fn render_settings(
                 })),
             );
         }
-        {
+        if app.hub.relay_enabled {
             let sel = mode_cur == NetMode::AutoAntiBlock && force_relay;
             mode_row = mode_row.child(
                 action_pill(
