@@ -768,7 +768,9 @@ pub struct NetClient {
     strategies: StrategyCache,
     working_proxies: RwLock<HashMap<String, Instant>>,
     relay_pinned: RwLock<HashMap<HostGroup, Instant>>,
+    relay_fails: RwLock<HashMap<HostGroup, u8>>,
     pool: ConnectionPool,
+    relay_pool: Arc<crate::chunked_relay::RelayPool>,
     relay_piece_size: Arc<crate::chunked_relay::PieceSize>,
     outbound_sem: Arc<Semaphore>,
     telemetry: Arc<NetTelemetry>,
@@ -804,7 +806,9 @@ impl NetClient {
             strategies: StrategyCache::default(),
             working_proxies: RwLock::new(HashMap::new()),
             relay_pinned: RwLock::new(HashMap::new()),
+            relay_fails: RwLock::new(HashMap::new()),
             pool: ConnectionPool::new(),
+            relay_pool: Arc::new(crate::chunked_relay::RelayPool::new()),
             relay_piece_size: Arc::new(crate::chunked_relay::PieceSize::new()),
             outbound_sem: Arc::new(Semaphore::new(48)),
             tls_config,
@@ -843,8 +847,10 @@ impl NetClient {
         self.cf_pool.clear();
         self.strategies.clear();
         self.pool.clear();
+        self.relay_pool.clear();
         self.working_proxies.write().clear();
         self.relay_pinned.write().clear();
+        self.relay_fails.write().clear();
     }
 
     pub fn export_strategy_cache(&self) -> Vec<PersistedStrategyEntry> {
@@ -897,8 +903,10 @@ impl NetClient {
         self.cf_pool.clear();
         self.strategies.clear();
         self.pool.clear();
+        self.relay_pool.clear();
         self.working_proxies.write().clear();
         self.relay_pinned.write().clear();
+        self.relay_fails.write().clear();
         self.probe_connectivity().await
     }
 
@@ -1989,11 +1997,18 @@ impl NetClient {
     }
 
     fn pin_relay(&self, group: HostGroup) {
+        self.relay_fails.write().remove(&group);
         self.relay_pinned.write().insert(group, Instant::now());
     }
 
-    fn unpin_relay(&self, group: HostGroup) {
-        self.relay_pinned.write().remove(&group);
+    fn note_relay_failure(&self, group: HostGroup) {
+        let mut fails = self.relay_fails.write();
+        let count = fails.entry(group).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= 2 {
+            fails.remove(&group);
+            self.relay_pinned.write().remove(&group);
+        }
     }
 
     async fn try_chunked_relay(
@@ -2010,6 +2025,7 @@ impl NetClient {
         let r_start = Instant::now();
         match crate::chunked_relay::fetch_via_chunked_relay(
             &self.tls,
+            &self.relay_pool,
             &self.relay_piece_size,
             relay_base,
             relay_token,
@@ -2047,7 +2063,7 @@ impl NetClient {
                 })
             }
             Err(re) => {
-                self.unpin_relay(host_group);
+                self.note_relay_failure(host_group);
                 self.telemetry.record_attempt(AttemptEvent {
                     host: host.to_string(),
                     group: host_group.label().to_string(),
@@ -2225,9 +2241,8 @@ impl NetClient {
                     let now = tokio::time::Instant::now();
                     let remaining = deadline.saturating_duration_since(now);
                     let attempt_deadline = if has_relay && proxy_route.is_none() {
-                        // Fail over to the chunked relay quickly (8s) so caller HLS timeouts (15-24s)
-                        // never cancel the request before the relay gets a chance to run!
-                        now + remaining.min(Duration::from_secs(8))
+                        // Fail over to the chunked relay quickly (5s) so playback starts snappy!
+                        now + remaining.min(Duration::from_secs(5))
                     } else if retry_available && remaining > Duration::from_secs(8) {
                         // A route that stalls should leave time for a fresh connection.
                         now + remaining.mul_f32(0.65)
