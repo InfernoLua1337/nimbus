@@ -356,7 +356,11 @@ fn track_activity(
             format!("{raw_artist} · На паузе")
         }
     } else if let Some(jam) = jam {
-        format!("Jam {} · Слушают вместе", jam.code)
+        if config.status_display_type == DiscordStatusDisplay::Artist {
+            format!("{raw_artist} · Jam {}", jam.code)
+        } else {
+            format!("Jam {} · Слушают вместе", jam.code)
+        }
     } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
         format!("{raw_artist} · {act}")
     } else {
@@ -1082,6 +1086,24 @@ mod tests {
         assert_eq!(act["type"], 0, "Jam invites use type 0 so Discord enables the chat invite button");
         assert!(act["details"].as_str().unwrap().contains(" - A"));
         assert_eq!(act["state"], "Jam NMB-4K9 · Слушают вместе");
+
+        let artist_jam = track_activity(
+            &track,
+            true,
+            10.0,
+            1.0,
+            500_000,
+            DiscordRpcConfig {
+                hide_on_pause: true,
+                status_display_type: DiscordStatusDisplay::Artist,
+            },
+            None,
+            Some("Друзья"),
+            Some(&jam),
+        )
+        .expect("jam playing activity with artist status");
+        assert_eq!(artist_jam["status_display_type"], 1);
+        assert_eq!(artist_jam["state"], "SoundCloud User · Jam NMB-4K9");
         assert_eq!(act["assets"]["large_image"], NIMBUS_ICON_URL);
         assert!(act["assets"].get("small_image").is_none());
         assert!(act.get("buttons").is_none(), "Discord forbids mixing buttons and secrets");

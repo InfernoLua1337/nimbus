@@ -5410,6 +5410,13 @@ pub fn render_overlays(
                         )
                         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                             if this.fx_drag_slider == Some(slider_idx) {
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.fx_drag_slider = None;
+                                    let cfg = this.audio.dsp_config();
+                                    this.save_dsp_config(cfg);
+                                    cx.notify();
+                                    return;
+                                }
                                 let (ox, w) = b_move.get();
                                 let f =
                                     ((f32::from(ev.position.x) - ox) / w.max(1.0)).clamp(0.0, 1.0);
@@ -5778,6 +5785,13 @@ pub fn render_overlays(
                 })
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                     if let Some(sid) = this.fx_drag_slider {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.fx_drag_slider = None;
+                            let cfg = this.audio.dsp_config();
+                            this.save_dsp_config(cfg);
+                            cx.notify();
+                            return;
+                        }
                         let (ox, w) = match sid {
                             0 => b_speed_bg.get(),
                             1 => b_reverb_bg.get(),

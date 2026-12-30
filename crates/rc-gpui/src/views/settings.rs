@@ -508,6 +508,13 @@ fn render_equalizer_section(
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                         if let Some(b) = this.eq_drag_band {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.eq_drag_band = None;
+                                let cur_cfg = this.audio.dsp_config();
+                                this.save_dsp_config(cur_cfg);
+                                cx.notify();
+                                return;
+                            }
                             let (_, oy, _, h) = cb_move.get();
                             let plot_y = oy + PAD_T;
                             let plot_h = (h - PAD_T - PAD_B).max(40.0);
@@ -671,6 +678,13 @@ fn render_equalizer_section(
                 )
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                     if this.eq_drag_band == Some(b) {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.eq_drag_band = None;
+                            let cur_cfg = this.audio.dsp_config();
+                            this.save_dsp_config(cur_cfg);
+                            cx.notify();
+                            return;
+                        }
                         let (oy, th) = tb_move.get();
                         let yn = ((f32::from(ev.position.y) - oy) / th.max(1.0)).clamp(0.0, 1.0);
                         let g = (y_norm_to_db(yn) * 2.0).round() * 0.5;
@@ -854,6 +868,13 @@ fn render_equalizer_section(
                 )
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                     if this.crossfade_dragging {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.crossfade_dragging = false;
+                            let cur_cfg = this.audio.dsp_config();
+                            this.save_dsp_config(cur_cfg);
+                            cx.notify();
+                            return;
+                        }
                         let (ox, w) = cfb_move.get();
                         let frac = ((f32::from(ev.position.x) - ox) / w.max(1.0)).clamp(0.0, 1.0);
                         let secs = (frac * 24.0).round() * 0.5;

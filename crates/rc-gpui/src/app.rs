@@ -5613,12 +5613,34 @@ impl gpui::Render for NimbusGpuiApp {
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 // Guarantee drags never stick if mouse button was released outside window or over a child
-                if ev.pressed_button != Some(gpui::MouseButton::Left)
-                    && (this.scrub_dragging || this.vol_dragging)
-                {
-                    this.scrub_dragging = false;
-                    this.vol_dragging = false;
-                    cx.notify();
+                if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                    let mut changed = false;
+                    let mut should_save_dsp = false;
+                    if this.scrub_dragging || this.vol_dragging {
+                        this.scrub_dragging = false;
+                        this.vol_dragging = false;
+                        changed = true;
+                    }
+                    if this.eq_drag_band.take().is_some() {
+                        should_save_dsp = true;
+                        changed = true;
+                    }
+                    if this.crossfade_dragging {
+                        this.crossfade_dragging = false;
+                        should_save_dsp = true;
+                        changed = true;
+                    }
+                    if this.fx_drag_slider.take().is_some() {
+                        should_save_dsp = true;
+                        changed = true;
+                    }
+                    if should_save_dsp {
+                        let cfg = this.audio.dsp_config();
+                        this.save_dsp_config(cfg);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 let nx = f32::from(ev.position.x);
                 let ny = f32::from(ev.position.y);
