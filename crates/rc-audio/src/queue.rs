@@ -259,20 +259,57 @@ impl QueueState {
     }
 
     /// Replaces only the upcoming tracks after `current_index` without disturbing the current track.
+    /// Preserves richer local track metadata and source labels (e.g. `"Моя волна"`) when an incoming
+    /// entry matches an existing track ID (such as Jam server stub tracks).
     pub fn replace_upcoming(&mut self, upcoming: Vec<Track>) {
         if self.entries.is_empty() {
             return;
         }
+        let mut known: std::collections::HashMap<u64, (Track, Option<String>)> =
+            std::collections::HashMap::new();
+        for entry in &self.entries {
+            if entry.track.id == 0 {
+                continue;
+            }
+            let entry_rich = entry.track.media.is_some();
+            match known.get(&entry.track.id) {
+                None => {
+                    known.insert(entry.track.id, (entry.track.clone(), entry.source.clone()));
+                }
+                Some((prev_t, prev_s)) if prev_t.media.is_none() && entry_rich => {
+                    known.insert(
+                        entry.track.id,
+                        (entry.track.clone(), entry.source.clone().or_else(|| prev_s.clone())),
+                    );
+                }
+                Some((prev_t, prev_s)) if prev_s.is_none() && entry.source.is_some() => {
+                    known.insert(entry.track.id, (prev_t.clone(), entry.source.clone()));
+                }
+                _ => {}
+            }
+        }
         let keep_len = (self.current_index + 1).min(self.entries.len());
         self.entries.truncate(keep_len);
         self.priority_next.clear();
-        for track in upcoming {
+        for incoming in upcoming {
+            let (track, source) = if let Some((existing_track, existing_source)) =
+                known.get(&incoming.id)
+            {
+                let merged = if incoming.media.is_none() && existing_track.media.is_some() {
+                    existing_track.clone()
+                } else {
+                    incoming
+                };
+                (merged, existing_source.clone())
+            } else {
+                (incoming, None)
+            };
             let id = self.next_entry_id;
             self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
             self.entries.push(QueueEntry {
                 entry_id: id,
                 track,
-                source: None,
+                source,
             });
         }
         self.rebuild_arc();
@@ -1269,5 +1306,40 @@ mod tests {
                 "shuffle_upcoming should avoid back-to-back tracks by the same artist"
             );
         }
+    }
+
+    #[test]
+    fn replace_upcoming_preserves_rich_metadata_and_wave_source() {
+        let rich = |id: u64| Track {
+            id,
+            title: format!("Rich {id}"),
+            media: Some(rc_core::models::MediaInfo::default()),
+            ..Default::default()
+        };
+        let stub = |id: u64| Track {
+            id,
+            title: format!("Stub {id}"),
+            media: None,
+            ..Default::default()
+        };
+
+        let mut q = QueueState::new(vec![], 0, false);
+        q.replace_all_linear_with_source(
+            vec![rich(1), rich(2), rich(3)],
+            0,
+            Some("Моя волна".to_string()),
+        );
+
+        // Server reorders wave tracks (3 before 2) as stubs and inserts a new guest track 99.
+        q.replace_upcoming(vec![stub(3), stub(99), stub(2)]);
+
+        let ids: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 99, 2]);
+        assert!(q.tracks_slice()[1].media.is_some(), "rich metadata for id 3 must survive");
+        assert!(q.tracks_slice()[2].media.is_none(), "new guest stub keeps its data");
+        assert!(q.tracks_slice()[3].media.is_some(), "rich metadata for id 2 must survive");
+        assert_eq!(q.sources_arc()[1].as_deref(), Some("Моя волна"));
+        assert_eq!(q.sources_arc()[2], None);
+        assert_eq!(q.sources_arc()[3].as_deref(), Some("Моя волна"));
     }
 }

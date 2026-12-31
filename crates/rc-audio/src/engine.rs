@@ -480,6 +480,7 @@ pub struct AudioEngine {
     device_watch_rx: tokio::sync::watch::Receiver<AudioDeviceStatus>,
     jam_guest_locked: AtomicBool,
     pending_jam_wave_sync: Mutex<Option<(Track, Vec<Track>)>>,
+    pending_jam_queue_sync: Mutex<Option<Vec<Track>>>,
 }
 
 impl Drop for AudioEngine {
@@ -499,6 +500,7 @@ struct EngineMeta {
     radio_loading: bool,
     radio_generation: u64,
     personal_wave: bool,
+    pending_wave_advance: bool,
     wave_request: u64,
     wave_filter: rc_core::WaveFilter,
     error: Option<String>,
@@ -690,6 +692,7 @@ impl AudioEngine {
                 radio_loading: false,
                 radio_generation: 1,
                 personal_wave: false,
+                pending_wave_advance: false,
                 wave_request: 0,
                 wave_filter,
                 error: None,
@@ -736,6 +739,7 @@ impl AudioEngine {
             device_watch_rx,
             jam_guest_locked: AtomicBool::new(false),
             pending_jam_wave_sync: Mutex::new(None),
+            pending_jam_queue_sync: Mutex::new(None),
         });
 
         // Background event loop: ensures autoplay, repeat, SMTC and OBS
@@ -1141,11 +1145,13 @@ impl AudioEngine {
         if locked && !was_locked {
             let mut m = self.meta.write();
             m.personal_wave = false;
+            m.pending_wave_advance = false;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
             drop(m);
             *self.pending_jam_wave_sync.lock() = None;
+            *self.pending_jam_queue_sync.lock() = None;
         }
     }
 
@@ -1157,6 +1163,12 @@ impl AudioEngine {
     /// broadcasts the entire wave batch to the room instead of only playing locally.
     pub fn take_pending_jam_wave_sync(&self) -> Option<(Track, Vec<Track>)> {
         self.pending_jam_wave_sync.lock().take()
+    }
+
+    /// Consumes an updated upcoming wave queue appended in the background so a Jam host
+    /// keeps the server room queue stocked without interrupting playback.
+    pub fn take_pending_jam_queue_sync(&self) -> Option<Vec<Track>> {
+        self.pending_jam_queue_sync.lock().take()
     }
 
     pub fn set_auto_skip_errors(&self, enabled: bool) {
@@ -1881,8 +1893,8 @@ impl AudioEngine {
                     self.wake_ui();
                 }
                 RepeatMode::All | RepeatMode::Off => {
-                    let (can_next, radio_seed) = {
-                        let m = self.meta.read();
+                    let (can_next, radio_seed, wait_wave_append) = {
+                        let mut m = self.meta.write();
                         let next_ok = m.queue_state.can_advance_available(
                             m.personal_wave,
                             repeat == RepeatMode::All,
@@ -1894,13 +1906,20 @@ impl AudioEngine {
                             } else {
                                 None
                             };
-                        (next_ok, seed)
+                        let wait_wave_append = !next_ok && m.personal_wave && m.radio_loading;
+                        if wait_wave_append {
+                            m.pending_wave_advance = true;
+                            m.state = PlayState::Loading;
+                        }
+                        (next_ok, seed, wait_wave_append)
                     };
                     if can_next {
                         let next_id = self.atomics.finished_mix_track.load(Ordering::Acquire);
                         let heard = self.atomics.finished_mix_micros.load(Ordering::Acquire) as f64
                             / 1_000_000.0;
                         self.advance_next((heard > 0.0).then_some((next_id, heard)));
+                        self.wake_ui();
+                    } else if wait_wave_append {
                         self.wake_ui();
                     } else if let Some(seed_track) = radio_seed {
                         if seed_track.is_local() {
@@ -2131,6 +2150,7 @@ impl AudioEngine {
         let load_gen = {
             let mut m = self.meta.write();
             m.personal_wave = false;
+            m.pending_wave_advance = false;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
@@ -2275,10 +2295,13 @@ impl AudioEngine {
             // Always allow an explicit `initial` wave/mood switch to supersede an in-flight
             // request or background append (never silently drop the user's new mood!).
             if !initial && m.radio_loading {
+                m.pending_wave_advance = true;
+                m.state = PlayState::Loading;
                 return;
             }
             m.radio_loading = true;
             m.personal_wave = true;
+            m.pending_wave_advance = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             if initial {
                 m.radio_generation = m.radio_generation.wrapping_add(1);
@@ -2325,6 +2348,7 @@ impl AudioEngine {
                     return;
                 }
                 m.radio_loading = false;
+                m.pending_wave_advance = false;
                 let tracks = match result {
                     Ok(tracks) if !tracks.is_empty() => tracks,
                     _ => {
@@ -2432,6 +2456,7 @@ impl AudioEngine {
                 return;
             }
             m.radio_loading = false;
+            let do_advance = std::mem::take(&mut m.pending_wave_advance);
             if engine.api.session_generation() != session
                 || engine.jam_guest_locked.load(Ordering::Acquire)
             {
@@ -2460,8 +2485,52 @@ impl AudioEngine {
                 }
                 m.queue_state
                     .extend_end_with_source(tracks, Some("Моя волна".to_string()));
+                if do_advance && m.state != PlayState::Paused {
+                    let empty = std::collections::HashSet::new();
+                    if let Some(next_tr) =
+                        m.queue_state.advance_next_skipping_unavailable(true, false, &empty)
+                    {
+                        m.state = PlayState::Loading;
+                        m.error = None;
+                        m.consecutive_failures = 0;
+                        m.failed_streak_entries.clear();
+                        m.pending_restore_pos_secs = None;
+                        let upcoming: Vec<Track> = m
+                            .queue_state
+                            .tracks_slice()
+                            .iter()
+                            .skip(m.queue_state.current_index() + 1)
+                            .take(80)
+                            .cloned()
+                            .collect();
+                        *engine.pending_jam_wave_sync.lock() = Some((next_tr.clone(), upcoming));
+                        let load_gen = engine.bump_load_generation();
+                        drop(m);
+                        engine.persist_session_now();
+                        engine.start_loading_track_for_gen(next_tr, None, load_gen, None);
+                        engine.wake_ui();
+                        return;
+                    }
+                }
+                let upcoming: Vec<Track> = m
+                    .queue_state
+                    .tracks_slice()
+                    .iter()
+                    .skip(m.queue_state.current_index() + 1)
+                    .take(80)
+                    .cloned()
+                    .collect();
+                *engine.pending_jam_queue_sync.lock() = Some(upcoming);
                 drop(m);
                 engine.persist_session_now();
+                engine.wake_ui();
+            } else if do_advance && m.state != PlayState::Paused {
+                m.error = Some(
+                    "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека."
+                        .into(),
+                );
+                m.state = PlayState::Paused;
+                drop(m);
                 engine.wake_ui();
             }
         });
@@ -2498,6 +2567,7 @@ impl AudioEngine {
         let load_gen = {
             let mut m = self.meta.write();
             m.personal_wave = false;
+            m.pending_wave_advance = false;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
@@ -2521,13 +2591,37 @@ impl AudioEngine {
         offset_secs: f64,
         should_play: bool,
     ) {
+        self.load_track_for_jam_inner(track, offset_secs, should_play, false);
+    }
+
+    /// Loads a resolved Jam track for the room host while optionally preserving active My Wave state.
+    pub fn load_track_for_jam_preserving_wave(
+        self: &Arc<Self>,
+        track: Track,
+        offset_secs: f64,
+        should_play: bool,
+    ) {
+        self.load_track_for_jam_inner(track, offset_secs, should_play, true);
+    }
+
+    fn load_track_for_jam_inner(
+        self: &Arc<Self>,
+        track: Track,
+        offset_secs: f64,
+        should_play: bool,
+        preserve_wave: bool,
+    ) {
         let clamped_off = offset_secs.max(0.0);
         let load_gen = {
             let mut m = self.meta.write();
-            m.personal_wave = false;
+            let keep_wave = preserve_wave && m.personal_wave;
+            m.personal_wave = keep_wave;
+            m.pending_wave_advance = false;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
-            m.radio_generation = m.radio_generation.wrapping_add(1);
+            if !keep_wave {
+                m.radio_generation = m.radio_generation.wrapping_add(1);
+            }
             m.queue_state.replace_all(vec![track.clone()], 0);
             m.state = if should_play {
                 PlayState::Loading
@@ -2562,6 +2656,7 @@ impl AudioEngine {
         let load_gen = {
             let mut m = self.meta.write();
             m.personal_wave = personal_wave;
+            m.pending_wave_advance = false;
             m.radio_loading = false;
             m.wave_request = m.wave_request.wrapping_add(1);
             m.radio_generation = m.radio_generation.wrapping_add(1);
@@ -2786,10 +2881,19 @@ impl AudioEngine {
         if self.is_jam_guest_locked() {
             return;
         }
-        let (tr, load_gen) = {
+        let (tr, load_gen, preload_seed) = {
             let mut m = self.meta.write();
             let Some(track) = m.queue_state.jump_to(idx) else {
                 return;
+            };
+            let remaining = m
+                .queue_state
+                .len()
+                .saturating_sub(m.queue_state.current_index() + 1);
+            let preload_seed = if m.personal_wave && !m.radio_loading && remaining <= 8 {
+                Some(track.id)
+            } else {
+                None
             };
             m.wave_request = m.wave_request.wrapping_add(1);
             m.state = PlayState::Loading;
@@ -2797,8 +2901,11 @@ impl AudioEngine {
             m.consecutive_failures = 0;
             m.failed_streak_entries.clear();
             m.pending_restore_pos_secs = None;
-            (track, self.bump_load_generation())
+            (track, self.bump_load_generation(), preload_seed)
         };
+        if let Some(seed) = preload_seed {
+            self.spawn_wave_background_append(seed);
+        }
         self.persist_session_now();
         self.start_loading_track_for_gen(tr, None, load_gen, None);
     }

@@ -1008,20 +1008,37 @@ impl NimbusGpuiApp {
                     .and_then(|r| r.queue.first().cloned())
                 {
                     let next_tid = next_jt.id;
+                    let snap = self.audio.snapshot();
+                    let local_next_idx = snap
+                        .queue
+                        .iter()
+                        .skip(snap.queue_index.saturating_add(1))
+                        .position(|t| t.id == next_tid)
+                        .map(|rel| snap.queue_index.saturating_add(1) + rel);
                     self.last_jam_host_sync = Some((next_tid, true, 0));
                     self.last_jam_host_sync_at = Instant::now();
                     self.jam_last_host_local_track_id = Some(next_tid);
                     self.jam_host_expected_track = Some((next_tid, Instant::now()));
                     self.hub.jam_client.advance_queue();
-                    self.hub.resolve_jam_track(next_tid, next_jt.permalink_url);
+                    if local_next_idx == Some(snap.queue_index.saturating_add(1)) {
+                        // Fast local path: preserves My Wave state, prebuffer, skip signals, and history.
+                        self.audio.next_track();
+                    } else if let Some(abs_idx) = local_next_idx {
+                        self.audio.jump_to_queue_index(abs_idx);
+                    } else {
+                        self.hub.resolve_jam_track(next_tid, next_jt.permalink_url);
+                    }
                 } else {
                     self.hub.jam_client.advance_queue();
                 }
                 return;
             }
+            let prev_tid = self.audio.snapshot().current_track.as_ref().map(|t| t.id);
             self.audio.next_track();
             let snap = self.audio.snapshot();
-            if let Some(ref tr) = snap.current_track {
+            if let Some(ref tr) = snap.current_track
+                && Some(tr.id) != prev_tid
+            {
                 let jt = rc_core::JamTrack::from_track(tr);
                 self.last_jam_host_sync = Some((tr.id, true, 0));
                 self.last_jam_host_sync_at = Instant::now();
@@ -1299,11 +1316,22 @@ impl NimbusGpuiApp {
                     .and_then(|r| r.queue.get(idx).cloned())
                 {
                     let tid = target_jt.id;
+                    let snap = self.audio.snapshot();
+                    let local_idx = snap
+                        .queue
+                        .iter()
+                        .skip(snap.queue_index.saturating_add(1))
+                        .position(|t| t.id == tid)
+                        .map(|rel| snap.queue_index.saturating_add(1) + rel);
                     self.last_jam_host_sync = Some((tid, true, 0));
                     self.last_jam_host_sync_at = Instant::now();
                     self.jam_last_host_local_track_id = Some(tid);
                     self.jam_host_expected_track = Some((tid, Instant::now()));
-                    self.hub.resolve_jam_track(tid, target_jt.permalink_url);
+                    if let Some(abs_idx) = local_idx {
+                        self.audio.jump_to_queue_index(abs_idx);
+                    } else {
+                        self.hub.resolve_jam_track(tid, target_jt.permalink_url);
+                    }
                 }
             } else {
                 self.notify_host_controls_only();
@@ -1504,13 +1532,23 @@ impl NimbusGpuiApp {
                             if expected_ok && (room_matches || self.jam_host_expected_track.is_some()) {
                                 self.applying_remote_state = true;
                                 self.audio.set_discord_context_title(None);
-                                self.audio.load_track_for_jam(track, 0.0, true);
-                                let upcoming: Vec<rc_core::Track> = room
-                                    .queue
-                                    .iter()
-                                    .map(rc_core::JamTrack::to_stub_track)
-                                    .collect();
-                                self.audio.replace_upcoming_queue(upcoming);
+                                let known_by_id: std::collections::HashMap<u64, rc_core::Track> =
+                                    snap.queue.iter().map(|t| (t.id, t.clone())).collect();
+                                self.audio.load_track_for_jam_preserving_wave(track, 0.0, true);
+                                if room_matches {
+                                    let upcoming: Vec<rc_core::Track> = room
+                                        .queue
+                                        .iter()
+                                        .map(|jt| {
+                                            known_by_id
+                                                .get(&jt.id)
+                                                .filter(|t| t.media.is_some())
+                                                .cloned()
+                                                .unwrap_or_else(|| jt.to_stub_track())
+                                        })
+                                        .collect();
+                                    self.audio.replace_upcoming_queue(upcoming);
+                                }
                                 self.jam_last_host_local_track_id = Some(req_tid);
                                 self.jam_last_host_applied_epoch = room.playback_epoch;
                                 self.applying_remote_state = false;
@@ -1563,6 +1601,7 @@ impl NimbusGpuiApp {
         }
 
         // 4. Mirror server queue -> host local queue when a guest adds/plays-next a track.
+        let mut pushed_host_queue_sync = false;
         if let Some((wave_cur, wave_upcoming)) = self.audio.take_pending_jam_wave_sync()
             && is_host
             && !self.applying_remote_state
@@ -1579,11 +1618,24 @@ impl NimbusGpuiApp {
                 .jam_client
                 .play_track(rc_core::JamTrack::from_track(&wave_cur), 0, true);
             self.hub.jam_client.set_queue(upcoming);
+            pushed_host_queue_sync = true;
+        } else if let Some(wave_upcoming) = self.audio.take_pending_jam_queue_sync()
+            && is_host
+            && !self.applying_remote_state
+        {
+            let upcoming: Vec<rc_core::JamTrack> = wave_upcoming
+                .iter()
+                .map(rc_core::JamTrack::from_track)
+                .collect();
+            self.hub.jam_client.set_queue(upcoming);
+            pushed_host_queue_sync = true;
         }
 
         if is_host && self.hub.jam_pending_host_queue_sync {
             self.hub.jam_pending_host_queue_sync = false;
-            if let Some(ref room) = self.hub.jam_room {
+            if !pushed_host_queue_sync
+                && let Some(ref room) = self.hub.jam_room
+            {
                 let upcoming: Vec<rc_core::Track> = room
                     .queue
                     .iter()
