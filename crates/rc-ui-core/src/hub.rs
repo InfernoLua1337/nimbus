@@ -177,6 +177,7 @@ enum CoreMsg {
     DiagnosticsDone(DiagnosticReport),
     SelftestDone(QuickSelftestResult),
     PlaylistImported(Result<PlaylistImportReport, String>),
+    ImportProgress(usize, usize, usize),
     ImportCandidates(usize, Result<Vec<Track>, String>),
     NetConfigSaved {
         cfg: rc_net::NetConfig,
@@ -378,10 +379,12 @@ pub struct CoreHub {
     pub import_playlist_url: String,
     pub import_running: bool,
     pub import_error: Option<String>,
+    pub import_progress: Option<(usize, usize, usize)>,
     pub import_review: Option<PlaylistImportReport>,
     pub import_name: String,
     pub import_lookup: Option<usize>,
     import_retry_queue: Vec<(usize, String)>,
+    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 
     // Loading flags & Prefs & Toasts
     pub loading_home: bool,
@@ -659,10 +662,12 @@ impl CoreHub {
             import_playlist_url: String::new(),
             import_running: false,
             import_error: None,
+            import_progress: None,
             import_review: None,
             import_name: "Импорт музыки".to_string(),
             import_lookup: None,
             import_retry_queue: Vec::new(),
+            import_cancel: None,
             loading_home: false,
             loading_stream: false,
             loading_likes: false,
@@ -1652,15 +1657,29 @@ impl CoreHub {
                 self.selftest_status = Some(res.message.clone());
                 self.push_toast(format!("Анти-блок: {}", res.message));
             }
+            CoreMsg::ImportProgress(done, total, matched) => {
+                if self.import_running {
+                    self.import_progress = Some((done, total, matched));
+                }
+            }
             CoreMsg::PlaylistImported(res) => {
                 self.import_running = false;
+                self.import_progress = None;
+                self.import_cancel = None;
                 match res {
                     Ok(report) => {
                         self.import_error = None;
-                        self.import_name = format!("Импорт · {}", report.platform.title());
+                        self.import_name = report
+                            .playlist_title
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Импорт · {}", report.platform.title()));
                         self.import_review = Some(report);
                     }
-                    Err(e) => self.import_error = Some(e),
+                    Err(e) => {
+                        self.import_error = Some(e.clone());
+                        self.push_toast(format!("Импорт не удался: {e}"));
+                    }
                 }
             }
             CoreMsg::ImportCandidates(idx, res) => {
@@ -2106,8 +2125,12 @@ impl CoreHub {
         self.search_results = SearchResults::default();
         self.live_search_results = SearchResults::default();
         self.recent_searches.clear();
+        if let Some(cancel) = self.import_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.import_running = false;
         self.import_error = None;
+        self.import_progress = None;
         self.import_review = None;
         self.import_lookup = None;
         self.import_retry_queue.clear();
@@ -4512,15 +4535,52 @@ impl CoreHub {
             return;
         }
         self.import_error = None;
+        self.import_progress = None;
         self.import_running = true;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.import_cancel = Some(cancel.clone());
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let progress_inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            let res = rc_core::import_external_playlist(&api, &url, 1000)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let last_sent = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+            let res = rc_core::import_external_playlist_with_progress(
+                &api,
+                &url,
+                10_000,
+                Some(cancel),
+                move |p| {
+                    let should_send = if p.done == 0 || p.done >= p.total {
+                        true
+                    } else if let Ok(mut ts) = last_sent.lock() {
+                        if ts.elapsed() >= Duration::from_millis(120) {
+                            *ts = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if should_send {
+                        progress_inbox.send(CoreMsg::ImportProgress(p.done, p.total, p.matched));
+                    }
+                },
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
             inbox.send(CoreMsg::PlaylistImported(res));
         });
+    }
+
+    pub fn cancel_external_playlist_import(&mut self) {
+        if let Some(cancel) = self.import_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.import_running = false;
+        self.import_progress = None;
+        self.import_error = None;
+        self.push_toast("Импорт отменён".to_string());
     }
 
     pub fn lookup_import_row(&mut self, index: usize, query: String) {

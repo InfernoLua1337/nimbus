@@ -5016,6 +5016,9 @@ pub fn render_overlays(
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let mut rendered_rows = 0usize;
+        let mut filtered_total = 0usize;
+        const MAX_PREVIEW_ROWS: usize = 200;
         for (i, r) in rep.rows.iter().enumerate() {
             let matches_f = match cur_f {
                 1 => r.candidates.len() > 1,
@@ -5026,6 +5029,11 @@ pub fn render_overlays(
             if !matches_f {
                 continue;
             }
+            filtered_total += 1;
+            if rendered_rows >= MAX_PREVIEW_ROWS {
+                continue;
+            }
+            rendered_rows += 1;
             let status_txt = if r.lookup_failed {
                 "Ошибка сети".to_string()
             } else if let Some(sid) = r.selected {
@@ -5086,6 +5094,17 @@ pub fn render_overlays(
                             cx.notify();
                         })),
                     ),
+            );
+        }
+        if filtered_total > MAX_PREVIEW_ROWS {
+            rows_inner = rows_inner.child(
+                div()
+                    .p(px(8.0))
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(format!(
+                        "Показаны первые {MAX_PREVIEW_ROWS} из {filtered_total} · при сохранении добавятся все выбранные ({selected_cnt})"
+                    )),
             );
         }
 
@@ -5177,7 +5196,7 @@ pub fn render_overlays(
                                     pal,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_field = ActiveTextField::ImportName;
+                                    this.focus_text_field(ActiveTextField::ImportName);
                                     cx.notify();
                                 })),
                             )

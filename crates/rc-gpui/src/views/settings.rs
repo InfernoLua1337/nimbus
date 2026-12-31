@@ -2550,7 +2550,61 @@ pub fn render_settings(
     }
 
     // 4. Playlist Import
-    let import_card = settings_inner_card(pal)
+    let import_btn_label: SharedString = if app.hub.import_running {
+        if let Some((done, total, _)) = app.hub.import_progress {
+            if is_russian() {
+                format!("Импорт {done}/{total}…").into()
+            } else {
+                format!("Importing {done}/{total}…").into()
+            }
+        } else {
+            loc("Importing…", "Импорт…").into()
+        }
+    } else {
+        loc("Import", "Импортировать").into()
+    };
+    let mut import_row = div()
+        .flex()
+        .gap(px(8.0))
+        .child(
+            text_box_display(
+                "set_import_url",
+                &app.hub.import_playlist_url,
+                "https://music.yandex.ru/playlists/…",
+                app.active_field == ActiveTextField::ImportUrl,
+                false,
+                pal,
+            )
+            .flex_1()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.focus_text_field(ActiveTextField::ImportUrl);
+                cx.notify();
+            })),
+        )
+        .child(
+            action_pill("set_import_go", import_btn_label, act_bg, act_fg, pal).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.hub.start_external_playlist_import();
+                    cx.notify();
+                }),
+            ),
+        );
+    if app.hub.import_running {
+        import_row = import_row.child(
+            action_pill(
+                "set_import_cancel",
+                loc("Cancel", "Отмена"),
+                pal.surface,
+                pal.text_secondary,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.hub.cancel_external_playlist_import();
+                cx.notify();
+            })),
+        );
+    }
+    let mut import_card = settings_inner_card(pal)
         .child(
             div()
                 .text_base()
@@ -2563,47 +2617,56 @@ pub fn render_settings(
                 .text_xs()
                 .text_color(pal.text_secondary)
                 .child(loc(
-                    "Paste a link from Spotify, Yandex Music, or YouTube",
-                    "Вставь ссылку на плейлист из Spotify, Яндекс Музыки или YouTube",
+                    "Paste a public link from Yandex Music, Spotify, VK, Deezer, or YouTube",
+                    "Вставь публичную ссылку из Яндекс Музыки, Spotify, VK, Deezer или YouTube",
                 )),
         )
-        .child(
+        .child(import_row);
+    if app.hub.import_running
+        && let Some((done, total, matched)) = app.hub.import_progress
+        && total > 0
+    {
+        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+        import_card = import_card.child(
             div()
                 .flex()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(4.0))
                 .child(
-                    text_box_display(
-                        "set_import_url",
-                        &app.hub.import_playlist_url,
-                        "https://open.spotify.com/playlist/…",
-                        app.active_field == ActiveTextField::ImportUrl,
-                        false,
-                        pal,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_field = ActiveTextField::ImportUrl;
-                        cx.notify();
-                    })),
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(pal.surface)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac))
+                                .rounded(px(999.0))
+                                .bg(act_bg),
+                        ),
                 )
                 .child(
-                    action_pill(
-                        "set_import_go",
-                        if app.hub.import_running {
-                            loc("Importing…", "Импорт…")
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child(if is_russian() {
+                            format!("Обработано {done} из {total} · найдено на SoundCloud: {matched}")
                         } else {
-                            loc("Import", "Импортировать")
-                        },
-                        act_bg,
-                        act_fg,
-                        pal,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hub.start_external_playlist_import();
-                        cx.notify();
-                    })),
+                            format!("Processed {done} of {total} · matched on SoundCloud: {matched}")
+                        }),
                 ),
         );
+    }
+    if let Some(ref err) = app.hub.import_error {
+        import_card = import_card.child(
+            div()
+                .text_xs()
+                .text_color(pal.err_red)
+                .child(err.clone()),
+        );
+    }
     if active_tab == 3 {
         inner = inner.child(import_card);
     }

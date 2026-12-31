@@ -2,6 +2,8 @@ use crate::api::SoundCloudApi;
 use crate::models::Track;
 use crate::portable_lists::{ImportedTrackStub, split_artist_title};
 use anyhow::{Result, anyhow, bail};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalPlatform {
@@ -29,6 +31,7 @@ impl ExternalPlatform {
 #[derive(Debug, Clone)]
 pub struct PlaylistImportReport {
     pub platform: ExternalPlatform,
+    pub playlist_title: Option<String>,
     pub total_found: usize,
     pub rows: Vec<PlaylistImportRow>,
 }
@@ -41,16 +44,34 @@ pub struct PlaylistImportRow {
     pub lookup_failed: bool,
 }
 
+/// Live progress snapshot emitted while matching imported tracks on SoundCloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportProgress {
+    pub done: usize,
+    pub total: usize,
+    pub matched: usize,
+}
+
+/// Strips Spotify regional path prefixes such as `/intl-ru/` or `/intl-pt-br/`.
+fn strip_spotify_intl_prefix(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("/intl-")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return &path[path.len() - tail.len() - 1..];
+    }
+    path
+}
+
 pub fn detect_platform(raw: &str) -> Option<ExternalPlatform> {
     let url = url::Url::parse(raw.trim()).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
     match (url.host_str()?, url.path()) {
-        ("open.spotify.com", path)
-            if path.starts_with("/playlist/") || path.starts_with("/embed/playlist/") =>
-        {
-            Some(ExternalPlatform::Spotify)
+        ("open.spotify.com", path) => {
+            let clean = strip_spotify_intl_prefix(path);
+            (clean.starts_with("/playlist/") || clean.starts_with("/embed/playlist/"))
+                .then_some(ExternalPlatform::Spotify)
         }
         ("music.yandex.ru" | "music.yandex.com" | "music.yandex.kz" | "music.yandex.by", _) => {
             Some(ExternalPlatform::YandexMusic)
@@ -72,8 +93,44 @@ pub fn detect_platform(raw: &str) -> Option<ExternalPlatform> {
         ("music.youtube.com" | "www.youtube.com" | "youtube.com", "/playlist") => {
             Some(ExternalPlatform::YouTubeMusic)
         }
+        ("music.youtube.com" | "www.youtube.com" | "youtube.com", "/watch")
+            if url.query_pairs().any(|(key, value)| key == "list" && !value.trim().is_empty()) =>
+        {
+            Some(ExternalPlatform::YouTubeMusic)
+        }
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum YandexPlaylistTarget {
+    Uuid(String),
+    UserPlaylist { user: String, kind: String },
+}
+
+fn parse_yandex_playlist_target(raw: &str) -> Option<YandexPlaylistTarget> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let segs: Vec<&str> = url
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() >= 2 && segs[0] == "playlists" {
+        let uuid = segs[1].trim();
+        if !uuid.is_empty() {
+            return Some(YandexPlaylistTarget::Uuid(uuid.to_string()));
+        }
+    }
+    if segs.len() >= 4 && segs[0] == "users" && segs[2] == "playlists" {
+        let user = segs[1].trim();
+        let kind = segs[3].trim();
+        if !user.is_empty() && !kind.is_empty() {
+            return Some(YandexPlaylistTarget::UserPlaylist {
+                user: user.to_string(),
+                kind: kind.to_string(),
+            });
+        }
+    }
+    None
 }
 
 /// A shared VK audio URL identifies one recording, not a playlist.
@@ -85,11 +142,19 @@ fn vk_track_ids(path: &str) -> Option<(i64, i64)> {
     Some((owner, track))
 }
 
-/// Converts a Spotify playlist link into its public lightweight embed URL which includes structured JSON track data.
+/// Converts a Spotify / VK playlist link into its public lightweight embed URL.
 pub fn normalize_public_playlist_url(platform: ExternalPlatform, url: &str) -> String {
     let trimmed = url.trim();
-    if platform == ExternalPlatform::Spotify && !trimmed.contains("/embed/") {
-        return trimmed.replace("open.spotify.com/", "open.spotify.com/embed/");
+    if platform == ExternalPlatform::Spotify
+        && let Ok(mut parsed) = url::Url::parse(trimmed)
+    {
+        let clean = strip_spotify_intl_prefix(parsed.path()).to_owned();
+        if !clean.starts_with("/embed/") {
+            parsed.set_path(&format!("/embed{clean}"));
+        } else if clean != parsed.path() {
+            parsed.set_path(&clean);
+        }
+        return parsed.to_string();
     }
     if platform == ExternalPlatform::VkMusic
         && let Ok(mut parsed) = url::Url::parse(trimmed)
@@ -117,6 +182,23 @@ pub fn normalize_public_playlist_url(platform: ExternalPlatform, url: &str) -> S
     trimmed.to_string()
 }
 
+/// Extracts `<script id="__NEXT_DATA__" ...>...</script>` regardless of attribute order or extras.
+fn extract_next_data_json(html: &str) -> Option<&str> {
+    let mut cursor = html;
+    while let Some(pos) = cursor.find("<script") {
+        let rest = &cursor[pos..];
+        let gt = rest.find('>')?;
+        let open_tag = &rest[..gt];
+        if open_tag.contains("id=\"__NEXT_DATA__\"") || open_tag.contains("id='__NEXT_DATA__'") {
+            let body = &rest[gt + 1..];
+            let end = body.find("</script>")?;
+            return Some(body[..end].trim());
+        }
+        cursor = &rest[gt + 1..];
+    }
+    None
+}
+
 /// Extracts `(artist, title)` track stubs from public Spotify / Yandex Music / VK playlist HTML/JSON payloads.
 pub fn parse_external_playlist_html(
     platform: ExternalPlatform,
@@ -125,66 +207,244 @@ pub fn parse_external_playlist_html(
     let mut out = Vec::new();
     match platform {
         ExternalPlatform::Spotify => {
-            // 1. Spotify embed `__NEXT_DATA__` JSON contains `trackList`: [{"title":"...","subtitle":"...","duration":...}]
-            if let Some(json_str) = extract_between(
-                html,
-                r#"id="__NEXT_DATA__" type="application/json">"#,
-                "</script>",
-            ) && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+            if let Some(json_str) = extract_next_data_json(html)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
             {
                 collect_spotify_tracklist(&val, &mut out);
             }
-            // 2. Fallback: meta og:description / JSON-LD track names
-            if out.is_empty() {
-                extract_meta_tracks(html, &mut out);
-            }
         }
         ExternalPlatform::YandexMusic => {
-            // Yandex public playlist HTML embeds JSON objects with `"title":"..."` and `"artists":[{"name":"..."}]`
+            // Yandex public playlist HTML embeds JSON objects with `"title":"..."`, nested `"albums":[...]`,
+            // and `"artists":[{"name":"..."}]`.
             collect_yandex_json_tracks(html, &mut out);
             if out.is_empty() && html.contains("&quot;title&quot;") {
                 collect_yandex_json_tracks(&html.replace("&quot;", "\""), &mut out);
             }
             if out.is_empty() {
                 for part in html.split("<script").skip(1) {
-                    if let Some((_,body)) = part.split_once('>')
-                        && let Some((json,_)) = body.split_once("</script>")
-                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) {
+                    if let Some((_, body)) = part.split_once('>')
+                        && let Some((json, _)) = body.split_once("</script>")
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim())
+                    {
                         collect_structured_tracks(&value, &mut out);
-                        if !out.is_empty() { break; }
+                        if !out.is_empty() {
+                            break;
+                        }
                     }
                 }
-            }
-            if out.is_empty() {
-                extract_meta_tracks(html, &mut out);
             }
         }
         ExternalPlatform::File | ExternalPlatform::YouTubeMusic | ExternalPlatform::Deezer => {}
         ExternalPlatform::VkMusic => {
-            // VK public playlist HTML embeds `data-audio="[id,owner,url,"Title","Artist",dur,...]"` or `<span class="audio_row__performer">`
+            // VK public playlist HTML embeds `data-audio="[id,owner,url,"Title","Artist",dur,...]"`.
             collect_vk_tracks(html, &mut out, None);
         }
     }
     out
 }
 
-/// Fetches a public Spotify / Yandex Music / VK playlist and matches its tracks on SoundCloud.
+/// Parses a Yandex Music public API playlist JSON payload (`api.music.yandex.net`).
+/// Returns `(playlist_title, total_track_count, raw_entry_count, parsed_stubs)`.
+fn parse_yandex_api_playlist_json(
+    raw: &str,
+) -> Result<(Option<String>, Option<usize>, usize, Vec<ImportedTrackStub>)> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let result = val
+        .get("result")
+        .ok_or_else(|| anyhow!("Яндекс Музыка вернула неожиданный ответ API"))?;
+    let title = result
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let track_count = result
+        .get("trackCount")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let items = result
+        .get("tracks")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Яндекс Музыка не вернула список треков в API"))?;
+    let mut stubs = Vec::with_capacity(items.len());
+    for entry in items {
+        let tr = entry.get("track").unwrap_or(entry);
+        let Some(t_title) = tr
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let artist = tr
+            .get("artists")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find_map(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            })
+            .unwrap_or_default()
+            .to_owned();
+        let duration_secs = tr
+            .get("durationMs")
+            .and_then(|v| v.as_u64())
+            .map(|ms| ms / 1000);
+        stubs.push(ImportedTrackStub {
+            artist,
+            title: t_title.to_owned(),
+            duration_secs,
+            url: None,
+        });
+    }
+    Ok((title, track_count, items.len(), stubs))
+}
+
+async fn yandex_api_playlist(
+    api: &SoundCloudApi,
+    target: &YandexPlaylistTarget,
+    limit: usize,
+) -> Result<(Option<String>, Vec<ImportedTrackStub>)> {
+    let mut base = match target {
+        YandexPlaylistTarget::Uuid(uuid) => {
+            let mut u = url::Url::parse("https://api.music.yandex.net/playlist/")?;
+            u.path_segments_mut()
+                .map_err(|_| anyhow!("Некорректный адрес API Яндекс Музыки"))?
+                .push(uuid);
+            u
+        }
+        YandexPlaylistTarget::UserPlaylist { user, kind } => {
+            let mut u = url::Url::parse("https://api.music.yandex.net/users/")?;
+            u.path_segments_mut()
+                .map_err(|_| anyhow!("Некорректный адрес API Яндекс Музыки"))?
+                .push(user)
+                .push("playlists")
+                .push(kind);
+            u
+        }
+    };
+
+    let resp = api.net().get_bytes(base.as_str(), &[]).await?;
+    if !resp.status.is_success() {
+        bail!("Яндекс Музыка API: HTTP {}", resp.status.as_u16());
+    }
+    let (playlist_title, total_count, first_raw_len, mut stubs) =
+        parse_yandex_api_playlist_json(&resp.text()?)?;
+
+    // Normally the single call returns every track (tested with 1605 tracks).
+    // If Yandex ever paginates the response, fetch the remaining pages automatically.
+    let mut fetched_raw = first_raw_len;
+    if let Some(expected) = total_count
+        && first_raw_len > 0
+        && fetched_raw < expected
+        && stubs.len() < limit
+    {
+        let page_size = first_raw_len;
+        let mut page = 1usize;
+        while fetched_raw < expected && stubs.len() < limit && page < 200 {
+            base.query_pairs_mut()
+                .clear()
+                .append_pair("page", &page.to_string())
+                .append_pair("pageSize", &page_size.to_string());
+            let page_resp = api.net().get_bytes(base.as_str(), &[]).await?;
+            if !page_resp.status.is_success() {
+                break;
+            }
+            let (_, _, raw_len, page_stubs) =
+                parse_yandex_api_playlist_json(&page_resp.text()?)?;
+            if raw_len == 0 {
+                break;
+            }
+            fetched_raw += raw_len;
+            stubs.extend(page_stubs);
+            page += 1;
+        }
+    }
+
+    if stubs.len() > limit {
+        stubs.truncate(limit);
+    }
+    Ok((playlist_title, stubs))
+}
+
+/// Fetches a public Spotify / Yandex Music / VK / Deezer / YouTube playlist and matches its tracks on SoundCloud.
 pub async fn import_external_playlist(
     api: &SoundCloudApi,
     url: &str,
     max_tracks: usize,
 ) -> Result<PlaylistImportReport> {
-    let platform = detect_platform(url)
-        .ok_or_else(|| anyhow!("Поддерживаются ссылки на плейлисты Spotify, Яндекс Музыки, VK, Deezer и YouTube Music. Для остальных источников выбери файл."))?;
+    import_external_playlist_with_progress(api, url, max_tracks, None, |_| {}).await
+}
+
+/// Same as [`import_external_playlist`], with optional cancellation flag and live progress callback.
+pub async fn import_external_playlist_with_progress<F>(
+    api: &SoundCloudApi,
+    url: &str,
+    max_tracks: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<PlaylistImportReport>
+where
+    F: Fn(ImportProgress) + Send + Sync + 'static,
+{
+    let platform = detect_platform(url).ok_or_else(|| {
+        anyhow!(
+            "Поддерживаются ссылки на плейлисты Spotify, Яндекс Музыки, VK, Deezer и YouTube Music."
+        )
+    })?;
+    let mut playlist_title: Option<String> = None;
     let stubs = match platform {
         ExternalPlatform::YouTubeMusic => youtube_playlist(api, url, max_tracks).await?,
         ExternalPlatform::Deezer => deezer_playlist(api, url, max_tracks).await?,
+        ExternalPlatform::YandexMusic => {
+            let api_err = if let Some(target) = parse_yandex_playlist_target(url) {
+                match yandex_api_playlist(api, &target, max_tracks).await {
+                    Ok((title, tracks)) if !tracks.is_empty() => {
+                        playlist_title = title;
+                        Some(Ok(tracks))
+                    }
+                    Ok(_) => Some(Err(anyhow!("Яндекс Музыка API вернул пустой плейлист"))),
+                    Err(e) => Some(Err(e)),
+                }
+            } else {
+                None
+            };
+            match api_err {
+                Some(Ok(tracks)) => tracks,
+                other => {
+                    let fetch_url = normalize_public_playlist_url(platform, url);
+                    let resp = api.net().get_bytes(&fetch_url, &[]).await?;
+                    if !resp.status.is_success() {
+                        if let Some(Err(e)) = other {
+                            return Err(e);
+                        }
+                        bail!(
+                            "{}: HTTP {}. Проверь, что плейлист публичный и ссылка верная.",
+                            platform.title(),
+                            resp.status.as_u16()
+                        );
+                    }
+                    let html = resp.text()?;
+                    let parsed = parse_external_playlist_html(platform, &html);
+                    if parsed.is_empty()
+                        && let Some(Err(e)) = other
+                    {
+                        bail!("{e:#}");
+                    }
+                    parsed
+                }
+            }
+        }
         _ => {
             let fetch_url = normalize_public_playlist_url(platform, url);
             let resp = api.net().get_bytes(&fetch_url, &[]).await?;
             if !resp.status.is_success() {
                 bail!(
-                    "{}: HTTP {}. Проверь доступность ссылки или импортируй CSV / M3U.",
+                    "{}: HTTP {}. Проверь, что плейлист публичный и доступен без входа.",
                     platform.title(),
                     resp.status.as_u16()
                 );
@@ -199,7 +459,7 @@ pub async fn import_external_playlist(
                 collect_vk_tracks(&html, &mut tracks, Some(ids));
                 if tracks.is_empty() {
                     bail!(
-                        "Это ссылка на отдельный трек VK. VK не вернул данные этого трека в публичном ответе. Для плейлиста скопируй ссылку через «Поделиться», либо импортируй CSV / M3U с названием и исполнителем."
+                        "Это ссылка на отдельный трек VK. VK не вернул данные этого трека в публичном ответе. Для плейлиста скопируй ссылку через «Поделиться»."
                     );
                 }
                 tracks
@@ -210,12 +470,26 @@ pub async fn import_external_playlist(
     };
     if stubs.is_empty() {
         bail!(
-            "{} не вернул список треков. Проверь, что плейлист публичный и доступен без входа, либо импортируй CSV / M3U.",
+            "{} не вернул список треков. Проверь, что плейлист публичный и доступен без входа.",
             platform.title()
         );
     }
 
-    Ok(match_playlist(api, platform, stubs, max_tracks).await)
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("Импорт отменён");
+    }
+
+    let report = match_playlist_with_progress(
+        api,
+        platform,
+        playlist_title,
+        stubs,
+        max_tracks,
+        cancel,
+        on_progress,
+    )
+    .await?;
+    Ok(report)
 }
 
 async fn deezer_playlist(
@@ -336,40 +610,111 @@ pub async fn match_playlist(
     stubs: Vec<ImportedTrackStub>,
     max_tracks: usize,
 ) -> PlaylistImportReport {
+    match_playlist_with_progress(api, platform, None, stubs, max_tracks, None, |_| {})
+        .await
+        .expect("uncancelled match_playlist cannot fail")
+}
+
+/// Look up each source track concurrently while preserving playlist order,
+/// reporting live progress, and honoring optional cancellation.
+pub async fn match_playlist_with_progress<F>(
+    api: &SoundCloudApi,
+    platform: ExternalPlatform,
+    playlist_title: Option<String>,
+    stubs: Vec<ImportedTrackStub>,
+    max_tracks: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<PlaylistImportReport>
+where
+    F: Fn(ImportProgress) + Send + Sync + 'static,
+{
     let total_found = stubs.len();
+    let work: Vec<(usize, ImportedTrackStub)> = stubs
+        .into_iter()
+        .take(max_tracks)
+        .enumerate()
+        .collect();
+    let total = work.len();
+    if total > 0 {
+        on_progress(ImportProgress {
+            done: 0,
+            total,
+            matched: 0,
+        });
+    }
+
     use futures_util::{StreamExt, stream};
-    let rows = stream::iter(stubs.into_iter().take(max_tracks))
-        .map(|stub| async move {
-            let query = if stub.artist.is_empty() {
-                stub.title.clone()
-            } else {
-                format!("{} {}", stub.artist, stub.title)
-            };
-            let (candidates, lookup_failed) = match tokio::time::timeout(
-                std::time::Duration::from_secs(12),
-                api.search_tracks(&query, 8),
-            )
-            .await
-            {
-                Ok(Ok(candidates)) => (candidates, false),
-                _ => (Vec::new(), true),
-            };
-            let selected = pick_best_soundcloud_match(&stub, &candidates).map(|track| track.id);
-            PlaylistImportRow {
-                query,
-                candidates,
-                selected,
-                lookup_failed,
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let matched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let on_progress = Arc::new(on_progress);
+    let cancel_inner = cancel.clone();
+
+    let mut indexed_rows: Vec<(usize, PlaylistImportRow)> = stream::iter(work)
+        .map(|(idx, stub)| {
+            let done = done.clone();
+            let matched = matched.clone();
+            let on_progress = on_progress.clone();
+            let cancel = cancel_inner.clone();
+            async move {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let query = if stub.artist.is_empty() {
+                    stub.title.clone()
+                } else {
+                    format!("{} {}", stub.artist, stub.title)
+                };
+                let (candidates, lookup_failed) = match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    api.search_tracks(&query, 8),
+                )
+                .await
+                {
+                    Ok(Ok(candidates)) => (candidates, false),
+                    _ => (Vec::new(), true),
+                };
+                let selected =
+                    pick_best_soundcloud_match(&stub, &candidates).map(|track| track.id);
+                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let m = if selected.is_some() {
+                    matched.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    matched.load(Ordering::Relaxed)
+                };
+                on_progress(ImportProgress {
+                    done: d,
+                    total,
+                    matched: m,
+                });
+                Some((
+                    idx,
+                    PlaylistImportRow {
+                        query,
+                        candidates,
+                        selected,
+                        lookup_failed,
+                    },
+                ))
             }
         })
-        .buffered(4)
+        .buffer_unordered(6)
+        .filter_map(|item| async move { item })
         .collect()
         .await;
-    PlaylistImportReport {
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("Импорт отменён");
+    }
+
+    indexed_rows.sort_by_key(|(idx, _)| *idx);
+    let rows = indexed_rows.into_iter().map(|(_, row)| row).collect();
+    Ok(PlaylistImportReport {
         platform,
+        playlist_title,
         total_found,
         rows,
-    }
+    })
 }
 
 /// Scores SoundCloud search candidates against an imported stub (title + artist + duration tolerance).
@@ -437,12 +782,6 @@ fn token_overlap(a: &str, b: &str) -> f32 {
     hits as f32 / ta.len() as f32
 }
 
-fn extract_between<'a>(src: &'a str, start: &str, end: &str) -> Option<&'a str> {
-    let i = src.find(start)? + start.len();
-    let j = src[i..].find(end)?;
-    Some(&src[i..i + j])
-}
-
 fn collect_spotify_tracklist(val: &serde_json::Value, out: &mut Vec<ImportedTrackStub>) {
     match val {
         serde_json::Value::Object(map) => {
@@ -487,7 +826,7 @@ fn collect_spotify_tracklist(val: &serde_json::Value, out: &mut Vec<ImportedTrac
 }
 
 fn collect_structured_tracks(value: &serde_json::Value, out: &mut Vec<ImportedTrackStub>) {
-    if out.len() >= 1000 { return; }
+    if out.len() >= 10_000 { return; }
     match value {
         serde_json::Value::Object(obj) => {
             if let Some(title) = value["title"].as_str().or_else(|| value["name"].as_str())
@@ -505,6 +844,85 @@ fn collect_structured_tracks(value: &serde_json::Value, out: &mut Vec<ImportedTr
     }
 }
 
+/// Skips one balanced JSON array (`[...]`) starting at `s` (which must begin with `[`).
+/// Returns the byte offset just past the matching `]`, respecting quoted strings and escapes.
+fn skip_json_array(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Finds `"artists":` in the current track object while skipping nested `"albums":[...]`
+/// so album `"title"` fields are never confused with the track's own `"title"`.
+/// Stops if another top-level `"title":` or `"playlistUuid":` appears first.
+fn find_track_artists_after_title(window: &str) -> Option<&str> {
+    let mut pos = 0usize;
+    while pos < window.len() {
+        let rest = &window[pos..];
+        let next_artists = rest.find("\"artists\":");
+        let next_albums = rest.find("\"albums\":");
+        let next_title = rest.find("\"title\":");
+        let next_pl = rest.find("\"playlistUuid\":");
+
+        let stop_at = match (next_title, next_pl) {
+            (Some(t), Some(p)) => Some(t.min(p)),
+            (t, p) => t.or(p),
+        };
+        if let Some(ai) = next_artists {
+            let album_first = next_albums.is_some_and(|bi| bi < ai);
+            if let Some(si) = stop_at
+                && si < ai
+                && (!album_first || si < next_albums.unwrap_or(usize::MAX))
+            {
+                return None;
+            }
+            if album_first {
+                let bi = next_albums.unwrap_or(0);
+                let after_key = pos + bi + "\"albums\":".len();
+                let ws = window[after_key..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+                let arr_start = after_key + ws;
+                let skipped = skip_json_array(&window[arr_start..])?;
+                pos = arr_start + skipped;
+                continue;
+            }
+            return Some(&rest[ai + "\"artists\":".len()..]);
+        }
+        return None;
+    }
+    None
+}
+
 fn collect_yandex_json_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
     const TITLE: &str = "\"title\":";
     let mut cursor = html;
@@ -515,12 +933,13 @@ fn collect_yandex_json_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
             continue;
         };
         cursor = &cursor[titles.byte_offset()..];
-        let window = &cursor[..cursor.floor_char_boundary(4096)];
-        let window = window.split(TITLE).next().unwrap_or(window);
-        let Some((_, rest)) = window.split_once("\"artists\":") else {
+        let window = &cursor[..cursor.floor_char_boundary(8192)];
+        let Some(rest) = find_track_artists_after_title(window) else {
             continue;
         };
-        let mut arrays = serde_json::Deserializer::from_str(rest).into_iter::<Vec<serde_json::Value>>();
+        let consumed = window.len() - rest.len() - "\"artists\":".len();
+        let mut arrays =
+            serde_json::Deserializer::from_str(rest).into_iter::<Vec<serde_json::Value>>();
         let Some(Ok(artists)) = arrays.next() else {
             continue;
         };
@@ -535,8 +954,13 @@ fn collect_yandex_json_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
                 duration_secs: None,
                 url: None,
             });
+            // Advance past the matched `"artists":[...]` so nested album titles cannot re-match the same artist.
+            let skip = consumed + "\"artists\":".len() + arrays.byte_offset();
+            if skip <= cursor.len() {
+                cursor = &cursor[skip..];
+            }
         }
-        if out.len() >= 1000 {
+        if out.len() >= 10_000 {
             break;
         }
     }
@@ -587,28 +1011,8 @@ fn collect_vk_tracks(html: &str, out: &mut Vec<ImportedTrackStub>, wanted: Optio
             }
         }
         cursor = &rest[end + 1..];
-        if out.len() >= 1000 || (wanted.is_some() && !out.is_empty()) {
+        if out.len() >= 10_000 || (wanted.is_some() && !out.is_empty()) {
             break;
-        }
-    }
-}
-
-fn extract_meta_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
-    for tag in [
-        r#"property="og:title" content=""#,
-        r#"name="twitter:title" content=""#,
-    ] {
-        if let Some(val) = extract_between(html, tag, "\"") {
-            let (artist, title) = split_artist_title(val);
-            if !title.is_empty() {
-                out.push(ImportedTrackStub {
-                    artist,
-                    title,
-                    duration_secs: None,
-                    url: None,
-                });
-                break;
-            }
         }
     }
 }
@@ -667,6 +1071,90 @@ mod tests {
         assert_eq!(stubs[0].artist, "HOME");
         assert_eq!(stubs[0].title, "Resonance");
         assert_eq!(stubs[0].duration_secs, Some(212));
+
+        // Regional Spotify path + `__NEXT_DATA__` with extra nonce attribute and different order
+        let intl = "https://open.spotify.com/intl-ru/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc";
+        assert_eq!(detect_platform(intl), Some(ExternalPlatform::Spotify));
+        assert_eq!(
+            normalize_public_playlist_url(ExternalPlatform::Spotify, intl),
+            "https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"
+        );
+        let alt_html = r#"<script type="application/json" nonce="xyz" id="__NEXT_DATA__">{"props":{"trackList":[{"title":"Nightcall","subtitle":"Kavinsky","duration":258000}]}}</script>"#;
+        let alt_stubs = parse_external_playlist_html(ExternalPlatform::Spotify, alt_html);
+        assert_eq!(alt_stubs.len(), 1);
+        assert_eq!(alt_stubs[0].title, "Nightcall");
+        assert_eq!(alt_stubs[0].artist, "Kavinsky");
+    }
+
+    #[test]
+    fn yandex_api_targets_json_and_nested_albums_html() {
+        let uuid_url = "https://music.yandex.ru/playlists/lk.58b160cf-ab09-4474-8448-ad8c8adf209f?utm_source=desktop&utm_medium=copy_link";
+        assert_eq!(detect_platform(uuid_url), Some(ExternalPlatform::YandexMusic));
+        assert_eq!(
+            parse_yandex_playlist_target(uuid_url),
+            Some(YandexPlaylistTarget::Uuid(
+                "lk.58b160cf-ab09-4474-8448-ad8c8adf209f".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_yandex_playlist_target("https://music.yandex.ru/users/cyril.bakakin/playlists/3"),
+            Some(YandexPlaylistTarget::UserPlaylist {
+                user: "cyril.bakakin".to_string(),
+                kind: "3".to_string(),
+            })
+        );
+
+        let api_json = r#"{
+            "result": {
+                "title": "Мне нравится",
+                "trackCount": 2,
+                "tracks": [
+                    {
+                        "id": 77032301,
+                        "track": {
+                            "title": "Когда ты улыбаешься",
+                            "durationMs": 176770,
+                            "artists": [{"name": "КИССКОЛД"}]
+                        }
+                    },
+                    {
+                        "id": 999,
+                        "track": {
+                            "title": "Second Track",
+                            "durationMs": 200000,
+                            "artists": [{"name": "Artist Two"}]
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let (title, count, raw_len, stubs) = parse_yandex_api_playlist_json(api_json).unwrap();
+        assert_eq!(title.as_deref(), Some("Мне нравится"));
+        assert_eq!(count, Some(2));
+        assert_eq!(raw_len, 2);
+        assert_eq!(stubs.len(), 2);
+        assert_eq!(stubs[0].artist, "КИССКОЛД");
+        assert_eq!(stubs[0].title, "Когда ты улыбаешься");
+        assert_eq!(stubs[0].duration_secs, Some(176));
+
+        // Real Next.js HTML shape: nested `albums` contains `"title":"Пьяный поэт"` before `"artists"`
+        let next_html = r#"{"title":"default"},"data":{"id":"77032301","title":"Когда ты улыбаешься","albums":[{"id":13624656,"title":"Пьяный поэт","genre":"ruspop"}],"albumId":13624656,"artists":[{"id":"8435038","name":"КИССКОЛД"}]}"#;
+        let html_tracks = parse_external_playlist_html(ExternalPlatform::YandexMusic, next_html);
+        assert_eq!(html_tracks.len(), 1);
+        assert_eq!(html_tracks[0].title, "Когда ты улыбаешься");
+        assert_eq!(html_tracks[0].artist, "КИССКОЛД");
+    }
+
+    #[test]
+    fn youtube_watch_with_list_is_detected() {
+        assert_eq!(
+            detect_platform("https://music.youtube.com/watch?v=abc&list=PL12345"),
+            Some(ExternalPlatform::YouTubeMusic)
+        );
+        assert_eq!(
+            detect_platform("https://music.youtube.com/watch?v=abc"),
+            None
+        );
     }
 
     #[test]

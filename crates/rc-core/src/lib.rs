@@ -24,7 +24,8 @@ pub use api::{
 };
 pub use auth::{APP_USER_AGENT, BROWSER_USER_AGENT, parse_oauth_token_input};
 pub use import::{
-    ExternalPlatform, PlaylistImportReport, detect_platform, import_external_playlist,
+    ExternalPlatform, ImportProgress, PlaylistImportReport, detect_platform,
+    import_external_playlist, import_external_playlist_with_progress,
     parse_external_playlist_html,
 };
 pub use lyrics::{
