@@ -41,7 +41,6 @@ SoundCloud в браузере спокойно съедает под гигаб
 - **Установщик:** `Nimbus-Setup.exe` (ставит приложение, регистрирует `nimbus://` и создаёт ярлыки; без прав администратора).
 - **Portable:** `Nimbus-Portable.zip` (внутри `nimbus.exe` и пустой `portable.flag`, настройки и кэш хранятся рядом в этой же папке).
 - **Контрольные суммы:** `SHA256SUMS.txt`.
-- **Подпись кода:** бесплатная подпись Windows-сборок предоставляется [SignPath.io](https://about.signpath.io), сертификат - [SignPath Foundation](https://signpath.org/) (см. [Code signing policy](#code-signing-policy)).
 
 ## Сколько жрёт
 
@@ -55,7 +54,7 @@ SoundCloud в браузере спокойно съедает под гигаб
 | --- | --- | --- | --- |
 | Оперативка | **126-185 МБ** (Private 177-251 МБ) | 210-320 МБ | **350 МБ - 1.5 ГБ** |
 | CPU в простое | **~0.6%** (в трее почти 0%) | 1.5-4.0% | 2-8% |
-| Размер | один `nimbus.exe` (~49.2 МБ, установщик ~12.8 МБ) | отдельный `.exe` | весь браузер |
+| Размер | один `nimbus.exe` (~53.3 МБ, установщик ~12.9 МБ) | отдельный `.exe` | весь браузер |
 
 ## Что есть внутри
 
@@ -159,7 +158,6 @@ Grab the latest Windows 10/11 x64 build from the [website](https://allah-agency.
 - **Installer:** `Nimbus-Setup.exe` - per-user Inno Setup installer (no admin required), creates shortcuts and registers `nimbus://`.
 - **Portable:** `Nimbus-Portable.zip` - contains `nimbus.exe` and an empty `portable.flag` so settings, DB, and cache stay in the same folder.
 - **Checksums:** `SHA256SUMS.txt`.
-- **Code signing:** free code signing for Windows builds is provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org/) (see [Code signing policy](#code-signing-policy)).
 
 ### Memory & CPU
 
@@ -167,7 +165,7 @@ Grab the latest Windows 10/11 x64 build from the [website](https://allah-agency.
 | --- | --- | --- | --- |
 | RAM | **126-185 MB** (Private 177-251 MB) | 210-320 MB | **350 MB - 1.5 GB** |
 | Idle CPU | **~0.6%** (near 0% in tray) | 1.5-4.0% | 2-8% |
-| Size | single `nimbus.exe` (~49.2 MB, setup ~12.8 MB) | standalone `.exe` | full browser |
+| Size | single `nimbus.exe` (~53.3 MB, setup ~12.9 MB) | standalone `.exe` | full browser |
 
 ### Features
 
@@ -212,15 +210,6 @@ Output: `target/release/nimbus.exe`. Run `BUILD.cmd` (or `scripts/build_inno.ps1
 | `crates/rc-net` | DoH, TLS SNI Desync, CloudFront Edge, and local bridge |
 | `installer/nimbus.iss` | Windows installer (Inno Setup 6) |
 | `vendor/gpui_renderer_d3d11` | GPUI D3D11 renderer and shaders |
-
-### Code signing policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- Committers and reviewers: [NimbusMusic](https://github.com/NimbusMusic)
-- Approvers: [NimbusMusic](https://github.com/NimbusMusic)
-
-Windows builds (installer and portable) are built transparently from this repository via GitHub Actions (`.github/workflows/release-windows.yml`). Every signing request is approved manually. See [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md) for details and Ed25519 update manifest verification.
 
 ### License
 

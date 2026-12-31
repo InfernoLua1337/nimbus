@@ -1,5 +1,5 @@
 #define AppName "Nimbus"
-#define AppVersion "1.0.3"
+#define AppVersion "1.0.4"
 #define AppPublisher "Nimbus"
 #define AppURL "https://github.com/NimbusMusic/nimbus"
 #define AppExeName "nimbus.exe"
@@ -35,7 +35,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 CloseApplicationsFilter=nimbus.exe
 RestartApplications=no
-VersionInfoVersion=1.0.3.0
+VersionInfoVersion=1.0.4.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
