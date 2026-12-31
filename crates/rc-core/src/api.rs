@@ -4175,13 +4175,13 @@ impl SoundCloudApi {
                     // Gently prefer verified positive CLAP tracks over unindexed mystery tracks.
                     adj -= 18;
                 }
-                // 2) TinyML multi-centroid `taste_modes` similarity (0..=+24)
+                // 2) TinyML multi-centroid `taste_modes` similarity in CLAP's tight cone (~0.65..0.95 -> 0..+32)
                 if !taste_modes.is_empty()
                     && let Some(emb) = cached_emb
                 {
                     let sim = max_taste_similarity(&emb.qvec, &taste_modes);
-                    if sim > 0.25 {
-                        adj += ((sim - 0.25) / 0.75 * 24.0).round() as i32;
+                    if sim > 0.65 {
+                        adj += ((sim - 0.65) / 0.30 * 32.0).round().clamp(0.0, 32.0) as i32;
                     }
                 }
                 if filter.mood != crate::WaveMood::Any {
@@ -4705,6 +4705,13 @@ impl SoundCloudApi {
                     .collect();
 
                 // Prefer unseen tracks first, then recycle seen verified tracks if still short.
+                // Filter out unrelated global pool tracks far from the user's CLAP taste cone when
+                // we already have a few verified matches from the user's own graph.
+                let min_pool_taste_sim = if !taste_modes.is_empty() && picked.len() >= 4 {
+                    0.74f32
+                } else {
+                    0.0f32
+                };
                 hydrated.sort_by_cached_key(|t| {
                     let sig = track_sig(t);
                     let is_recent = !likes.contains(&t.id)
@@ -4717,54 +4724,80 @@ impl SoundCloudApi {
                     let in_graph = user_graph_ids.contains(&t.id);
                     let artist_skel = translit_skeleton(&canonical_primary_artist(t));
                     let in_user_artist = artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
-                    let graph_pts = if in_graph { 40 } else { 0 } + if in_user_artist { 30 } else { 0 };
-                    let taste_bonus = if !taste_modes.is_empty() {
+                    let graph_pts = if in_graph { 75 } else { 0 } + if in_user_artist { 45 } else { 0 };
+                    let taste_sim = if !taste_modes.is_empty() {
                         local_embs
                             .get(&t.id)
-                            .map(|e| {
-                                let sim = max_taste_similarity(&e.qvec, &taste_modes);
-                                ((sim - 0.65).max(0.0) / 0.35 * 18.0).round() as i32
-                            })
-                            .unwrap_or(0)
+                            .map(|e| max_taste_similarity(&e.qvec, &taste_modes))
+                    } else {
+                        None
+                    };
+                    let taste_bonus = taste_sim
+                        .map(|sim| ((sim - 0.72).max(0.0) / 0.23 * 36.0).round().clamp(0.0, 36.0) as i32)
+                        .unwrap_or(0);
+                    let off_vibe_penalty = if !in_graph
+                        && !in_user_artist
+                        && taste_sim.is_some_and(|sim| sim < min_pool_taste_sim)
+                    {
+                        220
                     } else {
                         0
                     };
+                    let qual_pts = wave_track_quality_score(t, filter.mood, likes.contains(&t.id));
                     let probe_bonus = if local_embs
                         .get(&t.id)
                         .is_some_and(|e| is_probe_embedding_model(&e.model))
                     {
-                        40
+                        24
                     } else {
                         0
                     };
                     let jitter = ((t.id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (session_salt as u64)) % 15) as i32;
                     let penalty = if is_recent { 500 } else { 0 };
-                    penalty - (eff.min(0.55) * 60.0).round() as i32 - graph_pts - taste_bonus - probe_bonus - jitter
+                    penalty + off_vibe_penalty
+                        - (eff.min(0.55) * 60.0).round() as i32
+                        - graph_pts
+                        - taste_bonus
+                        - qual_pts
+                        - probe_bonus
+                        - jitter
                 });
 
-                let need = TARGET_LEN.saturating_sub(picked.len());
                 for t in hydrated {
+                    if picked.len() >= TARGET_LEN {
+                        break;
+                    }
+                    let in_graph = user_graph_ids.contains(&t.id);
+                    let artist_skel = translit_skeleton(&canonical_primary_artist(&t));
+                    let in_user_artist =
+                        artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
+                    let off_taste = !in_graph
+                        && !in_user_artist
+                        && min_pool_taste_sim > 0.0
+                        && local_embs
+                            .get(&t.id)
+                            .is_some_and(|e| max_taste_similarity(&e.qvec, &taste_modes) < min_pool_taste_sim);
+                    if off_taste && picked.len() >= 8 {
+                        continue;
+                    }
                     if already_picked.insert(t.id) {
                         picked.push(t);
-                        if picked.len() >= TARGET_LEN * 2 || (picked.len() >= TARGET_LEN && need == 0) {
-                            break;
-                        }
                     }
                 }
                 let graph_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
-                    20
+                    48
                 } else {
-                    45
+                    78
                 };
                 let artist_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
-                    15
+                    28
                 } else {
-                    32
+                    48
                 };
                 // Re-sort the ENTIRE merged queue so:
                 // 1) borderline mood tracks never beat verified mood tracks, AND
-                // 2) every user's own SC graph / artist neighborhood strongly outranks
-                //    unrelated global `/by-mood` pool tracks (multi-user, zero genre hardcoding).
+                // 2) every user's own SC graph / artist neighborhood & CLAP taste cone strongly
+                //    outrank unrelated global `/by-mood` pool tracks (multi-user, zero genre hardcoding).
                 picked.sort_by_cached_key(|t| {
                     let sig = track_sig(t);
                     let is_recent = !likes.contains(&t.id)
@@ -4792,23 +4825,24 @@ impl SoundCloudApi {
                             .get(&t.id)
                             .map(|e| {
                                 let sim = max_taste_similarity(&e.qvec, &taste_modes);
-                                ((sim - 0.65).max(0.0) / 0.35 * 18.0).round() as i32
+                                ((sim - 0.72).max(0.0) / 0.23 * 36.0).round().clamp(0.0, 36.0) as i32
                             })
                             .unwrap_or(0)
                     } else {
                         0
                     };
+                    let qual_pts = wave_track_quality_score(t, filter.mood, likes.contains(&t.id));
                     let probe_bonus = if local_embs
                         .get(&t.id)
                         .is_some_and(|e| is_probe_embedding_model(&e.model))
                     {
-                        40
+                        24
                     } else {
                         0
                     };
                     let jitter = ((t.id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (session_salt as u64)) % 15) as i32;
                     let penalty = if is_recent { 500 } else { 0 };
-                    penalty - mood_pts - graph_pts - taste_bonus - probe_bonus - jitter
+                    penalty - mood_pts - graph_pts - taste_bonus - qual_pts - probe_bonus - jitter
                 });
                 picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
             }
@@ -7064,6 +7098,26 @@ fn wave_track_quality_score(track: &Track, _mood: crate::WaveMood, is_liked: boo
     // Penalize suspiciously short unverified reuploads (< 75s) unless liked.
     if track.duration > 0 && track.duration < 75_000 && !is_liked && !track.user.verified {
         score -= 8;
+    }
+    if !is_liked {
+        let low = track.title.to_lowercase();
+        // Gently push acoustic cover / alternate uploads below original releases.
+        if low.contains("(acoustic)")
+            || low.contains("[acoustic]")
+            || low.contains("- acoustic")
+            || low.contains("(акустика)")
+            || low.contains("[акустика]")
+        {
+            score -= 18;
+        }
+        // Penalize SoundCloud title hashtag spam like "gethighlike420 #2k26".
+        if low.split_whitespace().any(|w| {
+            w.len() >= 3
+                && w.starts_with('#')
+                && w.chars().nth(1).is_some_and(|c| c.is_alphanumeric())
+        }) {
+            score -= 18;
+        }
     }
     score
 }
