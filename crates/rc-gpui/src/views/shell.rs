@@ -2558,6 +2558,17 @@ pub fn render_now_playing_panel(
                 .child(np_tabs),
         );
 
+        let np_tab_t = crate::views::tab_transition_progress("np_tab_body", np_tab as u64, anim_on);
+        let tab_body_col = {
+            let outer_content_col = content_col;
+            let mut content_col = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .opacity(if anim_on { 0.25 + np_tab_t * 0.75 } else { 1.0 })
+                .pt(px(if anim_on { (1.0 - np_tab_t) * 8.0 } else { 0.0 }));
+
         match np_tab {
             0 => {
                 // Tab 0: Whisper-tinted fixed-height Lyrics preview card (strictly guarded by `lyr.track_id == tr.id`)
@@ -3561,6 +3572,9 @@ pub fn render_now_playing_panel(
                 }
             }
         }
+            outer_content_col.child(content_col)
+        };
+        content_col = tab_body_col;
     }
 
     scroll_inner = scroll_inner.child(content_col);

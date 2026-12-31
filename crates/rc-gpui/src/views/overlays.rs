@@ -9,9 +9,9 @@ use crate::views::{
     section_card, sliding_pill_bar, text_box_display,
 };
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Corners, ElementId, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, SharedString, div, fill, linear_color_stop, linear_gradient,
-    point, prelude::*, px, size, uniform_list,
+    AnyElement, ClickEvent, Context, ElementId, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, SharedString, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, uniform_list,
 };
 use parking_lot::Mutex;
 use rc_audio::{
@@ -2856,97 +2856,37 @@ pub fn render_karaoke_view(
                 }
             }));
 
-        // Clean horizontal countdown progress bar + restrained 3-2-1 cue synced to the next line
-        if let Some((iprog, rem_secs)) = countdown {
-            let cue_rgb = if pal.is_light { [16, 20, 32] } else { [255, 255, 255] };
-            let bar_w = 136.0_f32;
-            let bar_h = 4.0_f32;
-            let prog_clamped = iprog.clamp(0.0, 1.0);
-            let cue_fade = if rem_secs <= 0.15 {
-                (rem_secs / 0.15).clamp(0.0, 1.0) as f32
-            } else {
-                1.0
-            };
-            let track_col = if pal.is_light {
-                rgba_u8(15, 23, 42, (28.0 * cue_fade) as u8)
-            } else {
-                rgba_u8(255, 255, 255, (34.0 * cue_fade) as u8)
-            };
-            let fill_left = rgba_u8(
-                ((acc[0] as f32 * 0.55) + 95.0).clamp(0.0, 255.0) as u8,
-                ((acc[1] as f32 * 0.55) + 95.0).clamp(0.0, 255.0) as u8,
-                ((acc[2] as f32 * 0.55) + 95.0).clamp(0.0, 255.0) as u8,
-                (190.0 * cue_fade) as u8,
-            );
-            let fill_tip = rgba_u8(
-                ((acc[0] as f32 * 0.25) + 190.0).clamp(0.0, 255.0) as u8,
-                ((acc[1] as f32 * 0.25) + 190.0).clamp(0.0, 255.0) as u8,
-                ((acc[2] as f32 * 0.25) + 190.0).clamp(0.0, 255.0) as u8,
-                (245.0 * cue_fade) as u8,
-            );
-            let cue_y = (center_y - 34.0).max(16.0);
-
-            let mut cue_row = div()
-                .absolute()
-                .left(px(12.0))
-                .top(px(cue_y))
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(
+        // Yandex/Apple-style clean 3-2-1 large digit countdown only during intros/breaks > 3.0s
+        // (no horizontal bar, hidden while scrolling through lyrics below).
+        if !is_user_browsing
+            && let Some((_iprog, rem_secs)) = countdown
+            && rem_secs > 0.0
+            && rem_secs <= 3.0
+        {
+            let digit = (rem_secs.ceil() as u8).clamp(1, 3);
+            let frac = (digit as f64 - rem_secs).clamp(0.0, 1.0) as f32;
+            let enter = smoothstep((frac / 0.16).clamp(0.0, 1.0));
+            let exit = smoothstep(((1.0 - frac) / 0.28).clamp(0.0, 1.0));
+            let digit_alpha = (enter * exit).clamp(0.0, 1.0);
+            let col_a = (digit_alpha * if pal.is_light { 210.0 } else { 235.0 }) as u8;
+            if col_a > 2 {
+                let cue_rgb = if pal.is_light { [16, 20, 32] } else { [255, 255, 255] };
+                let scale_sz = 42.0 - frac * 10.0;
+                let cue_y = (center_y - 54.0).max(12.0);
+                stage = stage.child(
                     div()
-                        .w(px(bar_w))
-                        .h(px(bar_h))
-                        .rounded(px(bar_h * 0.5))
-                        .bg(track_col)
-                        .overflow_hidden()
-                        .child(
-                            gpui::canvas(
-                                move |_, _, _| (),
-                                move |bounds, (), window, _| {
-                                    let fw = (f32::from(bounds.size.width) * prog_clamped).max(0.0);
-                                    if fw < 1.0 {
-                                        return;
-                                    }
-                                    let mut q = fill(
-                                        Bounds::new(
-                                            bounds.origin,
-                                            size(px(fw), bounds.size.height),
-                                        ),
-                                        linear_gradient(
-                                            90.0,
-                                            linear_color_stop(fill_left, 0.0),
-                                            linear_color_stop(fill_tip, 1.0),
-                                        ),
-                                    );
-                                    q.corner_radii = Corners::all(px(bar_h * 0.5));
-                                    window.paint_quad(q);
-                                },
-                            )
-                            .size_full(),
-                        ),
+                        .absolute()
+                        .left(px(12.0))
+                        .top(px(cue_y))
+                        .h(px(48.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(scale_sz))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgba_u8(cue_rgb[0], cue_rgb[1], cue_rgb[2], col_a))
+                        .child(digit.to_string()),
                 );
-
-            if rem_secs > 0.0 && rem_secs <= 3.0 {
-                let digit = (rem_secs.ceil() as u8).clamp(1, 3);
-                let frac = (digit as f64 - rem_secs).clamp(0.0, 1.0) as f32;
-                let enter = smoothstep((frac / 0.14).clamp(0.0, 1.0));
-                let exit = smoothstep(((1.0 - frac) / 0.34).clamp(0.0, 1.0));
-                let digit_alpha = (enter * exit).clamp(0.0, 1.0);
-                let col_a = (digit_alpha * if pal.is_light { 165.0 } else { 195.0 }) as u8;
-                if col_a > 2 {
-                    cue_row = cue_row.child(
-                        div()
-                            .w(px(18.0))
-                            .text_size(px(18.0 - frac * 2.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba_u8(cue_rgb[0], cue_rgb[1], cue_rgb[2], col_a))
-                            .child(digit.to_string()),
-                    );
-                }
             }
-            stage = stage.child(cue_row);
         }
 
         let active_adlib = rgba_u8(

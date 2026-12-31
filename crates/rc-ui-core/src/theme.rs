@@ -210,10 +210,205 @@ impl Default for WidgetVisibility {
     }
 }
 
+/// Type of background wallpaper behind the glass UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum WallpaperKind {
+    /// Default Nimbus living backdrop (D3D11 silk shader on Windows, calm tinted surface on Linux).
+    #[default]
+    Default,
+    /// Built-in cross-platform animated gradient/aurora preset.
+    ShaderPreset,
+    /// Local or server-cached static image (PNG / JPEG / WebP / GIF).
+    Image,
+    /// Local or server-cached live MP4 video wallpaper (H.264 / MP4).
+    VideoMp4,
+}
+
+/// Built-in procedural backdrop presets (zero RAM/CPU overhead, cross-platform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BackdropPreset {
+    #[default]
+    Silk,
+    Aurora,
+    Ember,
+    Ocean,
+    Midnight,
+    Minimal,
+}
+
+impl BackdropPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Silk,
+        Self::Aurora,
+        Self::Ember,
+        Self::Ocean,
+        Self::Midnight,
+        Self::Minimal,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Silk => "Silk",
+            Self::Aurora => "Aurora",
+            Self::Ember => "Ember",
+            Self::Ocean => "Ocean",
+            Self::Midnight => "Midnight",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    /// Returns `(top_left, bottom_right, glow_accent)` RGB stops for cross-platform rendering.
+    pub fn colors(self, is_light: bool) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        if is_light {
+            match self {
+                Self::Silk => ([238, 241, 247], [228, 232, 242], [140, 168, 224]),
+                Self::Aurora => ([226, 244, 240], [234, 228, 248], [98, 204, 178]),
+                Self::Ember => ([250, 234, 226], [244, 224, 232], [242, 132, 92]),
+                Self::Ocean => ([222, 238, 250], [230, 234, 248], [86, 162, 238]),
+                Self::Midnight => ([226, 228, 242], [218, 222, 236], [116, 108, 212]),
+                Self::Minimal => ([242, 242, 244], [236, 236, 238], [180, 180, 184]),
+            }
+        } else {
+            match self {
+                Self::Silk => ([14, 16, 22], [10, 11, 16], [78, 96, 148]),
+                Self::Aurora => ([8, 20, 22], [14, 12, 28], [46, 188, 152]),
+                Self::Ember => ([24, 11, 10], [16, 10, 18], [228, 98, 52]),
+                Self::Ocean => ([7, 16, 30], [10, 12, 24], [52, 142, 232]),
+                Self::Midnight => ([10, 9, 22], [6, 8, 16], [122, 92, 220]),
+                Self::Minimal => ([14, 14, 16], [10, 10, 12], [68, 68, 72]),
+            }
+        }
+    }
+}
+
+/// Portable wallpaper configuration attached to a theme.
+/// Local filesystem paths are always stripped on share-code export and server upload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WallpaperConfig {
+    #[serde(default)]
+    pub kind: WallpaperKind,
+    #[serde(default)]
+    pub shader_preset: BackdropPreset,
+    /// Local path on the user's machine (never exported in share codes or uploaded as raw path).
+    #[serde(default)]
+    pub local_path: Option<String>,
+    /// Content SHA-256 hex (used to deduplicate and locate cached wallpapers safely).
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// File extension of the wallpaper asset (`mp4`, `png`, `jpg`, `webp`, `gif`).
+    #[serde(default)]
+    pub asset_ext: Option<String>,
+    /// Optional server asset ID when hosted on `rc-jam-server` for automatic download.
+    #[serde(default)]
+    pub server_asset_id: Option<String>,
+    /// Dark/light readability scrim painted above the wallpaper (0.0 ..= 0.88).
+    #[serde(default = "default_wallpaper_scrim")]
+    pub scrim_opacity: f32,
+    /// Visual dim/softness tint applied on top of video/image wallpapers (0.0 ..= 1.0).
+    #[serde(default)]
+    pub dim_strength: f32,
+    /// Whether live wallpaper motion pauses when the window loses focus.
+    #[serde(default = "default_true_theme")]
+    pub pause_unfocused: bool,
+    /// Playback speed multiplier for animated shader / MP4 live wallpapers (0.25 ..= 2.0).
+    #[serde(default = "default_one_f32")]
+    pub playback_rate: f32,
+}
+
+fn default_wallpaper_scrim() -> f32 {
+    0.42
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_schema_version() -> u32 {
+    2
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            kind: WallpaperKind::Default,
+            shader_preset: BackdropPreset::Silk,
+            local_path: None,
+            sha256: None,
+            asset_ext: None,
+            server_asset_id: None,
+            scrim_opacity: default_wallpaper_scrim(),
+            dim_strength: 0.0,
+            pause_unfocused: true,
+            playback_rate: 1.0,
+        }
+    }
+}
+
+impl WallpaperConfig {
+    pub fn sanitize(&mut self) {
+        let finite_or = |v: f32, def: f32, lo: f32, hi: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+        self.scrim_opacity = finite_or(self.scrim_opacity, default_wallpaper_scrim(), 0.0, 0.88);
+        self.dim_strength = finite_or(self.dim_strength, 0.0, 0.0, 1.0);
+        self.playback_rate = finite_or(self.playback_rate, 1.0, 0.25, 2.0);
+        if let Some(ref ext) = self.asset_ext {
+            let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            let allowed = matches!(clean.as_str(), "mp4" | "png" | "jpg" | "jpeg" | "webp" | "gif");
+            self.asset_ext = if allowed { Some(clean) } else { None };
+        }
+        if let Some(ref h) = self.sha256 {
+            let clean = h.trim().to_ascii_lowercase();
+            let ok = clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
+            self.sha256 = if ok { Some(clean) } else { None };
+        }
+        if let Some(ref id) = self.server_asset_id {
+            let clean = id.trim();
+            let ok = !clean.is_empty()
+                && clean.len() <= 64
+                && clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            self.server_asset_id = if ok { Some(clean.to_string()) } else { None };
+        }
+    }
+
+    /// Resolves a safe local cache path inside `themes_dir/wallpapers/<sha256>.<ext>` when present.
+    pub fn cached_file_name(&self) -> Option<String> {
+        let hash = self.sha256.as_deref()?;
+        let ext = self.asset_ext.as_deref()?;
+        Some(format!("{hash}.{ext}"))
+    }
+}
+
+/// Validates and normalizes a short server theme key (`THM-XXXXX` or bare 5-8 char alphanumeric).
+pub fn normalize_theme_key(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let suffix = cleaned.strip_prefix("THM").unwrap_or(&cleaned);
+    if (4..=10).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(format!("THM-{suffix}"))
+    } else {
+        None
+    }
+}
+
 /// Полная сериализуемая конфигурация 2-го режима (`Obsidian / Apple / Arc Glass Studio`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomStudioConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub preset_name: String,
+    #[serde(default)]
+    pub shared_key: Option<String>,
+    #[serde(default)]
+    pub use_custom_colors: bool,
+    #[serde(default)]
+    pub is_light_base: bool,
     pub dynamic_album_accent: bool,
     pub accent_color: [u8; 4],
     pub secondary_accent: [u8; 4],
@@ -229,6 +424,8 @@ pub struct CustomStudioConfig {
     pub animation_speed: f32,
     pub dwm_backdrop: DwmBackdrop,
     pub custom_wallpaper: Option<String>,
+    #[serde(default)]
+    pub wallpaper: WallpaperConfig,
     pub card_rounding: f32,
     pub button_rounding: f32,
     pub panel_gap: f32,
@@ -275,15 +472,19 @@ impl Default for CustomStudioConfig {
 }
 
 impl CustomStudioConfig {
-    /// Unified flagship preset: New (Dark) — Apple Liquid Glass × Yandex Music Desktop.
+    /// Unified flagship preset: Dark — Apple Liquid Glass × Yandex Music Desktop.
     pub fn preset_obsidian_arc() -> Self {
         Self::preset_new_dark()
     }
 
-    /// Canonical `New · Dark` theme.
+    /// Canonical `Dark` theme.
     pub fn preset_new_dark() -> Self {
         Self {
-            preset_name: "New Dark".to_string(),
+            schema_version: 2,
+            preset_name: "Dark".to_string(),
+            shared_key: None,
+            use_custom_colors: false,
+            is_light_base: false,
             dynamic_album_accent: false,
             accent_color: [245, 245, 245, 255],
             secondary_accent: [148, 148, 148, 255],
@@ -299,6 +500,7 @@ impl CustomStudioConfig {
             animation_speed: 1.0,
             dwm_backdrop: DwmBackdrop::Acrylic,
             custom_wallpaper: None,
+            wallpaper: WallpaperConfig::default(),
             card_rounding: 12.0,
             button_rounding: 12.0,
             panel_gap: 16.0,
@@ -325,10 +527,11 @@ impl CustomStudioConfig {
         }
     }
 
-    /// Canonical `New · Light` theme — airy sculpted pearl-ice canvas with crisp frosted glass.
+    /// Canonical `Light` theme — airy sculpted pearl-ice canvas with crisp frosted glass.
     pub fn preset_new_light() -> Self {
         let mut s = Self::preset_new_dark();
-        s.preset_name = "New Light".to_string();
+        s.preset_name = "Light".to_string();
+        s.is_light_base = true;
         s.accent_color = [24, 24, 24, 255];
         s.secondary_accent = [132, 132, 132, 255];
         s.bg_tint = [240, 240, 240, 255];
@@ -529,21 +732,35 @@ impl CustomStudioConfig {
         s
     }
 
-    /// Strictly 2 canonical New variants (Dark & Light); Legacy is `UiMode::SoundCloudClassic`.
+    /// Strictly 2 canonical variants (`Dark` & `Light`); Legacy is `UiMode::SoundCloudClassic`.
     pub fn all_builtin_presets() -> Vec<Self> {
         vec![Self::preset_new_dark(), Self::preset_new_light()]
     }
 
-    pub fn export_share_code(&self) -> Result<String> {
-        // Never leak the author's local filesystem paths (C:\Users\<name>\...) in exported theme codes.
+    /// Returns a sanitized copy suitable for export or server upload (never includes local paths).
+    pub fn to_portable(&self) -> Self {
         let mut portable = self.clone();
+        portable.schema_version = 2;
         portable.custom_wallpaper = None;
         portable.custom_font_path = None;
+        portable.wallpaper.local_path = None;
+        portable.sanitize();
+        portable
+    }
+
+    /// Returns a sanitized JSON string suitable for server upload (never includes local paths).
+    pub fn to_portable_json(&self) -> Result<String> {
+        let portable = self.to_portable();
+        serde_json::to_string(&portable).context("Не удалось сериализовать тему")
+    }
+
+    pub fn export_share_code(&self) -> Result<String> {
+        let portable = self.to_portable();
         let json = serde_json::to_vec(&portable)?;
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
         enc.write_all(&json)?;
         let compressed = enc.finish()?;
-        Ok(format!("RC1:{}", URL_SAFE_NO_PAD.encode(compressed)))
+        Ok(format!("NMBT1:{}", URL_SAFE_NO_PAD.encode(compressed)))
     }
 
     pub fn import_share_code(raw: &str) -> Result<Self> {
@@ -553,36 +770,40 @@ impl CustomStudioConfig {
             trimmed.len() <= MAX_THEME_BYTES * 2,
             "Код темы слишком большой"
         );
-        let mut cfg: Self = if let Some(b64) = trimmed.strip_prefix("RC1:") {
+        let b64_opt = trimmed
+            .strip_prefix("NMBT1:")
+            .or_else(|| trimmed.strip_prefix("RC1:"));
+        let mut cfg: Self = if let Some(b64) = b64_opt {
             let b64_clean = b64.trim();
             anyhow::ensure!(
                 b64_clean.len() <= MAX_THEME_BYTES,
-                "Код темы RC1 превышает допустимый размер"
+                "Код темы превышает допустимый размер"
             );
             let compressed = URL_SAFE_NO_PAD
                 .decode(b64_clean)
-                .context("Некорректный формат кода темы RC1")?;
+                .context("Некорректный формат кода темы")?;
             let dec = ZlibDecoder::new(&compressed[..]);
             let mut json = Vec::new();
             dec.take((MAX_THEME_BYTES + 1) as u64)
                 .read_to_end(&mut json)
-                .context("Не удалось распаковать код темы RC1")?;
+                .context("Не удалось распаковать код темы")?;
             anyhow::ensure!(
                 json.len() <= MAX_THEME_BYTES,
-                "Распакованная тема RC1 превышает допустимый размер"
+                "Распакованная тема превышает допустимый размер"
             );
-            serde_json::from_slice(&json).context("Повреждённая структура темы RC1")?
+            serde_json::from_slice(&json).context("Повреждённая структура темы")?
         } else {
             anyhow::ensure!(
                 trimmed.len() <= MAX_THEME_BYTES,
                 "JSON темы превышает допустимый размер"
             );
             serde_json::from_str(trimmed)
-                .map_err(|e| anyhow!("Ожидался код RC1:... или JSON темы ({e})"))?
+                .map_err(|e| anyhow!("Ожидался код THM-..., NMBT1:... или JSON темы ({e})"))?
         };
         // Strip external filesystem / UNC / URL paths from untrusted imported themes.
         cfg.custom_wallpaper = None;
         cfg.custom_font_path = None;
+        cfg.wallpaper.local_path = None;
         cfg.sanitize();
         Ok(cfg)
     }
@@ -591,6 +812,11 @@ impl CustomStudioConfig {
         let finite_or = |v: f32, def: f32, lo: f32, hi: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { def }
         };
+        if self.preset_name == "New Dark" {
+            self.preset_name = "Dark".to_string();
+        } else if self.preset_name == "New Light" {
+            self.preset_name = "Light".to_string();
+        }
         self.blur_strength = finite_or(self.blur_strength, 0.72, 0.0, 1.0);
         self.panel_opacity = finite_or(self.panel_opacity, 0.72, 0.05, 1.0);
         self.border_opacity = finite_or(self.border_opacity, 0.18, 0.0, 0.6);
@@ -604,6 +830,14 @@ impl CustomStudioConfig {
         self.sidebar_width = finite_or(self.sidebar_width, 210.0, 150.0, 340.0);
         self.sidebar_inset = finite_or(self.sidebar_inset, 12.0, 0.0, 32.0);
         self.sidebar_row_height = finite_or(self.sidebar_row_height, 36.0, 26.0, 56.0);
+        self.wallpaper.sanitize();
+        if self.preset_name.chars().count() > 64 {
+            self.preset_name = self.preset_name.chars().take(64).collect();
+        }
+        self.shared_key = self
+            .shared_key
+            .as_deref()
+            .and_then(normalize_theme_key);
     }
 }
 
@@ -911,11 +1145,20 @@ mod tests {
         cfg.dock_position = DockPos::Right;
         cfg.font_preset = FontPreset::Manrope;
         let code = cfg.export_share_code().expect("export must work");
-        assert!(code.starts_with("RC1:"));
+        assert!(code.starts_with("NMBT1:"));
         let imported = CustomStudioConfig::import_share_code(&code).expect("import must work");
         assert_eq!(imported.preset_name, "Midnight Frost");
         assert!((imported.card_rounding - 20.5).abs() < 0.01);
         assert_eq!(imported.dock_position, DockPos::Right);
         assert_eq!(imported.font_preset, FontPreset::Manrope);
+
+        // Legacy RC1: share codes must still import cleanly.
+        let legacy = code.replacen("NMBT1:", "RC1:", 1);
+        let from_legacy = CustomStudioConfig::import_share_code(&legacy).expect("RC1 must import");
+        assert_eq!(from_legacy.preset_name, "Midnight Frost");
+
+        assert_eq!(normalize_theme_key("thm-ab12cd"), Some("THM-AB12CD".to_string()));
+        assert_eq!(normalize_theme_key("8f2k9"), Some("THM-8F2K9".to_string()));
+        assert_eq!(normalize_theme_key("bad"), None);
     }
 }

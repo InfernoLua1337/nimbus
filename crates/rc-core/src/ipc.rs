@@ -15,6 +15,22 @@ static IPC_BACKOFF: OnceLock<Mutex<HashMap<PathBuf, (Instant, u8)>>> = OnceLock:
 pub enum IpcLinkEvent {
     SoundCloudUrl(String),
     JamJoin(String),
+    ThemeImport(String),
+}
+
+pub fn normalize_theme_code(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let suffix = cleaned.strip_prefix("THM").unwrap_or(&cleaned);
+    if (4..=10).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(format!("THM-{suffix}"))
+    } else {
+        None
+    }
 }
 
 pub fn normalize_jam_code(input: &str) -> Option<String> {
@@ -69,6 +85,15 @@ pub fn queue_jam_code_in(inbox: &Path, code: &str) -> Result<()> {
     queue_raw_payload_in(inbox, &format!("nimbus://jam?code={norm}"))
 }
 
+pub fn queue_theme_code(code: &str) -> Result<()> {
+    queue_theme_code_in(&inbox_path()?, code)
+}
+
+pub fn queue_theme_code_in(inbox: &Path, code: &str) -> Result<()> {
+    let norm = normalize_theme_code(code).context("Некорректный ключ темы THM-...")?;
+    queue_raw_payload_in(inbox, &format!("nimbus://theme?code={norm}"))
+}
+
 pub fn queue_soundcloud_url_in(inbox: &Path, url: &str) -> Result<()> {
     ensure!(is_soundcloud_url(url), "Некорректная ссылка SoundCloud");
     queue_raw_payload_in(inbox, url)
@@ -101,6 +126,18 @@ fn parse_inbox_payload(raw: &str) -> Option<IpcLinkEvent> {
     let trimmed = raw.trim();
     if is_soundcloud_url(trimmed) {
         return Some(IpcLinkEvent::SoundCloudUrl(trimmed.to_string()));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("nimbus://theme")
+        .or_else(|| trimmed.strip_prefix("NIMBUS://THEME"))
+    {
+        let code_raw = if let Some((_, q)) = rest.split_once('?') {
+            q.split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "code").map(|(_, v)| v))?
+        } else {
+            rest.trim_start_matches('/')
+        };
+        return normalize_theme_code(code_raw).map(IpcLinkEvent::ThemeImport);
     }
     let rest = trimmed
         .strip_prefix("nimbus://jam")

@@ -1967,6 +1967,26 @@ impl SoundCloudApi {
         Ok(pl)
     }
 
+    /// Batch-hydrates tracks by ID via SoundCloud `/tracks?ids=...` in chunks of 40.
+    pub async fn fetch_tracks_by_ids(&self, ids: &[u64]) -> Vec<Track> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(40) {
+            let ids_param = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Ok(arr_val) = self
+                .get_api_value(&format!("/tracks?ids={ids_param}"))
+                .await
+                && let Ok(list) = serde_json::from_value::<Vec<Track>>(arr_val)
+            {
+                out.extend(list);
+            }
+        }
+        out
+    }
+
     /// Track lookup for matching and other background jobs. Does not change search history.
     pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
         let encoded: String = form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
@@ -3291,6 +3311,96 @@ impl SoundCloudApi {
     ///   injects library favorites in `Favorite` / `Balanced` modes
     /// - Global MMR ranking with co-occurrence boosting, quality/anti-junk filtering, phonetic artist
     ///   clustering, and skip penalties across both uploader IDs and artist clusters.
+    /// Generates an infinite personal radio stream ("My Wave") from seed/likes/playlists.
+    /// producer (`prod.`) overlap, tag/genre similarity, language match, cached LUFS proximity,
+    /// strict anti-junk filtering, reupload deduplication, and artist diversity caps.
+    pub async fn get_smart_similar_tracks(
+        &self,
+        seed: &Track,
+        limit: usize,
+    ) -> Result<Vec<Track>> {
+        if seed.id == 0 {
+            return Ok(Vec::new());
+        }
+        let target = limit.clamp(1, 20);
+        let blocklist = self.storage.load_blocklist();
+        let hidden: HashSet<u64> = self
+            .storage
+            .get_json("wave_hidden_tracks")
+            .unwrap_or_default();
+
+        let hop1_raw = self.get_related_tracks(seed.id, 24).await?;
+        let hop1: Vec<Track> = hop1_raw
+            .into_iter()
+            .filter(|t| {
+                t.id != 0
+                    && t.id != seed.id
+                    && !t.is_geo_blocked()
+                    && !t.is_snip()
+                    && !hidden.contains(&t.id)
+                    && !blocklist.is_track_blocked(t)
+                    && !is_wave_junk_track(t, false)
+            })
+            .collect();
+
+        let mut extra_buckets: Vec<Vec<Track>> = Vec::new();
+        // Pull 2nd-hop from the top 2 distinct non-same-artist neighbors for co-occurrence signal.
+        let seed_artist = canonical_primary_artist(seed);
+        let mut hop2_seeds = Vec::new();
+        let mut seen_art = HashSet::new();
+        for t in &hop1 {
+            let art = canonical_primary_artist(t);
+            if art != seed_artist && (art.is_empty() || seen_art.insert(art)) {
+                hop2_seeds.push(t.id);
+                if hop2_seeds.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        if !hop2_seeds.is_empty() {
+            let batches = futures_util::future::join_all(
+                hop2_seeds.iter().map(|&sid| self.get_related_tracks(sid, 15)),
+            )
+            .await;
+            for b in batches.into_iter().flatten() {
+                let clean: Vec<Track> = b
+                    .into_iter()
+                    .filter(|t| {
+                        t.id != 0
+                            && t.id != seed.id
+                            && !t.is_geo_blocked()
+                            && !t.is_snip()
+                            && !hidden.contains(&t.id)
+                            && !blocklist.is_track_blocked(t)
+                            && !is_wave_junk_track(t, false)
+                    })
+                    .collect();
+                if !clean.is_empty() {
+                    extra_buckets.push(clean);
+                }
+            }
+        }
+
+        let seed_lufs = self
+            .storage
+            .get_track_loudness(seed.id)
+            .map(|l| l.integrated_lufs);
+        let loudness = |tid: u64| {
+            self.storage
+                .get_track_loudness(tid)
+                .map(|l| l.integrated_lufs)
+        };
+
+        Ok(rank_similar_candidates(
+            seed,
+            &hop1,
+            &extra_buckets,
+            seed_lufs,
+            &loudness,
+            target,
+        ))
+    }
+
     pub async fn get_personal_wave_with_filter(
         &self,
         seed: Option<u64>,
@@ -3319,8 +3429,22 @@ impl SoundCloudApi {
 
         let blocklist = self.storage.load_blocklist();
         let my_id = self.current_profile().map(|p| p.id).unwrap_or(0);
-        let session_salt = (chrono::Utc::now().timestamp().unsigned_abs() as usize)
+        let session_salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as usize)
+            .unwrap_or_else(|_| chrono::Utc::now().timestamp().unsigned_abs() as usize)
             .wrapping_mul(2_654_435_761);
+        let recent_seeds: Vec<u64> = self
+            .storage
+            .get_json("wave_recent_seeds")
+            .unwrap_or_default();
+        let recent_seed_set: HashSet<u64> = recent_seeds.iter().copied().collect();
+        let mut recent_sigs: Vec<String> = self
+            .storage
+            .get_json("wave_recent_sigs")
+            .unwrap_or_default();
+        let recent_sig_set: HashSet<String> = recent_sigs.iter().cloned().collect();
+        let track_sig = wave_track_sig;
 
         // Build user taste profile from local play history first (free & instant).
         let mut profile = WaveTasteProfile::from_history(&history, skipped_clusters);
@@ -3480,10 +3604,11 @@ impl SoundCloudApi {
                 };
 
             // Rank full-metadata library tracks by how well they fit the requested mood & language
-            // plus artist affinity + fresh session rotation.
+            // plus artist affinity + fresh session rotation. Skip junk/fan-edit tracks as seeds so
+            // SoundCloud `/related` doesn't spiral into sped-up/bass-boost/remix clusters!
             let mut scored_lib_seeds: Vec<(i32, &Track)> = library_tracks
                 .iter()
-                .filter(|t| !hidden.contains(&t.id))
+                .filter(|t| !hidden.contains(&t.id) && !is_wave_junk_track(t, false))
                 .map(|t| {
                     let mut s = track_mood_score(t, filter.mood) * 6;
                     if filter.mood != crate::WaveMood::Any && s < 0 {
@@ -3504,33 +3629,55 @@ impl SoundCloudApi {
                     if let Some(&aff) = profile.artist_affinity.get(&art) {
                         s += (aff * 2.0).clamp(-10.0, 12.0) as i32;
                     }
-                    // Controlled rotation jitter so consecutive wave starts pick fresh seeds from the top tier.
-                    let jitter =
-                        ((t.id as usize).wrapping_mul(31).wrapping_add(session_salt) % 13) as i32;
+                    // Strongly rotate away from seeds used in recent wave launches so every wave
+                    // pulls genuinely fresh SoundCloud `/related` branches!
+                    if recent_seed_set.contains(&t.id) {
+                        s -= 40;
+                    }
+                    // Wide freshness jitter so consecutive wave starts pick varied seeds from the top pool.
+                    let mix = (t.id as usize)
+                        .wrapping_mul(0x9E37_79B9)
+                        .wrapping_add(session_salt)
+                        ^ ((t.id as usize) >> 7);
+                    let jitter = (mix % 27) as i32;
                     (s + jitter, t)
                 })
                 .collect();
             scored_lib_seeds.sort_by(|a, b| b.0.cmp(&a.0));
 
-            // 1. Up to 5 filter-aligned seeds from likes & playlists (different artists).
-            for (_, t) in &scored_lib_seeds {
-                if used_seeds.len() >= 5 {
-                    break;
+            // 1. Sample 5 diverse seeds across the top-25 pool (not always the exact same #1..#5!).
+            let pool_len = scored_lib_seeds.len().min(25);
+            if pool_len > 0 {
+                let start_off = session_salt % pool_len;
+                let step = if pool_len > 7 { 5 } else { 1 };
+                for i in 0..pool_len {
+                    if used_seeds.len() >= 5 {
+                        break;
+                    }
+                    let (_, t) = scored_lib_seeds[(start_off + i * step) % pool_len];
+                    let key = canonical_primary_artist(t);
+                    push_unique_seed(t.id, &key, &mut used_seeds, &mut seed_artist_seen);
                 }
-                let key = canonical_primary_artist(t);
-                push_unique_seed(t.id, &key, &mut used_seeds, &mut seed_artist_seen);
             }
 
-            // 2. Up to 2 well-listened recent tracks from history (different artists).
+            // 2. Up to 2 well-listened recent tracks from history (preferring unused seeds).
             let hist_target = (used_seeds.len() + 2).min(7);
-            for row in history.iter().take(60) {
+            for pass in 0..2 {
                 if used_seeds.len() >= hist_target {
                     break;
                 }
-                if row.listened_ms >= 45_000 && !hidden.contains(&row.track_id) {
-                    let key = normalize_artist_token(&row.artist);
-                    if profile.skipped_artist_clusters.get(&key).copied().unwrap_or(0) == 0 {
-                        push_unique_seed(row.track_id, &key, &mut used_seeds, &mut seed_artist_seen);
+                for row in history.iter().take(80) {
+                    if used_seeds.len() >= hist_target {
+                        break;
+                    }
+                    if pass == 0 && recent_seed_set.contains(&row.track_id) {
+                        continue;
+                    }
+                    if row.listened_ms >= 45_000 && !hidden.contains(&row.track_id) {
+                        let key = normalize_artist_token(&row.artist);
+                        if profile.skipped_artist_clusters.get(&key).copied().unwrap_or(0) == 0 {
+                            push_unique_seed(row.track_id, &key, &mut used_seeds, &mut seed_artist_seen);
+                        }
                     }
                 }
             }
@@ -3698,12 +3845,269 @@ impl SoundCloudApi {
             excluded.insert(sid);
         }
 
+        // Load personal contextual mood feedback (`(track_id, mood) -> delta`).
+        let active_mood_tag = crate::mood_storage_tag(filter.mood);
+        let mood_fb_map: HashMap<u64, i32> = active_mood_tag
+            .map(|tag| self.storage.load_mood_feedback_map(tag))
+            .unwrap_or_default();
+        for (&tid, &fb) in &mood_fb_map {
+            if fb <= -2 {
+                // Disliked specifically in this mood — exclude here without banning globally!
+                excluded.insert(tid);
+            }
+        }
+
+        // Fetch crowd audio profiles, mood votes, CLAP mood scores & INT8 embeddings in one fast call (optional).
+        let base_url_opt = crate::api_base_url_from_ws_url(&crate::default_jam_ws_url());
+        let mut uniq_ids: Vec<u64> = Vec::with_capacity(100);
+        let mut track_meta_for_jobs: HashMap<u64, crate::EmbeddingJobRequest> = HashMap::new();
+        let mut seen_c = HashSet::new();
+        for b in &buckets {
+            for t in &b.tracks {
+                if t.id != 0 && seen_c.insert(t.id) {
+                    uniq_ids.push(t.id);
+                    if let Some(ref url) = t.permalink_url
+                        && url.starts_with("https://soundcloud.com/")
+                    {
+                        track_meta_for_jobs.insert(
+                            t.id,
+                            crate::EmbeddingJobRequest {
+                                track_id: t.id,
+                                title: t.title.clone(),
+                                artist: t.user.username.clone(),
+                                permalink_url: url.clone(),
+                            },
+                        );
+                    }
+                    if uniq_ids.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+            if uniq_ids.len() >= 100 {
+                break;
+            }
+        }
+        let mut local_embs = self.storage.get_track_embeddings_batch(&uniq_ids);
+        // Include up to 180 liked track IDs from local SQLite (zero network load!) so
+        // multi-modal `taste_modes` reflects the user's real listening breadth.
+        let liked_sample: Vec<u64> = likes.iter().copied().take(180).collect();
+        if !liked_sample.is_empty() {
+            let liked_embs = self.storage.get_track_embeddings_batch(&liked_sample);
+            for (tid, emb) in liked_embs {
+                local_embs.entry(tid).or_insert(emb);
+            }
+        }
+
+        let crowd_intel: HashMap<u64, crate::CrowdTrackIntel> = if let Some(ref base_url) = base_url_opt {
+            let client = crate::CloudSyncClient::new(self.net.clone());
+            let fetched = client
+                .batch_fetch_track_intel_opts(base_url, &uniq_ids, true)
+                .await
+                .unwrap_or_default();
+            // Persist newly fetched INT8 embeddings locally (~512 bytes/track, TinyML cache!).
+            // Ignore low-dim DSP heuristics (`nimbus-dsp-v2`, 64-d) so they never masquerade as CLAP+E5.
+            for (&tid, intel) in &fetched {
+                if let (Some(ms), Some(qvec)) = (intel.mood_scores, intel.decode_embedding_i8())
+                    && qvec.len() >= 256
+                {
+                    let model = intel
+                        .emb_model
+                        .as_deref()
+                        .unwrap_or("Xenova/clap-htsat-unfused");
+                    let _ = self.storage.upsert_track_embedding(tid, model, ms, &qvec);
+                    local_embs.insert(
+                        tid,
+                        crate::CachedTrackEmbedding {
+                            model: model.to_string(),
+                            mood_scores: ms,
+                            qvec,
+                            updated_at: chrono::Utc::now().timestamp(),
+                        },
+                    );
+                }
+            }
+            // Drop any legacy low-dim DSP rows loaded from local SQLite so they never pass mood gates.
+            local_embs.retain(|_, emb| emb.qvec.len() >= 256);
+            // Enqueue up to 30 candidates missing calibrated probe (`:probe-v*`) embeddings.
+            // When a specific mood is active and fewer than 8 high-dim candidates are scored yet,
+            // do a bounded live wait (up to ~5s across 2 polls) so the worker scores the
+            // batch BEFORE the client starts playing an unverified wrong-mood track!
+            if let Some(sc_token) = self.storage.load_oauth_token() {
+                let missing_jobs: Vec<crate::EmbeddingJobRequest> = uniq_ids
+                    .iter()
+                    .filter(|tid| {
+                        !local_embs
+                            .get(tid)
+                            .is_some_and(|e| e.qvec.len() >= 256 && is_probe_embedding_model(&e.model))
+                    })
+                    .filter_map(|tid| track_meta_for_jobs.get(tid).cloned())
+                    .take(30)
+                    .collect();
+                if !missing_jobs.is_empty() {
+                    let scored_count = uniq_ids
+                        .iter()
+                        .filter(|tid| local_embs.get(tid).is_some_and(|e| e.qvec.len() >= 256))
+                        .count();
+                    let need_live_wait = filter.mood != crate::WaveMood::Any && scored_count < 8;
+                    if need_live_wait {
+                        let _ = client
+                            .request_track_embeddings(base_url, &sc_token, &missing_jobs)
+                            .await;
+                        let wait_ids: Vec<u64> =
+                            missing_jobs.iter().map(|j| j.track_id).collect();
+                        for (attempt, delay_ms) in [2_600u64, 2_600u64].into_iter().enumerate() {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            if let Ok(polled) = client
+                                .batch_fetch_track_intel_opts(base_url, &wait_ids, true)
+                                .await
+                            {
+                                let mut got_new = 0usize;
+                                for (&tid, intel) in &polled {
+                                    if let (Some(ms), Some(qvec)) =
+                                        (intel.mood_scores, intel.decode_embedding_i8())
+                                        && qvec.len() >= 256
+                                    {
+                                        let model = intel
+                                            .emb_model
+                                            .as_deref()
+                                            .unwrap_or("Xenova/clap-htsat-unfused");
+                                        let _ = self
+                                            .storage
+                                            .upsert_track_embedding(tid, model, ms, &qvec);
+                                        if local_embs
+                                            .insert(
+                                                tid,
+                                                crate::CachedTrackEmbedding {
+                                                    model: model.to_string(),
+                                                    mood_scores: ms,
+                                                    qvec,
+                                                    updated_at: chrono::Utc::now().timestamp(),
+                                                },
+                                            )
+                                            .is_none()
+                                        {
+                                            got_new += 1;
+                                        }
+                                    }
+                                }
+                                let now_scored = uniq_ids
+                                    .iter()
+                                    .filter(|tid| {
+                                        local_embs.get(tid).is_some_and(|e| e.qvec.len() >= 256)
+                                    })
+                                    .count();
+                                if now_scored >= 8 || (attempt > 0 && got_new == 0) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let bg_url = base_url.clone();
+                        let bg_client = client.clone();
+                        tokio::spawn(async move {
+                            let _ = bg_client
+                                .request_track_embeddings(&bg_url, &sc_token, &missing_jobs)
+                                .await;
+                        });
+                    }
+                }
+            }
+            fetched
+        } else {
+            HashMap::new()
+        };
+
+        // Build multi-modal `taste_modes` (up to 6 normalized centroids from liked tracks' INT8 vectors).
+        let liked_vecs: Vec<&[i8]> = liked_sample
+            .iter()
+            .filter_map(|tid| local_embs.get(tid).map(|e| e.qvec.as_slice()))
+            .collect();
+        let taste_modes = build_taste_modes(&liked_vecs, 6);
+
+        // Track IDs and primary artist clusters from the user's own SC graph (already fetched in memory;
+        // zero extra API calls). Ensures any user gets mood-matched tracks from *their* corner of
+        // SoundCloud before unrelated global `/by-mood` pool tracks.
+        let mut user_graph_ids: HashSet<u64> = likes.iter().copied().collect();
+        let mut user_artist_keys: HashSet<String> = HashSet::new();
+        for b in &buckets {
+            for t in &b.tracks {
+                if t.id != 0 {
+                    user_graph_ids.insert(t.id);
+                }
+                let primary = canonical_primary_artist(t);
+                let skel = translit_skeleton(&primary);
+                if skel.len() >= 3 {
+                    user_artist_keys.insert(skel);
+                }
+            }
+        }
+
         let loudness = |track_id: u64| {
             self.storage
                 .get_track_loudness(track_id)
                 .map(|l| l.integrated_lufs)
+                .or_else(|| {
+                    crowd_intel
+                        .get(&track_id)
+                        .and_then(|c| c.profile.as_ref())
+                        .map(|p| p.integrated_lufs)
+                })
+        };
+        let lyrics_text = |track_id: u64| -> Option<String> {
+            self.storage.load_cached_lyrics(track_id).and_then(|l| {
+                if let Some(p) = l.plain.filter(|s| !s.trim().is_empty()) {
+                    Some(p)
+                } else if !l.synced.is_empty() {
+                    Some(
+                        l.synced
+                            .iter()
+                            .map(|ln| ln.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                } else {
+                    None
+                }
+            })
         };
 
+        // Remember chosen seeds (capped ring of 40) so consecutive wave starts explore new branches.
+        if explicit_seed.is_none() && !used_seeds.is_empty() {
+            let mut next_seeds = recent_seeds;
+            for &sid in &used_seeds {
+                if !next_seeds.contains(&sid) {
+                    next_seeds.push(sid);
+                }
+            }
+            if next_seeds.len() > 40 {
+                let drop_n = next_seeds.len() - 40;
+                next_seeds.drain(0..drop_n);
+            }
+            let _ = self.storage.set_json("wave_recent_seeds", &next_seeds);
+        }
+
+        // Exclude cross-account reuploads of songs already delivered recently.
+        if !recent_sig_set.is_empty() {
+            for b in &buckets {
+                for t in &b.tracks {
+                    if t.id != 0 && !likes.contains(&t.id) {
+                        let sig = track_sig(t);
+                        if sig.len() > 2 && recent_sig_set.contains(&sig) {
+                            excluded.insert(t.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rank a wider pool (2x) first so CLAP mood scores & taste_modes see candidates
+        // beyond the initial metadata top-25 before final selection!
+        let preselect_len = if filter.mood != crate::WaveMood::Any || !taste_modes.is_empty() {
+            TARGET_LEN * 2
+        } else {
+            TARGET_LEN
+        };
         let mut picked = rank_and_interleave_wave_with_profile(
             &buckets,
             &excluded,
@@ -3712,12 +4116,414 @@ impl SoundCloudApi {
             skip_penalties,
             &profile,
             session_salt,
-            TARGET_LEN,
+            preselect_len,
             &loudness,
+            &lyrics_text,
         );
+        // Remember fallback non-negative unindexed candidates only as a last resort if
+        // live batch + hop2 + server/local verified mood pool all return 0 verified tracks.
+        let mut unverified_mood_fallback: Vec<Track> = Vec::new();
+        // Apply CLAP zero-shot mood scores + TinyML `taste_modes` cosine similarity (primary when available!),
+        // personal contextual mood feedback, crowd mood votes, and mastering-invariant waveform/DSP fallback.
+        if !picked.is_empty() && (filter.mood != crate::WaveMood::Any || !taste_modes.is_empty()) {
+            let mut wf_metrics: HashMap<u64, WaveformMoodMetrics> = HashMap::new();
+            if filter.mood != crate::WaveMood::Any {
+                // Only fetch waveforms for candidates that do NOT yet have a CLAP embedding (max 20, bounded 3s).
+                let wf_targets: Vec<(u64, String)> = picked
+                    .iter()
+                    .take(20)
+                    .filter(|t| !local_embs.contains_key(&t.id))
+                    .filter_map(|t| t.waveform_url.clone().map(|u| (t.id, u)))
+                    .collect();
+                if !wf_targets.is_empty() {
+                    let wf_fut = futures_util::future::join_all(wf_targets.into_iter().map(
+                        |(tid, url)| async move {
+                            let peaks = self.fetch_waveform(tid, &url, 128).await.ok()?;
+                            let m = analyze_waveform_dynamics(&peaks)?;
+                            Some((tid, m))
+                        },
+                    ));
+                    if let Ok(rows) =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), wf_fut).await
+                    {
+                        for (tid, m) in rows.into_iter().flatten() {
+                            wf_metrics.insert(tid, m);
+                        }
+                    }
+                }
+            }
 
-        // If strict `seen` history starved the wave, relax `seen` (keep `hidden` + explicit seed)
-        // instead of dumping unrelated global trending charts!
+            let mood_tag = active_mood_tag.unwrap_or("");
+            let any_positive_clap = filter.mood != crate::WaveMood::Any
+                && !mood_tag.is_empty()
+                && picked.iter().any(|t| {
+                    verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
+                        .is_some_and(|s| s >= 0.15)
+                });
+            picked.sort_by_cached_key(|t| {
+                let mut adj = 0i32;
+                let cached_emb = local_embs.get(&t.id).filter(|e| e.qvec.len() >= 256);
+                // 1) Primary ML signal: calibrated CLAP+E5 mood score (-1.0..=1.0 -> -75..=+75)
+                let clap_score = if filter.mood != crate::WaveMood::Any {
+                    verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
+                } else {
+                    None
+                };
+                if let Some(cs) = clap_score {
+                    adj += (cs * 75.0).round() as i32;
+                } else if any_positive_clap {
+                    // Gently prefer verified positive CLAP tracks over unindexed mystery tracks.
+                    adj -= 18;
+                }
+                // 2) TinyML multi-centroid `taste_modes` similarity (0..=+24)
+                if !taste_modes.is_empty()
+                    && let Some(emb) = cached_emb
+                {
+                    let sim = max_taste_similarity(&emb.qvec, &taste_modes);
+                    if sim > 0.25 {
+                        adj += ((sim - 0.25) / 0.75 * 24.0).round() as i32;
+                    }
+                }
+                if filter.mood != crate::WaveMood::Any {
+                    // 3) Personal contextual mood feedback & crowd mood votes
+                    if let Some(&fb) = mood_fb_map.get(&t.id) {
+                        adj += fb * 18;
+                    }
+                    if let Some(ci) = crowd_intel.get(&t.id) {
+                        adj += (ci.moods.score_for(mood_tag).clamp(-10, 15)) as i32 * 2;
+                    }
+                    // 4) Mastering-invariant waveform dynamics fallback when no CLAP embedding yet
+                    if let Some(wf) = wf_metrics.get(&t.id) {
+                        match filter.mood {
+                            crate::WaveMood::Calm => {
+                                if wf.energy_shape < 0.44 {
+                                    adj += 18;
+                                } else if wf.energy_shape > 0.70 {
+                                    adj -= 22;
+                                }
+                                if wf.quiet_ratio > 0.30 {
+                                    adj += 8;
+                                }
+                            }
+                            crate::WaveMood::Sad => {
+                                if wf.energy_shape < 0.54 {
+                                    adj += 12;
+                                } else if wf.energy_shape > 0.76 {
+                                    adj -= 18;
+                                }
+                                if wf.jump_density < 0.14 {
+                                    adj += 6;
+                                }
+                            }
+                            crate::WaveMood::Aggressive | crate::WaveMood::Energetic => {
+                                if wf.energy_shape > 0.66 {
+                                    adj += 16;
+                                } else if wf.energy_shape < 0.38 {
+                                    adj -= 20;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 5) Local/crowd audio profile (prefer dynamics & bass share over raw mastering volume)
+                    if cached_emb.is_none() {
+                        let local_prof = self.storage.get_track_audio_profile(t.id);
+                        let crest = local_prof.map(|p| p.crest_factor).or_else(|| {
+                            crowd_intel
+                                .get(&t.id)
+                                .and_then(|c| c.profile.as_ref())
+                                .map(|p| p.crest_factor)
+                        });
+                        let bass = local_prof.map(|p| p.bass_ratio).or_else(|| {
+                            crowd_intel
+                                .get(&t.id)
+                                .and_then(|c| c.profile.as_ref())
+                                .map(|p| p.bass_ratio)
+                        });
+                        if let Some(cf) = crest {
+                            match filter.mood {
+                                crate::WaveMood::Calm => {
+                                    if cf > 11.5 {
+                                        adj += 10;
+                                    } else if cf < 7.5 {
+                                        adj -= 10;
+                                    }
+                                }
+                                crate::WaveMood::Sad if cf > 10.5 => {
+                                    adj += 6;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(br) = bass {
+                            match filter.mood {
+                                crate::WaveMood::Calm if br > 0.48 => adj -= 12,
+                                crate::WaveMood::Sad if br > 0.52 => adj -= 8,
+                                crate::WaveMood::Aggressive if br > 0.42 => adj += 8,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                -adj
+            });
+            // Strict mood tiering when a specific mood is active so unindexed mystery tracks
+            // (e.g. `Бар 2 Лесбухи`, `Как Фрик`, `Истории` before CLAP+E5 scored them) NEVER sneak
+            // into a mood wave whenever ANY verified CLAP+E5 tracks exist in the candidate pool!
+            // Unindexed tracks keep getting queued in the background for next refreshes.
+            if filter.mood != crate::WaveMood::Any && !mood_tag.is_empty() {
+                let score_of = |t: &Track| -> Option<f32> {
+                    verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
+                };
+                let min_strong = if filter.mood == crate::WaveMood::Sad {
+                    0.28
+                } else {
+                    0.05
+                };
+                let strong_verified: Vec<Track> = picked
+                    .iter()
+                    .filter(|t| score_of(t).is_some_and(|s| s >= min_strong))
+                    .cloned()
+                    .collect();
+                let verified: Vec<Track> = picked
+                    .iter()
+                    .filter(|t| {
+                        let min_soft = if filter.mood == crate::WaveMood::Sad {
+                            0.18
+                        } else {
+                            0.0
+                        };
+                        score_of(t).is_some_and(|s| s >= min_soft)
+                    })
+                    .cloned()
+                    .collect();
+                if strong_verified.len() >= 3 {
+                    picked = strong_verified;
+                } else if !verified.is_empty() {
+                    picked = verified;
+                } else {
+                    unverified_mood_fallback = picked
+                        .iter()
+                        .filter(|t| score_of(t).is_none_or(|s| s >= -0.05))
+                        .cloned()
+                        .collect();
+                    picked.clear();
+                }
+            }
+            // Re-enforce artist cluster diversity AFTER CLAP re-sorting so one artist
+            // (e.g. fan reuploads like "Kuznetsky Squad" / "Кузнецкий сквад") never floods the top!
+            picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
+        }
+
+        // If strict `seen` history starved the wave, first try a fresh 2nd-hop expansion from
+        // unseen non-library tracks instead of immediately recycling old hits!
+        // IMPORTANT: when a specific mood is active, refills MUST obey the same CLAP+E5 mood
+        // gate so rejected/unindexed tracks never sneak back in right after strict tiering.
+        let mut did_refill = false;
+        let active_mood_filter = filter.mood != crate::WaveMood::Any;
+        let mut hop2_intel: HashMap<u64, crate::CrowdTrackIntel> = HashMap::new();
+        if picked.len() < 8 {
+            let mut hop2_seeds: Vec<u64> = Vec::new();
+            for b in &buckets {
+                if b.from_library {
+                    continue;
+                }
+                for t in &b.tracks {
+                    if t.id != 0
+                        && !used_seeds.contains(&t.id)
+                        && !hidden.contains(&t.id)
+                        && !is_wave_junk_track(t, likes.contains(&t.id))
+                        && !hop2_seeds.contains(&t.id)
+                    {
+                        hop2_seeds.push(t.id);
+                        if hop2_seeds.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if hop2_seeds.len() >= 4 {
+                    break;
+                }
+            }
+            if !hop2_seeds.is_empty() {
+                let extra_batches = futures_util::future::join_all(
+                    hop2_seeds.iter().map(|&sid| self.get_related_tracks(sid, 18)),
+                )
+                .await;
+                let mut added_any = false;
+                let mut hop2_ids: Vec<u64> = Vec::new();
+                let mut hop2_jobs: Vec<crate::EmbeddingJobRequest> = Vec::new();
+                let mut hop2_seen = HashSet::new();
+                for batch in extra_batches.into_iter().flatten() {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| {
+                            t.id != 0
+                                && !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && !blocklist.is_track_blocked(t)
+                                && !is_wave_junk_track(t, likes.contains(&t.id))
+                        })
+                        .collect();
+                    if !clean.is_empty() {
+                        for t in &clean {
+                            if hop2_seen.insert(t.id) && !local_embs.contains_key(&t.id) {
+                                hop2_ids.push(t.id);
+                                if let Some(ref url) = t.permalink_url
+                                    && url.starts_with("https://soundcloud.com/")
+                                {
+                                    hop2_jobs.push(crate::EmbeddingJobRequest {
+                                        track_id: t.id,
+                                        title: t.title.clone(),
+                                        artist: t.user.username.clone(),
+                                        permalink_url: url.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        buckets.push(WaveBucket {
+                            tracks: clean,
+                            from_library: false,
+                            weight: 0,
+                        });
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    // Check local SQLite & server intel for newly fetched 2nd-hop tracks so we
+                    // can filter them strictly by mood and queue any unindexed ones in background.
+                    if active_mood_filter && !hop2_ids.is_empty() {
+                        hop2_ids.truncate(60);
+                        let hop2_local = self.storage.get_track_embeddings_batch(&hop2_ids);
+                        for (tid, emb) in hop2_local {
+                            if emb.qvec.len() >= 256 {
+                                local_embs.entry(tid).or_insert(emb);
+                            }
+                        }
+                        if let Some(ref base_url) = base_url_opt {
+                            let client = crate::CloudSyncClient::new(self.net.clone());
+                            if let Ok(fetched2) = client
+                                .batch_fetch_track_intel_opts(base_url, &hop2_ids, true)
+                                .await
+                            {
+                                for (tid, intel) in fetched2 {
+                                    if let (Some(ms), Some(qvec)) =
+                                        (intel.mood_scores, intel.decode_embedding_i8())
+                                        && qvec.len() >= 256
+                                    {
+                                        let model = intel
+                                            .emb_model
+                                            .as_deref()
+                                            .unwrap_or("Xenova/clap-htsat-unfused");
+                                        let _ = self
+                                            .storage
+                                            .upsert_track_embedding(tid, model, ms, &qvec);
+                                        local_embs.insert(
+                                            tid,
+                                            crate::CachedTrackEmbedding {
+                                                model: model.to_string(),
+                                                mood_scores: ms,
+                                                qvec,
+                                                updated_at: chrono::Utc::now().timestamp(),
+                                            },
+                                        );
+                                    }
+                                    hop2_intel.insert(tid, intel);
+                                }
+                            }
+                            if let Some(sc_token) = self.storage.load_oauth_token() {
+                                let missing_hop2: Vec<crate::EmbeddingJobRequest> = hop2_jobs
+                                    .into_iter()
+                                    .filter(|j| {
+                                        !local_embs.get(&j.track_id).is_some_and(|e| {
+                                            e.qvec.len() >= 256
+                                                && is_probe_embedding_model(&e.model)
+                                        })
+                                    })
+                                    .take(25)
+                                    .collect();
+                                if !missing_hop2.is_empty() {
+                                    let bg_url = base_url.clone();
+                                    let bg_client = client.clone();
+                                    tokio::spawn(async move {
+                                        let _ = bg_client
+                                            .request_track_embeddings(
+                                                &bg_url,
+                                                &sc_token,
+                                                &missing_hop2,
+                                            )
+                                            .await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    for t in &picked {
+                        excluded.insert(t.id);
+                    }
+                    let refill_limit = if active_mood_filter {
+                        TARGET_LEN * 2
+                    } else {
+                        TARGET_LEN.saturating_sub(picked.len())
+                    };
+                    let mut extra = rank_and_interleave_wave_with_profile(
+                        &buckets,
+                        &excluded,
+                        &likes,
+                        filter,
+                        skip_penalties,
+                        &profile,
+                        session_salt.wrapping_add(13),
+                        refill_limit,
+                        &loudness,
+                        &lyrics_text,
+                    );
+                    if active_mood_filter {
+                        let score_of = |tid: u64| -> Option<f32> {
+                            verified_clap_mood_score(&local_embs, &crowd_intel, tid, filter.mood)
+                                .or_else(|| {
+                                    hop2_intel
+                                        .get(&tid)
+                                        .filter(|c| c.emb_dim.is_some_and(|d| d >= 256))
+                                        .and_then(|c| c.mood_scores)
+                                        .map(|m| effective_mood_score(m, filter.mood))
+                                })
+                        };
+                        let min_verified = if filter.mood == crate::WaveMood::Sad {
+                            if !picked.is_empty() { 0.22 } else { 0.15 }
+                        } else if !picked.is_empty() {
+                            0.0
+                        } else {
+                            -0.05
+                        };
+                        let verified_extra: Vec<Track> = extra
+                            .iter()
+                            .filter(|t| score_of(t.id).is_some_and(|s| s >= min_verified))
+                            .cloned()
+                            .collect();
+                        // Never let unindexed (`score_of == None`) tracks fill `picked` here,
+                        // otherwise the verified `by-mood` pool below gets skipped completely!
+                        extra = verified_extra;
+                        extra.sort_by_cached_key(|t| {
+                            let is_probe = local_embs
+                                .get(&t.id)
+                                .is_some_and(|e| is_probe_embedding_model(&e.model));
+                            let probe_bonus = if is_probe { 30 } else { 0 };
+                            -(score_of(t.id).unwrap_or(-0.2) * 100.0).round() as i32 - probe_bonus
+                        });
+                    }
+                    let take_n = TARGET_LEN.saturating_sub(picked.len());
+                    if !extra.is_empty() && take_n > 0 {
+                        picked.extend(extra.into_iter().take(take_n));
+                        did_refill = true;
+                    }
+                }
+            }
+        }
+
+        // Only if fresh 2nd-hop still yielded < 8 tracks, relax `seen` (keeping `hidden`, explicit
+        // seed, AND the strict CLAP+E5 mood gate when a mood filter is active).
         if picked.len() < 8 {
             let mut relaxed_excluded = hidden.clone();
             if let Some(sid) = explicit_seed {
@@ -3729,7 +4535,12 @@ impl SoundCloudApi {
             for t in &picked {
                 relaxed_excluded.insert(t.id);
             }
-            let extra = rank_and_interleave_wave_with_profile(
+            let refill_limit = if active_mood_filter {
+                TARGET_LEN * 2
+            } else {
+                TARGET_LEN.saturating_sub(picked.len())
+            };
+            let mut extra = rank_and_interleave_wave_with_profile(
                 &buckets,
                 &relaxed_excluded,
                 &likes,
@@ -3737,13 +4548,297 @@ impl SoundCloudApi {
                 skip_penalties,
                 &profile,
                 session_salt.wrapping_add(7),
-                TARGET_LEN.saturating_sub(picked.len()),
+                refill_limit,
                 &loudness,
+                &lyrics_text,
             );
-            picked.extend(extra);
+            if active_mood_filter {
+                let score_of = |tid: u64| -> Option<f32> {
+                    verified_clap_mood_score(&local_embs, &crowd_intel, tid, filter.mood)
+                };
+                let (min_hi, min_lo) = if filter.mood == crate::WaveMood::Sad {
+                    (0.22, 0.15)
+                } else {
+                    (0.0, -0.05)
+                };
+                let verified_extra: Vec<Track> = extra
+                    .iter()
+                    .filter(|t| score_of(t.id).is_some_and(|s| s >= min_hi))
+                    .cloned()
+                    .collect();
+                let soft_verified: Vec<Track> = extra
+                    .iter()
+                    .filter(|t| score_of(t.id).is_some_and(|s| s >= min_lo))
+                    .cloned()
+                    .collect();
+                extra = if !verified_extra.is_empty() {
+                    verified_extra
+                } else if !soft_verified.is_empty() {
+                    soft_verified
+                } else {
+                    // Never dilute or block the verified `by-mood` pool with unindexed/rejected tracks!
+                    Vec::new()
+                };
+                extra.sort_by_cached_key(|t| {
+                    let is_probe = local_embs
+                        .get(&t.id)
+                        .is_some_and(|e| is_probe_embedding_model(&e.model));
+                    let probe_bonus = if is_probe { 30 } else { 0 };
+                    -(score_of(t.id).unwrap_or(-0.2) * 100.0).round() as i32 - probe_bonus
+                });
+            }
+            let take_n = TARGET_LEN.saturating_sub(picked.len());
+            if !extra.is_empty() && take_n > 0 {
+                picked.extend(extra.into_iter().take(take_n));
+                did_refill = true;
+            }
+        }
+
+        if did_refill {
+            picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
+        }
+
+        // Verified CLAP+E5 mood pool fallback (server `by-mood` + local SQLite cache):
+        // when a specific mood is active and random `/related` didn't have enough already-indexed
+        // tracks yet, fill directly from verified CLAP+E5 tracks (shuffled with `taste_modes` +
+        // `session_salt` so variety stays rich!) instead of playing unindexed tracks like `Кид Кади`.
+        let strong_sad_count = if filter.mood == crate::WaveMood::Sad {
+            picked
+                .iter()
+                .filter(|t| {
+                    verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
+                        .is_some_and(|s| s >= 0.35)
+                })
+                .count()
+        } else {
+            usize::MAX
+        };
+        if active_mood_filter && (picked.len() < 12 || strong_sad_count < 6) {
+            let mut pool_scores: HashMap<u64, crate::MoodScores> = HashMap::new();
+            let mut pool_ids: Vec<u64> = Vec::new();
+            let mut already_picked: HashSet<u64> = picked.iter().map(|t| t.id).collect();
+            let mut push_pool = |tid: u64, ms: crate::MoodScores| {
+                if tid == 0
+                    || hidden.contains(&tid)
+                    || already_picked.contains(&tid)
+                    || (filter.character == crate::WaveCharacter::Discovery && likes.contains(&tid))
+                    || explicit_seed == Some(tid)
+                {
+                    return;
+                }
+                let eff = effective_mood_score(ms, filter.mood);
+                let min_pool_eff = if filter.mood == crate::WaveMood::Sad {
+                    0.25
+                } else {
+                    0.05
+                };
+                if eff < min_pool_eff {
+                    return;
+                }
+                if pool_scores.insert(tid, ms).is_none() {
+                    pool_ids.push(tid);
+                }
+            };
+
+            if let (Some(base_url), Some(mood_tag)) = (base_url_opt.as_ref(), active_mood_tag) {
+                let client = crate::CloudSyncClient::new(self.net.clone());
+                if let Ok(items) = client.fetch_verified_mood_pool(base_url, mood_tag, 120).await {
+                    for item in items {
+                        if let Some(qvec) = item.decode_embedding_i8()
+                            && qvec.len() >= 256
+                        {
+                            let model = if item.emb_model.is_empty() {
+                                "Xenova/clap-htsat-unfused"
+                            } else {
+                                item.emb_model.as_str()
+                            };
+                            let _ = self
+                                .storage
+                                .upsert_track_embedding(item.track_id, model, item.mood_scores, &qvec);
+                            local_embs.entry(item.track_id).or_insert(crate::CachedTrackEmbedding {
+                                model: model.to_string(),
+                                mood_scores: item.mood_scores,
+                                qvec,
+                                updated_at: chrono::Utc::now().timestamp(),
+                            });
+                            push_pool(item.track_id, item.mood_scores);
+                        }
+                    }
+                }
+            }
+            for (tid, emb) in self.storage.get_local_embeddings_all(250) {
+                if emb.qvec.len() < 256 {
+                    continue;
+                }
+                local_embs.entry(tid).or_insert_with(|| emb.clone());
+                push_pool(tid, emb.mood_scores);
+            }
+
+            if !pool_ids.is_empty() {
+                // Deterministic per-session shuffle across verified pool IDs before capping hydration.
+                for i in (1..pool_ids.len()).rev() {
+                    let h = pool_ids[i]
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .wrapping_add(session_salt as u64);
+                    let j = (h as usize) % (i + 1);
+                    pool_ids.swap(i, j);
+                }
+                pool_ids.truncate(80);
+                let mut hydrated: Vec<Track> = self
+                    .fetch_tracks_by_ids(&pool_ids)
+                    .await
+                    .into_iter()
+                    .filter(|t| {
+                        t.id != 0
+                            && !t.title.is_empty()
+                            && !t.is_geo_blocked()
+                            && !t.is_snip()
+                            && !blocklist.is_track_blocked(t)
+                            && !is_wave_junk_track(t, likes.contains(&t.id))
+                            && (filter.language == crate::WaveLanguage::All
+                                || track_matches_language_with_context(
+                                    t,
+                                    filter.language,
+                                    &profile.known_ru_artists,
+                                ))
+                    })
+                    .collect();
+
+                // Prefer unseen tracks first, then recycle seen verified tracks if still short.
+                hydrated.sort_by_cached_key(|t| {
+                    let sig = track_sig(t);
+                    let is_recent = !likes.contains(&t.id)
+                        && ((sig.len() > 2 && recent_sig_set.contains(&sig))
+                            || seen.contains(&t.id));
+                    let eff = pool_scores
+                        .get(&t.id)
+                        .map(|&ms| effective_mood_score(ms, filter.mood))
+                        .unwrap_or(0.0);
+                    let in_graph = user_graph_ids.contains(&t.id);
+                    let artist_skel = translit_skeleton(&canonical_primary_artist(t));
+                    let in_user_artist = artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
+                    let graph_pts = if in_graph { 40 } else { 0 } + if in_user_artist { 30 } else { 0 };
+                    let taste_bonus = if !taste_modes.is_empty() {
+                        local_embs
+                            .get(&t.id)
+                            .map(|e| {
+                                let sim = max_taste_similarity(&e.qvec, &taste_modes);
+                                ((sim - 0.65).max(0.0) / 0.35 * 18.0).round() as i32
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let probe_bonus = if local_embs
+                        .get(&t.id)
+                        .is_some_and(|e| is_probe_embedding_model(&e.model))
+                    {
+                        40
+                    } else {
+                        0
+                    };
+                    let jitter = ((t.id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (session_salt as u64)) % 15) as i32;
+                    let penalty = if is_recent { 500 } else { 0 };
+                    penalty - (eff.min(0.55) * 60.0).round() as i32 - graph_pts - taste_bonus - probe_bonus - jitter
+                });
+
+                let need = TARGET_LEN.saturating_sub(picked.len());
+                for t in hydrated {
+                    if already_picked.insert(t.id) {
+                        picked.push(t);
+                        if picked.len() >= TARGET_LEN * 2 || (picked.len() >= TARGET_LEN && need == 0) {
+                            break;
+                        }
+                    }
+                }
+                let graph_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
+                    20
+                } else {
+                    45
+                };
+                let artist_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
+                    15
+                } else {
+                    32
+                };
+                // Re-sort the ENTIRE merged queue so:
+                // 1) borderline mood tracks never beat verified mood tracks, AND
+                // 2) every user's own SC graph / artist neighborhood strongly outranks
+                //    unrelated global `/by-mood` pool tracks (multi-user, zero genre hardcoding).
+                picked.sort_by_cached_key(|t| {
+                    let sig = track_sig(t);
+                    let is_recent = !likes.contains(&t.id)
+                        && ((sig.len() > 2 && recent_sig_set.contains(&sig))
+                            || seen.contains(&t.id));
+                    let eff = verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
+                        .or_else(|| {
+                            pool_scores
+                                .get(&t.id)
+                                .map(|&ms| effective_mood_score(ms, filter.mood))
+                        })
+                        .unwrap_or(0.0);
+                    let mood_pts = if filter.mood == crate::WaveMood::Sad {
+                        (eff.min(0.55) * 65.0).round() as i32
+                    } else {
+                        (eff.min(0.65) * 65.0).round() as i32
+                    };
+                    let in_graph = user_graph_ids.contains(&t.id);
+                    let artist_skel = translit_skeleton(&canonical_primary_artist(t));
+                    let in_user_artist = artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
+                    let graph_pts = if in_graph { graph_bonus_val } else { 0 }
+                        + if in_user_artist { artist_bonus_val } else { 0 };
+                    let taste_bonus = if !taste_modes.is_empty() {
+                        local_embs
+                            .get(&t.id)
+                            .map(|e| {
+                                let sim = max_taste_similarity(&e.qvec, &taste_modes);
+                                ((sim - 0.65).max(0.0) / 0.35 * 18.0).round() as i32
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let probe_bonus = if local_embs
+                        .get(&t.id)
+                        .is_some_and(|e| is_probe_embedding_model(&e.model))
+                    {
+                        40
+                    } else {
+                        0
+                    };
+                    let jitter = ((t.id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (session_salt as u64)) % 15) as i32;
+                    let penalty = if is_recent { 500 } else { 0 };
+                    penalty - mood_pts - graph_pts - taste_bonus - probe_bonus - jitter
+                });
+                picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
+            }
+        }
+
+        // Last-resort safety net ONLY if zero verified tracks exist anywhere (live + hop2 + server + local).
+        if picked.is_empty() && !unverified_mood_fallback.is_empty() {
+            picked = enforce_post_sort_artist_spacing(unverified_mood_fallback, TARGET_LEN);
+        }
+
+        // Persist delivered track signatures (capped ring of 600) to suppress reuploads next time.
+        if !picked.is_empty() {
+            for t in &picked {
+                let sig = track_sig(t);
+                if sig.len() > 2 && !recent_sigs.contains(&sig) {
+                    recent_sigs.push(sig);
+                }
+            }
+            if recent_sigs.len() > 600 {
+                let drop_n = recent_sigs.len() - 600;
+                recent_sigs.drain(0..drop_n);
+            }
+            let _ = self.storage.set_json("wave_recent_sigs", &recent_sigs);
         }
 
         if picked.is_empty() {
+            if active_mood_filter {
+                // Never silently fall back to unfiltered trending tracks when a mood is explicitly requested.
+                return Ok(Vec::new());
+            }
             return self
                 .get_discovery_reels(&used_seeds, &hidden, TARGET_LEN)
                 .await;
@@ -3793,6 +4888,7 @@ impl SoundCloudApi {
                     if !t.is_geo_blocked()
                         && !t.is_snip()
                         && !blocklist.is_track_blocked(&t)
+                        && !is_wave_junk_track(&t, false)
                         && seen.insert(t.id)
                     {
                         out.push(t);
@@ -3821,7 +4917,11 @@ impl SoundCloudApi {
                         return None;
                     }
                     let t = serde_json::from_value::<Track>(tr_val.clone()).ok()?;
-                    if t.id != 0 && !t.is_geo_blocked() && !blocklist.is_track_blocked(&t) {
+                    if t.id != 0
+                        && !t.is_geo_blocked()
+                        && !blocklist.is_track_blocked(&t)
+                        && !is_wave_junk_track(&t, false)
+                    {
                         Some(t)
                     } else {
                         None
@@ -4808,12 +5908,18 @@ mod tests {
             ..Default::default()
         };
         let bucket = vec![
-            mk(1, 10, "ambient", "sleep calm", "Midnight Rain (slowed + reverb)", 600_000),
+            mk(1, 10, "ambient", "sleep calm", "Midnight Rain", 600_000),
             mk(2, 20, "lofi", "study chill piano", "Soft Coffee Beats", 210_000),
-            mk(3, 30, "rage", "opium heavy distorted", "DESTROY IT (BASS BOOSTED)", 145_000),
-            mk(4, 40, "phonk", "hard bass", "Дрилл мясо (sped up)", 130_000),
+            mk(3, 30, "rage", "opium heavy distorted", "DESTROY IT", 145_000),
+            mk(4, 40, "phonk", "hard bass", "Дрилл мясо", 130_000),
             mk(5, 50, "acoustic", "ballad sad", "Спокойный медляк", 240_000),
             mk(6, 60, "drill", "mosh banger", "RAGE MODE", 110_000),
+            // Junk / fan edits MUST be filtered completely out of My Wave (never in top 3 or output).
+            mk(7, 70, "rage", "bass boost", "DESTROY IT (BASS BOOSTED)", 145_000),
+            mk(8, 80, "phonk", "sped up", "Дрилл мясо (sped up)", 130_000),
+            mk(9, 90, "trap", "remix", "Track Name (TikTok Remix)", 150_000),
+            mk(10, 100, "pop", "nightcore", "Song (1.25x)", 120_000),
+            mk(11, 110, "rap", "бассбуст", "Репчик спидап", 140_000),
         ];
         assert!(track_mood_score(&bucket[2], crate::WaveMood::Aggressive) > 0);
         assert!(track_mood_score(&bucket[3], crate::WaveMood::Aggressive) > 0);
@@ -4832,8 +5938,15 @@ mod tests {
             &HashSet::new(),
             filter,
             &HashMap::new(),
-            6,
+            12,
         );
+        let all_ids: Vec<u64> = out.iter().map(|t| t.id).collect();
+        for junk_id in [7u64, 8, 9, 10, 11] {
+            assert!(
+                !all_ids.contains(&junk_id),
+                "junk/edit track {junk_id} must be excluded from My Wave, got {all_ids:?}"
+            );
+        }
         let top_ids: Vec<u64> = out.iter().take(3).map(|t| t.id).collect();
         assert!(
             top_ids.iter().all(|id| matches!(id, 3 | 4 | 6)),
@@ -4842,7 +5955,223 @@ mod tests {
         let bottom_ids: Vec<u64> = out.iter().skip(3).map(|t| t.id).collect();
         assert!(
             bottom_ids.iter().all(|id| matches!(id, 1 | 2 | 5)),
-            "expected slowed/lofi/ambient in bottom 3, got {bottom_ids:?}"
+            "expected calm/lofi/ambient in bottom 3, got {bottom_ids:?}"
+        );
+    }
+
+    #[test]
+    fn sad_mood_uses_cached_lyrics_and_genre_anti_keywords_without_slang_crutches() {
+        let mk = |id: u64, title: &str| Track {
+            id,
+            title: title.into(),
+            genre: Some("Hip-hop & Rap".into()),
+            duration: 160_000,
+            playback_count: Some(50_000),
+            user: crate::UserProfile {
+                id,
+                username: format!("artist_{id}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sad_lyr_track = mk(1, "Ради");
+        let party_track = mk(2, "Club Party");
+        let slow_motion = mk(3, "SLOW MOTION");
+        let wrapped = vec![WaveBucket {
+            tracks: vec![party_track, slow_motion, sad_lyr_track],
+            from_library: false,
+            weight: 0,
+        }];
+        let mut likes = HashSet::new();
+        likes.insert(2);
+        let lyrics_fn = |id: u64| match id {
+            1 => Some("Так грустно и пусто в этой темноте, грустил о тебе".to_string()),
+            2 => Some("party rave summer disco dance".to_string()),
+            _ => None,
+        };
+        let out = rank_and_interleave_wave_with_profile(
+            &wrapped,
+            &HashSet::new(),
+            &likes,
+            crate::WaveFilter {
+                character: crate::WaveCharacter::Favorite,
+                mood: crate::WaveMood::Sad,
+                language: crate::WaveLanguage::All,
+            },
+            &HashMap::new(),
+            &WaveTasteProfile::default(),
+            0,
+            5,
+            &|_| None,
+            &lyrics_fn,
+        );
+        assert_eq!(out[0].id, 1, "track with sad lyrics must rank #1 in Sad mood");
+        assert_eq!(out.last().map(|t| t.id), Some(2), "genre-opposite party track must sink");
+        // Slang words like "деньги"/"сироп" must NOT trigger a hardcoded penalty in Sad mood!
+        assert_eq!(track_mood_score(&mk(4, "Заны и сироп"), crate::WaveMood::Sad), 0);
+        assert_eq!(track_mood_score(&mk(5, "Деньги"), crate::WaveMood::Sad), 0);
+    }
+
+    #[test]
+    fn taste_modes_clusters_orthogonal_genres_separately() {
+        let mut sad_mode = vec![0i8; 64];
+        for v in sad_mode.iter_mut().take(32) {
+            *v = 100;
+        }
+        let mut rage_mode = vec![0i8; 64];
+        for v in rage_mode.iter_mut().skip(32) {
+            *v = 100;
+        }
+        let modes = build_taste_modes(&[&sad_mode, &rage_mode], 4);
+        assert_eq!(modes.len(), 2, "orthogonal genres must form 2 distinct taste modes");
+        assert!(max_taste_similarity(&sad_mode, &modes) > 0.99);
+        assert!(max_taste_similarity(&rage_mode, &modes) > 0.99);
+        let mut mixed = vec![0i8; 64];
+        mixed[0] = 127;
+        assert!(max_taste_similarity(&mixed, &modes) < 0.25);
+    }
+
+    #[test]
+    fn post_sort_spacing_collapses_latin_and_cyrillic_fan_reuploads() {
+        let mk = |id: u64, uploader: &str, title: &str| Track {
+            id,
+            title: title.into(),
+            user: crate::UserProfile {
+                id,
+                username: uploader.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let input = vec![
+            mk(1, "Helsor", "Kuznetsky Squad - Клубника"),
+            mk(2, "Влад Остапов", "Кузнецкий сквад - Первый"),
+            mk(3, "Vlone", "Kuznetsky Squad - Леденец"),
+            mk(4, "безымянный проект.", "Днями и ночами"),
+            mk(5, "тёмный принц", "ты че обиделась"),
+        ];
+        // Note: `q` maps to `k`; ensure at least two Latin Kuznetsky reuploads don't sit adjacent.
+        let out = enforce_post_sort_artist_spacing(input, 5);
+        assert_eq!(out[0].id, 1);
+        assert_ne!(out[1].id, 3, "same Latin artist must not sit back-to-back");
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn contrastive_mood_separates_sad_from_chill_vibey_tracks() {
+        let chill_blunt = crate::MoodScores {
+            sad: 0.10,
+            calm: 0.62,
+            happy: 0.22,
+            energetic: -0.30,
+            aggressive: -0.75,
+        };
+        let genuinely_sad = crate::MoodScores {
+            sad: 0.52,
+            calm: 0.18,
+            happy: -0.25,
+            energetic: -0.45,
+            aggressive: -0.50,
+        };
+        assert!(
+            effective_mood_score(chill_blunt, crate::WaveMood::Sad) < -0.05,
+            "chill vibey cloud-trap must be routed out of Sad"
+        );
+        assert!(
+            effective_mood_score(chill_blunt, crate::WaveMood::Calm) > 0.55,
+            "chill vibey cloud-trap must score high in Calm"
+        );
+        assert!(
+            effective_mood_score(genuinely_sad, crate::WaveMood::Sad) > 0.45,
+            "genuinely sad track must remain high in Sad"
+        );
+        // Real DB examples reported by user (`Скам` and `Орбит`): upbeat/happy >= sad must be rejected from Sad.
+        let scam = crate::MoodScores {
+            sad: -0.0919,
+            calm: -0.43,
+            happy: 0.3363,
+            energetic: -0.1697,
+            aggressive: -0.3723,
+        };
+        let orbit = crate::MoodScores {
+            sad: 0.2582,
+            calm: -0.1351,
+            happy: 0.2675,
+            energetic: -0.1972,
+            aggressive: -0.5702,
+        };
+        assert!(
+            effective_mood_score(scam, crate::WaveMood::Sad) < -0.25,
+            "Скам (negative sad + high happy) must be strongly rejected from Sad"
+        );
+        assert!(
+            effective_mood_score(orbit, crate::WaveMood::Sad) < 0.0,
+            "Орбит (happy >= sad) must drop below 0.0 in Sad"
+        );
+    }
+
+    #[test]
+    fn waveform_dynamics_is_scale_invariant_and_separates_flat_vs_dynamic() {
+        let dynamic: Vec<f32> = (0..64)
+            .map(|i| match i % 16 {
+                0..=5 => 0.18,
+                6..=9 => 0.35,
+                10..=12 => 0.58,
+                _ => 0.72,
+            })
+            .collect();
+        let louder_same_shape: Vec<f32> = dynamic.iter().map(|v| v * 2.5).collect();
+        let quieter_same_shape: Vec<f32> = dynamic.iter().map(|v| v * 0.4).collect();
+        let brickwalled: Vec<f32> = (0..64)
+            .map(|i| if i % 2 == 0 { 0.98 } else { 0.68 })
+            .collect();
+
+        let d1 = analyze_waveform_dynamics(&dynamic).expect("dynamic metrics");
+        let d2 = analyze_waveform_dynamics(&louder_same_shape).expect("louder metrics");
+        let d3 = analyze_waveform_dynamics(&quieter_same_shape).expect("quieter metrics");
+        let bw = analyze_waveform_dynamics(&brickwalled).expect("brickwalled metrics");
+
+        assert!((d1.energy_shape - d2.energy_shape).abs() < 1e-5);
+        assert!((d1.energy_shape - d3.energy_shape).abs() < 1e-5);
+        assert!((d1.quiet_ratio - d2.quiet_ratio).abs() < 1e-5);
+        assert!((d1.jump_density - d2.jump_density).abs() < 1e-5);
+        assert!(d1.quiet_ratio > bw.quiet_ratio);
+        assert!(bw.energy_shape > d1.energy_shape + 0.25);
+    }
+
+    #[test]
+    fn smart_similar_filters_junk_boosts_producer_and_cooccurrence_and_spreads_artists() {
+        let mk = |id: u64, artist: &str, title: &str| Track {
+            id,
+            title: title.into(),
+            genre: Some("Hip-hop & Rap".into()),
+            duration: 150_000,
+            playback_count: Some(40_000),
+            user: crate::UserProfile {
+                id,
+                username: artist.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let seed = mk(1, "OG Buda", "Порш (prod. yungarson)");
+        let hop1 = vec![
+            mk(2, "OG Buda", "Другой трек"),
+            mk(3, "OG Buda", "Ещё один трек"),
+            mk(4, "sqwiij", "Бандит (prod. yungarson)"),
+            mk(5, "junk", "Порш (BASS BOOSTED)"),
+            mk(6, "MAYOT", "Сваг"),
+            mk(7, "ROCKET", "Fye"),
+        ];
+        let hop2 = vec![vec![mk(7, "ROCKET", "Fye"), mk(8, "FENDIGLOCK", "GLE")]];
+        let out = rank_similar_candidates(&seed, &hop1, &hop2, Some(-10.0), &|_| None, 4);
+        let ids: Vec<u64> = out.iter().map(|t| t.id).collect();
+        assert!(!ids.contains(&5), "bass boosted junk must be filtered out");
+        assert_eq!(ids[0], 4, "same-producer track should rank #1");
+        assert!(ids.contains(&7), "2nd-hop co-occurring track should be included");
+        assert!(
+            ids.iter().filter(|&&id| id == 2 || id == 3).count() <= 1,
+            "seed artist should not flood smart similar picks: {ids:?}"
         );
     }
 
@@ -4870,7 +6199,7 @@ mod tests {
             duration: 22_000,
             ..mk(102, 12, "leaker", "Snippet 1", "rage")
         };
-        let anti_mood = mk(103, 13, "ChillGuy", "Rainy Sleep (slowed + reverb)", "ambient");
+        let anti_mood = mk(103, 13, "ChillGuy", "Rainy Sleep", "ambient");
         let good_b1 = mk(104, 14, "ROCKET", "Fye", "trap");
         let out = rank_and_interleave_wave(
             vec![
@@ -5140,6 +6469,7 @@ fn translit_skeleton(raw: &str) -> String {
             'я' => "ya",
             'ь' | 'ъ' => "",
             'c' => "k",
+            'q' => "k",
             'y' => "i",
             'w' => "v",
             c if c.is_ascii_alphanumeric() => {
@@ -5459,8 +6789,54 @@ fn has_non_ru_primary_signal(track: &Track) -> bool {
     true
 }
 
-/// Filters out obvious SoundCloud spam/junk (beat leases, podcasts, snippets, full-album rips)
-/// while always sparing tracks the user explicitly liked.
+/// Matches `needle` inside `haystack` with word-boundary checks for short/ambiguous tokens
+/// so e.g. `"8d"` never matches `"18d"` and `"rmx"` never matches inside unrelated words.
+fn contains_junk_token(haystack: &str, needle: &str, word_boundary: bool) -> bool {
+    if haystack.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if !word_boundary {
+        return haystack.contains(needle);
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Filters out obvious SoundCloud spam/junk and unsolicited fan edits
+/// (bass boosted, sped up, slowed/reverb, nightcore, remixes, bootlegs, mashups, 8D,
+/// beat leases, podcasts, snippets, full-album rips, 1-hour loops) across title,
+/// genre, tags, and uploader username — while always sparing tracks the user explicitly liked.
+fn has_speed_multiplier(title_low: &str) -> bool {
+    title_low
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == ','))
+        .any(|tok| {
+            let Some(num_s) = tok.strip_suffix('x') else {
+                return false;
+            };
+            let norm = num_s.replace(',', ".");
+            if !norm.contains('.') {
+                return false;
+            }
+            matches!(norm.parse::<f32>(), Ok(v) if (0.5..=2.0).contains(&v) && (v - 1.0).abs() >= 0.03)
+        })
+}
+
 fn is_wave_junk_track(track: &Track, is_liked: bool) -> bool {
     if is_liked {
         return false;
@@ -5469,16 +6845,104 @@ fn is_wave_junk_track(track: &Track, is_liked: bool) -> bool {
         return true;
     }
     let title = track.title.to_lowercase();
+    if has_speed_multiplier(&title) {
+        return true;
+    }
     let genre = track.genre.as_deref().unwrap_or("").to_lowercase();
-    for junk in [
+    let tags = track.tag_list.as_deref().unwrap_or("").to_lowercase();
+    let username = track.user.username.to_lowercase();
+
+    // Unambiguous substring phrases checked across title, genre, tags, AND uploader name.
+    const STRICT_PHRASES: &[&str] = &[
+        // Beat leases / spam
         "type beat",
         "free beat",
         "free for profit",
         "buy 1 get",
         "[free]",
         "(free)",
-        "karaoke",
+        // Bass boost / distortion edits
+        "bass boost",
+        "bassboost",
+        "bass-boost",
+        "bass_boost",
+        "mega bass",
+        "super bass",
+        "sub boost",
+        "extra bass",
+        "earrape",
+        "ear rape",
+        "басс буст",
+        "бассбуст",
+        "бас буст",
+        "басбуст",
+        "бустед",
+        // Sped up / Nightcore / pitch edits
+        "sped up",
+        "speed up",
+        "sped-up",
+        "speed-up",
+        "spedup",
+        "speedup",
+        "спидап",
+        "спид ап",
+        "спид-ап",
+        "ускоренн",
+        "ускорение",
+        "nightcore",
+        "daycore",
+        "найткор",
+        "дейкор",
+        "chipmunk",
+        "pitched up",
+        "pitched down",
+        "pitch shift",
+        // Slowed + Reverb edits
+        "slowed",
+        "reverb",
+        "слоуед",
+        "слоуд",
+        "замедленн",
+        "замедление",
+        // Remixes / Bootlegs / Mashups / TikTok edits
+        "remix",
+        "re-mix",
+        "ремикс",
+        "bootleg",
+        "бутлег",
+        "mashup",
+        "mash-up",
+        "mash up",
+        "мэшап",
+        "мешап",
+        "rework",
+        "реворк",
+        "refix",
+        "tiktok",
+        "tik tok",
+        "tik-tok",
+        "тикток",
+        "тик ток",
+        "hardstyle edit",
+        "club edit",
+        "vip edit",
+        "sped edit",
+        "slow edit",
+        "phonk edit",
+        // Spatial / gimmick audio
         "8d audio",
+        "16d audio",
+        "3d audio",
+        "432hz",
+        "528hz",
+        // Non-music / partial rips
+        "karaoke",
+        "караоке",
+        "instrumental",
+        "минусовка",
+        "acapella",
+        "acappella",
+        "акапелла",
         "podcast",
         "подкаст",
         "interview",
@@ -5490,27 +6954,99 @@ fn is_wave_junk_track(track: &Track, is_liked: bool) -> bool {
         "отрывок",
         "full album",
         "весь альбом",
-    ] {
-        if title.contains(junk) || genre.contains(junk) {
+        "1 hour",
+        "10 hours",
+        "1h loop",
+        "часовая версия",
+        // Piracy site filename rips
+        ".mp3",
+        ".wav",
+        ".flac",
+        "dizer.net",
+        "zaycev.net",
+        "muzmo",
+        "drivemusic",
+        "mp3party",
+        "sefon",
+        "@sliv",
+        "slivnew",
+        "сливняк",
+    ];
+    for junk in STRICT_PHRASES {
+        if title.contains(junk)
+            || genre.contains(junk)
+            || tags.contains(junk)
+            || username.contains(junk)
+        {
             return true;
+        }
+    }
+
+    // Short / ambiguous tokens checked with strict word boundaries.
+    const WORD_TOKENS_ALL: &[&str] = &[
+        "8d", "16d", "32d", "rmx", "slwd", "spdp", "1.1x", "1.2x", "1.25x", "1.3x", "1.4x",
+        "1.5x", "1.75x", "2x", "0.8x", "0.85x", "0.9x",
+    ];
+    for tok in WORD_TOKENS_ALL {
+        if contains_junk_token(&title, tok, true)
+            || contains_junk_token(&genre, tok, true)
+            || contains_junk_token(&tags, tok, true)
+            || contains_junk_token(&username, tok, true)
+        {
+            return true;
+        }
+    }
+
+    // Title-only edit/cover/minus tags (safer than checking username/tags).
+    const TITLE_WORD_TOKENS: &[&str] = &[
+        "edit", "flip", "cover", "кавер", "минус", "слив", "leak",
+    ];
+    for tok in TITLE_WORD_TOKENS {
+        if contains_junk_token(&title, tok, true) {
+            // Allow plain "edit" only if explicitly paired with "radio edit" / "album edit" / "original".
+            if *tok == "edit"
+                && (title.contains("radio edit")
+                    || title.contains("album edit")
+                    || title.contains("original edit"))
+            {
+                continue;
+            }
+            // Match bracketed/parenthesized or trailing edition keywords (`(flip)`, `[cover]`, `- edit`).
+            if title.contains(&format!("({tok})"))
+                || title.contains(&format!("[{tok}]"))
+                || title.contains(&format!("- {tok}"))
+                || title.contains(&format!(" {tok})"))
+                || title.contains(&format!(" {tok}]"))
+                || title.ends_with(&format!(" {tok}"))
+            {
+                return true;
+            }
         }
     }
     false
 }
 
 /// Soft quality/trust score: rewards real tracks with healthy engagement and verified/official uploads,
-/// gently penalizes zero-play spam, overly long mixes, and unsolicited fan edits (`sped up` / `nightcore`).
-fn wave_track_quality_score(track: &Track, mood: crate::WaveMood, is_liked: bool) -> i32 {
+/// strongly penalizes zero-play spam and overly long mixes.
+fn wave_track_quality_score(track: &Track, _mood: crate::WaveMood, is_liked: bool) -> i32 {
     let mut score = 0i32;
     if let Some(plays) = track.playback_count {
-        if plays < 300 && !is_liked {
-            score -= 10;
+        if !is_liked {
+            if plays < 500 {
+                score -= 24;
+            } else if plays < 2_000 {
+                score -= 10;
+            } else if plays >= 200_000 {
+                score += 10;
+            } else if plays >= 20_000 {
+                score += 7;
+            } else {
+                score += 3;
+            }
         } else if plays >= 200_000 {
             score += 8;
         } else if plays >= 20_000 {
             score += 6;
-        } else if plays >= 2_000 {
-            score += 3;
         }
         if let Some(likes) = track.likes_count
             && plays >= 1_000
@@ -5520,22 +7056,14 @@ fn wave_track_quality_score(track: &Track, mood: crate::WaveMood, is_liked: bool
         }
     }
     if track.user.verified || track.publisher_metadata.is_some() {
-        score += 3;
+        score += 5;
     }
     if track.duration > 420_000 && !is_liked {
-        score -= 14;
+        score -= 16;
     }
-    let title = track.title.to_lowercase();
-    if !is_liked {
-        for edit in ["nightcore", "bass boosted", "8d ", "sped up", "speed up"] {
-            if title.contains(edit) {
-                score -= 6;
-                break;
-            }
-        }
-        if mood != crate::WaveMood::Sad && (title.contains("slowed") || title.contains("reverb")) {
-            score -= 6;
-        }
+    // Penalize suspiciously short unverified reuploads (< 75s) unless liked.
+    if track.duration > 0 && track.duration < 75_000 && !is_liked && !track.user.verified {
+        score -= 8;
     }
     score
 }
@@ -5636,13 +7164,509 @@ fn rank_and_interleave_wave(
         0,
         target_len,
         &|_| None,
+        &|_| None,
     )
 }
 
+/// Extracts normalized producer names from `prod.` / `prod by` / `produced by` in title.
+fn extract_producer_tokens(track: &Track) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let title = track.title.to_lowercase();
+    for marker in ["prod. by ", "produced by ", "prod. ", "prod by ", "prod "] {
+        if let Some((_, rest)) = title.split_once(marker) {
+            let seg = rest
+                .split([')', ']', '-', '–', '—', '|', '/'])
+                .next()
+                .unwrap_or("");
+            for part in seg.split([',', '&', '+']).flat_map(|s| s.split(" x ")) {
+                let clean = normalize_artist_token(part);
+                if clean.len() >= 3 && clean.len() <= 24 {
+                    out.insert(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Multi-signal similarity ranker: co-occurrence (2nd-hop), producer overlap, tags/genre,
+/// language consistency, duration proximity, cached LUFS distance, reupload dedup, and artist caps.
+fn rank_similar_candidates<F>(
+    seed: &Track,
+    hop1: &[Track],
+    hop2_buckets: &[Vec<Track>],
+    seed_lufs: Option<f32>,
+    loudness_lookup: &F,
+    target: usize,
+) -> Vec<Track>
+where
+    F: Fn(u64) -> Option<f32>,
+{
+    let seed_artist = canonical_primary_artist(seed);
+    let seed_prods = extract_producer_tokens(seed);
+    let seed_tags: HashSet<String> = extract_track_style_tokens(seed).into_iter().collect();
+    let seed_genre = seed.genre.as_deref().unwrap_or("").trim().to_lowercase();
+    let seed_is_ru = has_direct_ru_signal(seed);
+    let seed_title_toks = normalized_title_tokens(&seed.title);
+
+    struct SimCand {
+        track: Track,
+        artist_key: String,
+        title_toks: HashSet<String>,
+        hits: usize,
+        from_hop1: bool,
+        best_rank: usize,
+        score: i32,
+    }
+
+    let mut by_id: HashMap<u64, SimCand> = HashMap::new();
+    for (rank, t) in hop1.iter().enumerate() {
+        if t.id == 0 || t.id == seed.id || is_wave_junk_track(t, false) {
+            continue;
+        }
+        by_id.insert(
+            t.id,
+            SimCand {
+                artist_key: canonical_primary_artist(t),
+                title_toks: normalized_title_tokens(&t.title),
+                hits: 1,
+                from_hop1: true,
+                best_rank: rank,
+                score: 0,
+                track: t.clone(),
+            },
+        );
+    }
+    for bucket in hop2_buckets {
+        let mut seen_in_bucket = HashSet::new();
+        for (rank, t) in bucket.iter().enumerate() {
+            if t.id == 0 || t.id == seed.id || is_wave_junk_track(t, false) {
+                continue;
+            }
+            if !seen_in_bucket.insert(t.id) {
+                continue;
+            }
+            if let Some(c) = by_id.get_mut(&t.id) {
+                c.hits += 1;
+                if rank < c.best_rank {
+                    c.best_rank = rank;
+                }
+            } else {
+                by_id.insert(
+                    t.id,
+                    SimCand {
+                        artist_key: canonical_primary_artist(t),
+                        title_toks: normalized_title_tokens(&t.title),
+                        hits: 1,
+                        from_hop1: false,
+                        best_rank: rank,
+                        score: 0,
+                        track: t.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut cands: Vec<SimCand> = by_id.into_values().collect();
+    for c in &mut cands {
+        let t = &c.track;
+        let mut s = if c.from_hop1 { 12 } else { 0 };
+        s += match c.hits {
+            0 | 1 => 0,
+            2 => 20,
+            _ => 32,
+        };
+        if c.best_rank < 5 {
+            s += 6;
+        }
+        if !seed_prods.is_empty() {
+            let prods = extract_producer_tokens(t);
+            let shared_p = prods.intersection(&seed_prods).count() as i32;
+            s += shared_p.min(2) * 18;
+        }
+        let t_genre = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+        if !seed_genre.is_empty() && t_genre == seed_genre {
+            s += 4;
+        }
+        let t_tags: HashSet<String> = extract_track_style_tokens(t).into_iter().collect();
+        let shared_t = t_tags.intersection(&seed_tags).count() as i32;
+        s += shared_t.min(4) * 3;
+        if seed_is_ru == has_direct_ru_signal(t) {
+            s += 8;
+        }
+        if seed.duration > 30_000 && t.duration > 30_000 {
+            let ratio = t.duration as f32 / seed.duration as f32;
+            if (0.65..=1.35).contains(&ratio) {
+                s += 5;
+            }
+        }
+        if let (Some(a), Some(b)) = (seed_lufs, loudness_lookup(t.id)) {
+            let diff = (a - b).abs();
+            if diff <= 2.5 {
+                s += 6;
+            } else if diff > 5.5 {
+                s -= 8;
+            }
+        }
+        s += wave_track_quality_score(t, crate::WaveMood::Any, false);
+        c.score = s;
+    }
+
+    cands.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.track.id.cmp(&b.track.id)));
+
+    let mut picked: Vec<Track> = Vec::with_capacity(target);
+    let mut picked_titles: Vec<HashSet<String>> = Vec::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    if !seed_title_toks.is_empty() {
+        picked_titles.push(seed_title_toks);
+    }
+
+    for pass in 0..2 {
+        for c in &cands {
+            if picked.len() >= target {
+                break;
+            }
+            if picked.iter().any(|p| p.id == c.track.id) {
+                continue;
+            }
+            if !c.title_toks.is_empty()
+                && picked_titles
+                    .iter()
+                    .any(|prev| is_near_duplicate_title(prev, &c.title_toks))
+            {
+                continue;
+            }
+            let art_count = artist_counts.get(&c.artist_key).copied().unwrap_or(0);
+            let max_per_artist = if pass == 0 {
+                if !seed_artist.is_empty() && c.artist_key == seed_artist {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                2
+            };
+            if !c.artist_key.is_empty() && art_count >= max_per_artist {
+                continue;
+            }
+            if !c.title_toks.is_empty() {
+                picked_titles.push(c.title_toks.clone());
+            }
+            if !c.artist_key.is_empty() {
+                *artist_counts.entry(c.artist_key.clone()).or_insert(0) += 1;
+            }
+            picked.push(c.track.clone());
+        }
+    }
+    picked
+}
+
+/// Re-applies artist cluster spacing after post-pick CLAP re-sorting so fan reuploads
+/// of the same artist never cluster in the visible wave queue.
+fn wave_track_sig(t: &Track) -> String {
+    let art = canonical_primary_artist(t);
+    let mut toks: Vec<String> = normalized_title_tokens(&t.title).into_iter().collect();
+    toks.sort_unstable();
+    format!("{art}|{}", toks.join(" "))
+}
+
+fn enforce_post_sort_artist_spacing(tracks: Vec<Track>, target_len: usize) -> Vec<Track> {
+    if tracks.len() <= 2 {
+        return tracks;
+    }
+    let keys: Vec<String> = tracks
+        .iter()
+        .map(|t| {
+            let primary = canonical_primary_artist(t);
+            let skel = translit_skeleton(&primary);
+            if skel.is_empty() {
+                format!("u:{}", t.user.id)
+            } else {
+                skel
+            }
+        })
+        .collect();
+    let sigs: Vec<String> = tracks.iter().map(wave_track_sig).collect();
+    let mut used = vec![false; tracks.len()];
+    let mut out_idx: Vec<usize> = Vec::with_capacity(target_len.min(tracks.len()));
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut seen_sigs: HashSet<&str> = HashSet::new();
+
+    // Pass 1: dedup identical `(artist, title)` reuploads + max 1 per artist in first 8 slots, max 2 overall.
+    for _ in 0..tracks.len() {
+        if out_idx.len() >= target_len {
+            break;
+        }
+        let pos = out_idx.len();
+        let last_key = out_idx.last().map(|&i| keys[i].as_str());
+        let cap = if pos < 8 { 1 } else { 2 };
+        let pick = (0..tracks.len()).find(|&i| {
+            if used[i] {
+                return false;
+            }
+            let sig = sigs[i].as_str();
+            if sig.len() > 2 && seen_sigs.contains(sig) {
+                return false;
+            }
+            let k = keys[i].as_str();
+            if last_key == Some(k) {
+                return false;
+            }
+            counts.get(k).copied().unwrap_or(0) < cap
+        });
+        let Some(idx) = pick else {
+            break;
+        };
+        used[idx] = true;
+        if sigs[idx].len() > 2 {
+            seen_sigs.insert(sigs[idx].as_str());
+        }
+        *counts.entry(keys[idx].as_str()).or_insert(0) += 1;
+        out_idx.push(idx);
+    }
+    // Pass 2: fill remaining slots if strict cap left room (still skipping exact `track_sig` duplicates).
+    for i in 0..tracks.len() {
+        if out_idx.len() >= target_len {
+            break;
+        }
+        let sig = sigs[i].as_str();
+        if !used[i] && (sig.len() <= 2 || !seen_sigs.contains(sig)) {
+            used[i] = true;
+            if sig.len() > 2 {
+                seen_sigs.insert(sig);
+            }
+            out_idx.push(i);
+        }
+    }
+    let mut opts: Vec<Option<Track>> = tracks.into_iter().map(Some).collect();
+    out_idx.into_iter().filter_map(|i| opts[i].take()).collect()
+}
+
+/// Returns true when the embedding was scored by the calibrated linear probe head (`:probe-v*`).
+fn is_probe_embedding_model(model: &str) -> bool {
+    model.contains(":probe-v")
+}
+
+/// Returns a verified ML mood score (`dim >= 256`), ignoring 64-d `nimbus-dsp-v2` heuristics.
+fn verified_clap_mood_score(
+    local_embs: &HashMap<u64, crate::CachedTrackEmbedding>,
+    crowd_intel: &HashMap<u64, crate::CrowdTrackIntel>,
+    track_id: u64,
+    mood: crate::WaveMood,
+) -> Option<f32> {
+    local_embs
+        .get(&track_id)
+        .filter(|e| e.qvec.len() >= 256)
+        .map(|e| effective_mood_score(e.mood_scores, mood))
+        .or_else(|| {
+            crowd_intel
+                .get(&track_id)
+                .filter(|c| c.emb_dim.is_some_and(|d| d >= 256))
+                .and_then(|c| c.mood_scores)
+                .map(|m| effective_mood_score(m, mood))
+        })
+}
+
+/// Contrastive mood score derived from all 5 CLAP+E5 axes (no word dictionaries!).
+/// Separates genuinely **Sad** tracks from chill/vibey/laid-back **Calm** tracks
+/// (e.g. cloud-trap where `calm >> sad` or `happy > 0` routes cleanly to `Calm` instead of `Sad`).
+fn effective_mood_score(ms: crate::MoodScores, mood: crate::WaveMood) -> f32 {
+    let raw = match mood {
+        crate::WaveMood::Sad => {
+            let happy_pos = ms.happy.max(0.0);
+            ms.sad
+                - 0.40 * (ms.calm - ms.sad).max(0.0)
+                - 0.85 * happy_pos
+                - 0.55 * (ms.happy - ms.sad + 0.10).max(0.0)
+                - 0.35 * (ms.energetic - ms.sad).max(0.0)
+                - 0.55 * (ms.aggressive - ms.sad).max(0.0)
+        }
+        crate::WaveMood::Calm => {
+            ms.calm + 0.12 * ms.happy.clamp(-0.2, 0.5) - 0.35 * ms.aggressive.max(0.0)
+        }
+        crate::WaveMood::Happy => ms.happy - 0.28 * ms.sad.max(0.0) - 0.25 * ms.aggressive.max(0.0),
+        crate::WaveMood::Energetic => ms.energetic + 0.10 * ms.happy.max(0.0),
+        crate::WaveMood::Aggressive => ms.aggressive - 0.25 * ms.happy.max(0.0),
+        crate::WaveMood::Any => 0.0,
+    };
+    raw.clamp(-1.0, 1.0)
+}
+
+/// Computes exact cosine similarity between an INT8 quantized embedding and an L2-normalized f32 centroid.
+fn cosine_i8_f32(qvec: &[i8], centroid: &[f32]) -> f32 {
+    if qvec.is_empty() || qvec.len() != centroid.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut norm_q = 0.0f32;
+    for (&q, &c) in qvec.iter().zip(centroid.iter()) {
+        let qf = q as f32;
+        dot += qf * c;
+        norm_q += qf * qf;
+    }
+    if norm_q <= 1e-6 {
+        return 0.0;
+    }
+    (dot / norm_q.sqrt()).clamp(-1.0, 1.0)
+}
+
+/// Clusters liked track INT8 embeddings into up to `max_modes` distinct L2-normalized taste centroids
+/// (multi-modal `taste_modes`, avoiding one mushy average across contrasting genres).
+fn build_taste_modes(liked_vecs: &[&[i8]], max_modes: usize) -> Vec<Vec<f32>> {
+    if liked_vecs.is_empty() || max_modes == 0 {
+        return Vec::new();
+    }
+    let dim = liked_vecs[0].len();
+    if dim < 64 {
+        return Vec::new();
+    }
+    // CLAP embeddings live in a tight cone (typical pairwise cos ~0.70-0.95);
+    // 0.86 separates real sub-genres instead of collapsing every like into 1 average mode.
+    const MERGE_THRESHOLD: f32 = 0.86;
+    let mut sums: Vec<Vec<f32>> = Vec::with_capacity(max_modes);
+    let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(max_modes);
+
+    for &vec in liked_vecs {
+        if vec.len() != dim {
+            continue;
+        }
+        let mut best_idx = None;
+        let mut best_sim = MERGE_THRESHOLD;
+        for (i, c) in centroids.iter().enumerate() {
+            let s = cosine_i8_f32(vec, c);
+            if s > best_sim {
+                best_sim = s;
+                best_idx = Some(i);
+            }
+        }
+        let norm_v = vec
+            .iter()
+            .map(|&b| (b as f32) * (b as f32))
+            .sum::<f32>()
+            .sqrt()
+            .max(1e-6);
+        if let Some(idx) = best_idx {
+            for (d, &b) in sums[idx].iter_mut().zip(vec.iter()) {
+                *d += (b as f32) / norm_v;
+            }
+            let norm_c = sums[idx]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt()
+                .max(1e-6);
+            for (c, &s) in centroids[idx].iter_mut().zip(sums[idx].iter()) {
+                *c = s / norm_c;
+            }
+        } else if centroids.len() < max_modes {
+            let unit: Vec<f32> = vec.iter().map(|&b| (b as f32) / norm_v).collect();
+            sums.push(unit.clone());
+            centroids.push(unit);
+        }
+    }
+    centroids
+}
+
+fn max_taste_similarity(qvec: &[i8], modes: &[Vec<f32>]) -> f32 {
+    modes
+        .iter()
+        .map(|c| cosine_i8_f32(qvec, c))
+        .fold(0.0f32, f32::max)
+}
+
+/// Scale-invariant waveform dynamics metrics derived from SoundCloud peaks.
+/// Normalizes every track by its own `max_peak`, so modern loud mastering (`-6 LUFS` vs `-14 LUFS`)
+/// does NOT skew quiet/dynamic vs brick-walled hype classification.
+#[derive(Debug, Clone, Copy, Default)]
+struct WaveformMoodMetrics {
+    /// Fraction of bars below `55%` of track peak (higher = breathing room / calm / sad).
+    quiet_ratio: f32,
+    /// Mean absolute step between adjacent normalized bars (higher = choppy drums / aggressive).
+    jump_density: f32,
+    /// Composite shape energy in `0.0..=1.0` strictly invariant to overall track gain.
+    energy_shape: f32,
+}
+
+fn analyze_waveform_dynamics(peaks: &[f32]) -> Option<WaveformMoodMetrics> {
+    if peaks.len() < 16 {
+        return None;
+    }
+    let max_p = peaks.iter().copied().fold(0.0f32, f32::max);
+    if !max_p.is_finite() || max_p <= 1e-4 {
+        return None;
+    }
+    let n = peaks.len() as f32;
+    let mut sum = 0.0f32;
+    let mut quiet = 0usize;
+    let mut jump_sum = 0.0f32;
+    let mut prev = (peaks[0] / max_p).clamp(0.0, 1.0);
+    for &raw in peaks {
+        let v = (raw / max_p).clamp(0.0, 1.0);
+        sum += v;
+        if v < 0.55 {
+            quiet += 1;
+        }
+        jump_sum += (v - prev).abs();
+        prev = v;
+    }
+    let mean = sum / n;
+    let mut var_sum = 0.0f32;
+    for &raw in peaks {
+        let v = (raw / max_p).clamp(0.0, 1.0);
+        let d = v - mean;
+        var_sum += d * d;
+    }
+    let std_dev = (var_sum / n).sqrt();
+    let quiet_ratio = quiet as f32 / n;
+    let jump_density = jump_sum / (n - 1.0).max(1.0);
+    // Brick-walled flat tracks: high mean, low std_dev, low quiet_ratio, choppy jumps.
+    let flatness = (1.0 - (std_dev / 0.28)).clamp(0.0, 1.0);
+    let density = (1.0 - quiet_ratio).clamp(0.0, 1.0);
+    let choppiness = (jump_density / 0.24).clamp(0.0, 1.0);
+    let energy_shape = (0.45 * density + 0.30 * flatness + 0.25 * choppiness).clamp(0.0, 1.0);
+    Some(WaveformMoodMetrics {
+        quiet_ratio,
+        jump_density,
+        energy_shape,
+    })
+}
+
+/// Evaluates already-cached track lyrics against the selected mood's keywords and anti-keywords.
+/// Uses bounded hit counts so one repeated chorus line helps accurately without overwhelming scoring.
+fn lyrics_mood_score(raw_lyrics: &str, mood: crate::WaveMood) -> i32 {
+    let kws = mood.keywords();
+    let anti_kws = mood.anti_keywords();
+    if (kws.is_empty() && anti_kws.is_empty()) || raw_lyrics.is_empty() {
+        return 0;
+    }
+    let low = raw_lyrics.to_lowercase();
+    let mut pos_hits = 0i32;
+    let mut neg_hits = 0i32;
+    for kw in kws {
+        if kw.len() >= 4 && low.contains(kw) {
+            pos_hits += 1;
+            if pos_hits >= 5 {
+                break;
+            }
+        }
+    }
+    for anti in anti_kws {
+        if anti.len() >= 4 && low.contains(anti) {
+            neg_hits += 1;
+            if neg_hits >= 5 {
+                break;
+            }
+        }
+    }
+    (pos_hits * 2) - (neg_hits * 3)
+}
+
 /// Global MMR (Maximal Marginal Relevance) ranker with collaborative co-occurrence scoring,
-/// taste affinity, anti-junk quality scoring, phonetic artist diversity, and near-duplicate removal.
+/// taste affinity, anti-junk quality scoring, cached lyrics & loudness mood alignment,
+/// phonetic artist diversity, and near-duplicate removal.
 #[allow(clippy::too_many_arguments)]
-fn rank_and_interleave_wave_with_profile<F>(
+fn rank_and_interleave_wave_with_profile<F, L>(
     buckets: &[WaveBucket],
     excluded: &HashSet<u64>,
     likes: &HashSet<u64>,
@@ -5652,9 +7676,11 @@ fn rank_and_interleave_wave_with_profile<F>(
     session_salt: usize,
     target_len: usize,
     loudness_lookup: &F,
+    lyrics_lookup: &L,
 ) -> Vec<Track>
 where
     F: Fn(u64) -> Option<f32>,
+    L: Fn(u64) -> Option<String>,
 {
     struct Candidate {
         track: Track,
@@ -5747,28 +7773,51 @@ where
     for cand in &mut candidates {
         let t = &cand.track;
         let liked = likes.contains(&t.id);
-        let mood_raw = track_mood_score(t, filter.mood);
-        let mut score = mood_raw * 6;
-        if filter.mood != crate::WaveMood::Any && mood_raw < 0 {
-            // Strongly push anti-mood tracks to the very bottom so they never sneak into the top.
-            score -= 24;
-        }
+        let meta_mood = track_mood_score(t, filter.mood);
+        let lyr_mood = if filter.mood != crate::WaveMood::Any {
+            lyrics_lookup(t.id)
+                .map(|txt| lyrics_mood_score(&txt, filter.mood))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mood_raw = meta_mood + lyr_mood;
+        let mut score = if filter.mood != crate::WaveMood::Any {
+            if mood_raw > 0 {
+                // Strong positive mood tier while staying inside the user's real scene/quality graph.
+                40 + mood_raw * 7
+            } else if mood_raw < 0 {
+                // Hard-suppress tracks whose metadata or lyrics clash with the requested mood.
+                -100 + mood_raw * 6
+            } else {
+                // Neutral trails confirmed matches without disappearing when mood tags are sparse.
+                -10
+            }
+        } else {
+            0
+        };
 
-        // Loudness alignment when local LUFS measurement is cached.
+        // Gentle loudness tie-breaker (softened so modern loud mastering at -8 LUFS
+        // never unfairly buries a sad/calm ballad — shape/dynamics handle that better!).
         if let Some(lufs) = loudness_lookup(t.id) {
             match filter.mood {
-                crate::WaveMood::Aggressive => {
-                    if lufs > -9.5 {
+                crate::WaveMood::Aggressive | crate::WaveMood::Energetic => {
+                    if lufs > -9.0 {
                         score += 4;
-                    } else if lufs < -14.5 {
-                        score -= 4;
+                    } else if lufs < -16.0 {
+                        score -= 6;
                     }
                 }
                 crate::WaveMood::Calm => {
                     if lufs < -13.5 {
+                        score += 6;
+                    } else if lufs > -6.5 {
+                        score -= 6;
+                    }
+                }
+                crate::WaveMood::Sad => {
+                    if lufs < -13.0 {
                         score += 4;
-                    } else if lufs > -8.0 {
-                        score -= 4;
                     }
                 }
                 _ => {}
@@ -5825,8 +7874,14 @@ where
 
         match filter.character {
             crate::WaveCharacter::Favorite => {
+                // When a specific mood is selected, don't let the Favorite bonus swamp mood matching!
+                let fav_boost = if filter.mood == crate::WaveMood::Any {
+                    26
+                } else {
+                    6
+                };
                 if liked {
-                    score += 26;
+                    score += fav_boost;
                 }
                 score += (eff_aff * 2.0).clamp(-12.0, 12.0) as i32;
             }
@@ -5861,9 +7916,13 @@ where
             .unwrap_or(0) as i32;
         score -= id_penalty * 12 + cluster_penalty * 10;
 
-        // Subtle deterministic freshness tie-breaker (0..=3) so equal tracks stay lively across refreshes.
-        let jitter =
-            ((t.id as usize).wrapping_mul(17).wrapping_add(session_salt) % 4) as i32;
+        // Freshness jitter (0..=11) mixes equal-tier candidates across waves so the exact
+        // same top-10 tracks don't dominate every launch while preserving mood & quality tiers.
+        let mix = (t.id as usize)
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(session_salt)
+            ^ ((t.id as usize) >> 5);
+        let jitter = (mix % 12) as i32;
         cand.base_score = score + jitter;
     }
 

@@ -202,351 +202,6 @@ pub fn classify_network_error(err: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod security_tests {
-    use super::*;
-
-    #[test]
-    fn redirect_secret_names_are_case_insensitive_and_decoded() {
-        let secret = Url::parse("https://example.com/?%41CCESS_TOKEN=fixture").unwrap();
-        let signed = Url::parse("https://example.com/?signature=cdn&expires=123").unwrap();
-        assert!(redirect_has_api_secret(&secret));
-        assert!(!redirect_has_api_secret(&signed));
-    }
-
-    #[test]
-    fn json_type_error_does_not_echo_response_value() {
-        let response = HttpResponse {
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-            body: Bytes::from_static(b"\"fixture-secret\""),
-        };
-        let error = response.json::<u64>().unwrap_err();
-        assert!(!format!("{error:#}").contains("fixture-secret"));
-    }
-
-    #[tokio::test]
-    async fn http_error_does_not_expose_signed_url_or_response_body() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let _ = client.read(&mut request).await.unwrap();
-            client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\nfixture-secret").await.unwrap();
-        });
-        let config = NetConfig {
-            mode: NetMode::Direct,
-            use_doh: false,
-            use_cf_edge_pool: false,
-            ..Default::default()
-        };
-        let client = NetClient::new(config);
-        let error = client
-            .get_json::<serde_json::Value>(
-                &format!("http://127.0.0.1:{port}/?signature=fixture-secret"),
-                &[],
-            )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("403"));
-        assert!(!format!("{error:#}").contains("fixture-secret"));
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn connection_pool_evicts_least_recently_used_entry() {
-        async fn make_ready_sender() -> (http1::SendRequest<Full<Bytes>>, tokio::task::JoinHandle<()>) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (_sock, _) = listener.accept().await.unwrap();
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            });
-            let stream = TcpStream::connect(addr).await.unwrap();
-            let (sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            (sender, srv)
-        }
-
-        let pool = ConnectionPool::new();
-        let now = Instant::now();
-        let k_old = PoolKey {
-            scheme: "https".into(),
-            host: "old.example".into(),
-            port: 443,
-        };
-        let k_mid = PoolKey {
-            scheme: "https".into(),
-            host: "mid.example".into(),
-            port: 443,
-        };
-        let k_new = PoolKey {
-            scheme: "https".into(),
-            host: "new.example".into(),
-            port: 443,
-        };
-
-        let (s1, h1) = make_ready_sender().await;
-        let (s2, h2) = make_ready_sender().await;
-        let (s3, h3) = make_ready_sender().await;
-
-        pool.put_at(k_old.clone(), s1, now - Duration::from_secs(20), 2);
-        pool.put_at(k_mid.clone(), s2, now - Duration::from_secs(5), 2);
-        // Inserting a 3rd connection into a pool of max_total=2 must evict `k_old`, keeping `k_mid` and `k_new`.
-        pool.put_at(k_new.clone(), s3, now, 2);
-
-        assert!(pool.take(&k_old).is_none(), "oldest connection must be evicted");
-        assert!(pool.take(&k_mid).is_some(), "newer connection must remain");
-        assert!(pool.take(&k_new).is_some(), "newest connection must remain");
-
-        let (s_stale, h4) = make_ready_sender().await;
-        let old_gen = pool.generation();
-        pool.clear();
-        pool.put(old_gen, k_new.clone(), s_stale);
-        assert!(
-            pool.take(&k_new).is_none(),
-            "stale connection from previous route generation must not re-enter pool"
-        );
-
-        h1.abort();
-        h2.abort();
-        h3.abort();
-        h4.abort();
-    }
-
-    #[test]
-    fn proxy_and_relay_url_validation_rejects_bad_inputs() {
-        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
-        assert!(validate_proxy_url("http://127.0.0.1:8080").is_ok());
-        assert!(validate_proxy_url("https://proxy.example.com:8443").is_ok());
-        assert!(validate_proxy_url("127.0.0.1:1080").is_ok());
-
-        assert!(validate_proxy_url("").is_err());
-        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
-        assert!(validate_proxy_url("socks5://127.0.0.1:0").is_err());
-        assert!(validate_proxy_url("http://127.0.0.1:notaport").is_err());
-        assert!(validate_proxy_url("http://127.0.0.1:8080/path").is_err());
-        assert!(validate_proxy_url("socks5://bad host:1080").is_err());
-
-        assert!(validate_api_relay_url("https://relay.example.com").is_ok());
-        assert!(validate_api_relay_url("http://relay.example.com").is_err());
-        assert!(validate_api_relay_url("https://user:pass@relay.example.com").is_err());
-        assert!(validate_api_relay_url("https://relay.example.com/?a=1").is_err());
-    }
-
-    #[tokio::test]
-    async fn upstream_proxy_mode_uses_socks5_and_http_connect_and_never_falls_back() {
-        // Target HTTP echo server
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_port = target.local_addr().unwrap().port();
-        let target_task = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut s, _) = target.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                    .await;
-            }
-        });
-
-        // 1. Local HTTP CONNECT proxy
-        let http_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_proxy_port = http_proxy.local_addr().unwrap().port();
-        let http_proxy_task = tokio::spawn(async move {
-            let (mut c, _) = http_proxy.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut b = [0u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                if c.read(&mut b).await.unwrap() == 0 {
-                    return;
-                }
-                req.push(b[0]);
-            }
-            let first = String::from_utf8_lossy(&req);
-            let target_addr = first.lines().next().unwrap().split_whitespace().nth(1).unwrap();
-            let mut up = TcpStream::connect(target_addr).await.unwrap();
-            c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
-        });
-
-        let client_http = NetClient::new(NetConfig {
-            mode: NetMode::UpstreamProxy,
-            upstream_proxy: Some(format!("http://127.0.0.1:{http_proxy_port}")),
-            use_doh: false,
-            use_cf_edge_pool: false,
-            ..Default::default()
-        });
-        let resp = client_http
-            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
-            .await
-            .unwrap();
-        assert_eq!(resp.body.as_ref(), b"ok");
-        http_proxy_task.await.unwrap();
-
-        // 2. Local SOCKS5 proxy
-        let socks_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socks_port = socks_proxy.local_addr().unwrap().port();
-        let socks_task = tokio::spawn(async move {
-            let (mut c, _) = socks_proxy.accept().await.unwrap();
-            let mut hdr = [0u8; 2];
-            c.read_exact(&mut hdr).await.unwrap();
-            let mut methods = vec![0u8; hdr[1] as usize];
-            c.read_exact(&mut methods).await.unwrap();
-            c.write_all(&[0x05, 0x00]).await.unwrap();
-
-            let mut head = [0u8; 4];
-            c.read_exact(&mut head).await.unwrap();
-            assert_eq!(head[3], 0x01); // IPv4 127.0.0.1
-            let mut ip = [0u8; 4];
-            c.read_exact(&mut ip).await.unwrap();
-            let mut port_b = [0u8; 2];
-            c.read_exact(&mut port_b).await.unwrap();
-            let dst = SocketAddr::new(
-                IpAddr::V4(std::net::Ipv4Addr::from(ip)),
-                u16::from_be_bytes(port_b),
-            );
-            let mut up = TcpStream::connect(dst).await.unwrap();
-            c.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                .await
-                .unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
-        });
-
-        let client_socks = NetClient::new(NetConfig {
-            mode: NetMode::UpstreamProxy,
-            upstream_proxy: Some(format!("socks5://127.0.0.1:{socks_port}")),
-            use_doh: false,
-            use_cf_edge_pool: false,
-            ..Default::default()
-        });
-        let resp2 = client_socks
-            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
-            .await
-            .unwrap();
-        assert_eq!(resp2.body.as_ref(), b"ok");
-        socks_task.await.unwrap();
-
-        // 3. UpstreamProxy with dead proxy must NEVER silently fall back to direct!
-        let dead_port = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let client_dead = NetClient::new(NetConfig {
-            mode: NetMode::UpstreamProxy,
-            upstream_proxy: Some(format!("http://127.0.0.1:{dead_port}")),
-            use_doh: false,
-            use_cf_edge_pool: false,
-            timeout_secs: 5,
-            ..Default::default()
-        });
-        let err = client_dead
-            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("proxy") || format!("{err:#}").contains("Proxy"),
-            "expected proxy error, got: {err:#}"
-        );
-
-        target_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_mode_falls_back_to_backup_proxy_when_direct_fails() {
-        // Direct target port is closed (refused), while local proxy redirects to working target.
-        let closed_port = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let working = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let working_port = working.local_addr().unwrap().port();
-        let working_task = tokio::spawn(async move {
-            let (mut s, _) = working.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf).await;
-            let _ = s
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfallback",
-                )
-                .await;
-        });
-
-        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = proxy.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let (mut c, _) = proxy.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut b = [0u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                if c.read(&mut b).await.unwrap() == 0 {
-                    return;
-                }
-                req.push(b[0]);
-            }
-            let mut up = TcpStream::connect(("127.0.0.1", working_port))
-                .await
-                .unwrap();
-            c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
-        });
-
-        let client = NetClient::new(NetConfig {
-            mode: NetMode::AutoAntiBlock,
-            upstream_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
-            use_doh: false,
-            use_cf_edge_pool: false,
-            timeout_secs: 6,
-            ..Default::default()
-        });
-        let resp = client
-            .get_bytes(&format!("http://127.0.0.1:{closed_port}/test"), &[])
-            .await
-            .unwrap();
-        assert_eq!(resp.body.as_ref(), b"fallback");
-        assert_eq!(client.telemetry_snapshot().active_strategy, "Fallback Proxy");
-        proxy_task.await.unwrap();
-        working_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_tls_failure_summarizes_all_attempts_not_only_last() {
-        // Local listener that immediately closes (triggers TLS EOF / reset on every strategy).
-        let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = dropper.local_addr().unwrap().port();
-        let dropper_task = tokio::spawn(async move {
-            loop {
-                let Ok((s, _)) = dropper.accept().await else {
-                    break;
-                };
-                drop(s);
-            }
-        });
-
-        let client = NetClient::new(NetConfig {
-            mode: NetMode::AutoAntiBlock,
-            use_doh: false,
-            use_cf_edge_pool: false,
-            timeout_secs: 6,
-            ..Default::default()
-        });
-        let err = client
-            .connect_and_tls("127.0.0.1", port)
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("категории:"), "must summarize error categories: {msg}");
-        assert!(msg.contains("первая:") && msg.contains("последняя:"), "must include first & last attempt: {msg}");
-        dropper_task.abort();
-    }
-}
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 static DOWNLOAD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
@@ -1394,23 +1049,23 @@ impl NetClient {
             && cfg.use_doh
             && !ips.is_empty()
             && self.doh.is_system_distrusted();
-        if !skip_sys && (ips.is_empty() || (cfg.mode == NetMode::AutoAntiBlock && cfg.use_doh && ips.len() < 4)) {
-            if let Ok(sys_iter) = tokio::time::timeout(
+        if !skip_sys
+            && (ips.is_empty() || (cfg.mode == NetMode::AutoAntiBlock && cfg.use_doh && ips.len() < 4))
+            && let Ok(sys_iter) = tokio::time::timeout(
                 Duration::from_millis(900),
                 tokio::net::lookup_host((host, 443)),
             )
             .await
-                && let Ok(sys_addrs) = sys_iter
-            {
-                let raw: Vec<IpAddr> = sys_addrs.map(|addr| addr.ip()).collect();
-                let filtered = filter_system_ips(raw.clone());
-                if !raw.is_empty() && filtered.is_empty() && !raw.iter().copied().any(is_tunnelled_ip) {
-                    self.doh.distrust_system(Duration::from_secs(600));
-                }
-                for ip in filtered {
-                    if !ips.contains(&ip) {
-                        ips.push(ip);
-                    }
+            && let Ok(sys_addrs) = sys_iter
+        {
+            let raw: Vec<IpAddr> = sys_addrs.map(|addr| addr.ip()).collect();
+            let filtered = filter_system_ips(raw.clone());
+            if !raw.is_empty() && filtered.is_empty() && !raw.iter().copied().any(is_tunnelled_ip) {
+                self.doh.distrust_system(Duration::from_secs(600));
+            }
+            for ip in filtered {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
                 }
             }
         }
@@ -2053,6 +1708,7 @@ impl NetClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_chunked_relay(
         &self,
         host: &str,
@@ -3046,5 +2702,351 @@ async fn connect_via_upstream_proxy(
             )))
         }
         other => Err(anyhow!("Unsupported proxy scheme: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn redirect_secret_names_are_case_insensitive_and_decoded() {
+        let secret = Url::parse("https://example.com/?%41CCESS_TOKEN=fixture").unwrap();
+        let signed = Url::parse("https://example.com/?signature=cdn&expires=123").unwrap();
+        assert!(redirect_has_api_secret(&secret));
+        assert!(!redirect_has_api_secret(&signed));
+    }
+
+    #[test]
+    fn json_type_error_does_not_echo_response_value() {
+        let response = HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"\"fixture-secret\""),
+        };
+        let error = response.json::<u64>().unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture-secret"));
+    }
+
+    #[tokio::test]
+    async fn http_error_does_not_expose_signed_url_or_response_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = client.read(&mut request).await.unwrap();
+            client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\nfixture-secret").await.unwrap();
+        });
+        let config = NetConfig {
+            mode: NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        };
+        let client = NetClient::new(config);
+        let error = client
+            .get_json::<serde_json::Value>(
+                &format!("http://127.0.0.1:{port}/?signature=fixture-secret"),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("403"));
+        assert!(!format!("{error:#}").contains("fixture-secret"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_pool_evicts_least_recently_used_entry() {
+        async fn make_ready_sender() -> (http1::SendRequest<Full<Bytes>>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (_sock, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            (sender, srv)
+        }
+
+        let pool = ConnectionPool::new();
+        let now = Instant::now();
+        let k_old = PoolKey {
+            scheme: "https".into(),
+            host: "old.example".into(),
+            port: 443,
+        };
+        let k_mid = PoolKey {
+            scheme: "https".into(),
+            host: "mid.example".into(),
+            port: 443,
+        };
+        let k_new = PoolKey {
+            scheme: "https".into(),
+            host: "new.example".into(),
+            port: 443,
+        };
+
+        let (s1, h1) = make_ready_sender().await;
+        let (s2, h2) = make_ready_sender().await;
+        let (s3, h3) = make_ready_sender().await;
+
+        pool.put_at(k_old.clone(), s1, now - Duration::from_secs(20), 2);
+        pool.put_at(k_mid.clone(), s2, now - Duration::from_secs(5), 2);
+        // Inserting a 3rd connection into a pool of max_total=2 must evict `k_old`, keeping `k_mid` and `k_new`.
+        pool.put_at(k_new.clone(), s3, now, 2);
+
+        assert!(pool.take(&k_old).is_none(), "oldest connection must be evicted");
+        assert!(pool.take(&k_mid).is_some(), "newer connection must remain");
+        assert!(pool.take(&k_new).is_some(), "newest connection must remain");
+
+        let (s_stale, h4) = make_ready_sender().await;
+        let old_gen = pool.generation();
+        pool.clear();
+        pool.put(old_gen, k_new.clone(), s_stale);
+        assert!(
+            pool.take(&k_new).is_none(),
+            "stale connection from previous route generation must not re-enter pool"
+        );
+
+        h1.abort();
+        h2.abort();
+        h3.abort();
+        h4.abort();
+    }
+
+    #[test]
+    fn proxy_and_relay_url_validation_rejects_bad_inputs() {
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_proxy_url("https://proxy.example.com:8443").is_ok());
+        assert!(validate_proxy_url("127.0.0.1:1080").is_ok());
+
+        assert!(validate_proxy_url("").is_err());
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("socks5://127.0.0.1:0").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:notaport").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:8080/path").is_err());
+        assert!(validate_proxy_url("socks5://bad host:1080").is_err());
+
+        assert!(validate_api_relay_url("https://relay.example.com").is_ok());
+        assert!(validate_api_relay_url("http://relay.example.com").is_err());
+        assert!(validate_api_relay_url("https://user:pass@relay.example.com").is_err());
+        assert!(validate_api_relay_url("https://relay.example.com/?a=1").is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_mode_uses_socks5_and_http_connect_and_never_falls_back() {
+        // Target HTTP echo server
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = target.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        // 1. Local HTTP CONNECT proxy
+        let http_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_proxy_port = http_proxy.local_addr().unwrap().port();
+        let http_proxy_task = tokio::spawn(async move {
+            let (mut c, _) = http_proxy.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if c.read(&mut b).await.unwrap() == 0 {
+                    return;
+                }
+                req.push(b[0]);
+            }
+            let first = String::from_utf8_lossy(&req);
+            let target_addr = first.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+            let mut up = TcpStream::connect(target_addr).await.unwrap();
+            c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        });
+
+        let client_http = NetClient::new(NetConfig {
+            mode: NetMode::UpstreamProxy,
+            upstream_proxy: Some(format!("http://127.0.0.1:{http_proxy_port}")),
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        let resp = client_http
+            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
+            .await
+            .unwrap();
+        assert_eq!(resp.body.as_ref(), b"ok");
+        http_proxy_task.await.unwrap();
+
+        // 2. Local SOCKS5 proxy
+        let socks_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_proxy.local_addr().unwrap().port();
+        let socks_task = tokio::spawn(async move {
+            let (mut c, _) = socks_proxy.accept().await.unwrap();
+            let mut hdr = [0u8; 2];
+            c.read_exact(&mut hdr).await.unwrap();
+            let mut methods = vec![0u8; hdr[1] as usize];
+            c.read_exact(&mut methods).await.unwrap();
+            c.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 4];
+            c.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[3], 0x01); // IPv4 127.0.0.1
+            let mut ip = [0u8; 4];
+            c.read_exact(&mut ip).await.unwrap();
+            let mut port_b = [0u8; 2];
+            c.read_exact(&mut port_b).await.unwrap();
+            let dst = SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::from(ip)),
+                u16::from_be_bytes(port_b),
+            );
+            let mut up = TcpStream::connect(dst).await.unwrap();
+            c.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        });
+
+        let client_socks = NetClient::new(NetConfig {
+            mode: NetMode::UpstreamProxy,
+            upstream_proxy: Some(format!("socks5://127.0.0.1:{socks_port}")),
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        let resp2 = client_socks
+            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
+            .await
+            .unwrap();
+        assert_eq!(resp2.body.as_ref(), b"ok");
+        socks_task.await.unwrap();
+
+        // 3. UpstreamProxy with dead proxy must NEVER silently fall back to direct!
+        let dead_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let client_dead = NetClient::new(NetConfig {
+            mode: NetMode::UpstreamProxy,
+            upstream_proxy: Some(format!("http://127.0.0.1:{dead_port}")),
+            use_doh: false,
+            use_cf_edge_pool: false,
+            timeout_secs: 5,
+            ..Default::default()
+        });
+        let err = client_dead
+            .get_bytes(&format!("http://127.0.0.1:{target_port}/ping"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("proxy") || format!("{err:#}").contains("Proxy"),
+            "expected proxy error, got: {err:#}"
+        );
+
+        target_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_to_backup_proxy_when_direct_fails() {
+        // Direct target port is closed (refused), while local proxy redirects to working target.
+        let closed_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let working = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let working_port = working.local_addr().unwrap().port();
+        let working_task = tokio::spawn(async move {
+            let (mut s, _) = working.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfallback",
+                )
+                .await;
+        });
+
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let (mut c, _) = proxy.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if c.read(&mut b).await.unwrap() == 0 {
+                    return;
+                }
+                req.push(b[0]);
+            }
+            let mut up = TcpStream::connect(("127.0.0.1", working_port))
+                .await
+                .unwrap();
+            c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        });
+
+        let client = NetClient::new(NetConfig {
+            mode: NetMode::AutoAntiBlock,
+            upstream_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+            use_doh: false,
+            use_cf_edge_pool: false,
+            timeout_secs: 6,
+            ..Default::default()
+        });
+        let resp = client
+            .get_bytes(&format!("http://127.0.0.1:{closed_port}/test"), &[])
+            .await
+            .unwrap();
+        assert_eq!(resp.body.as_ref(), b"fallback");
+        assert_eq!(client.telemetry_snapshot().active_strategy, "Fallback Proxy");
+        proxy_task.await.unwrap();
+        working_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_tls_failure_summarizes_all_attempts_not_only_last() {
+        // Local listener that immediately closes (triggers TLS EOF / reset on every strategy).
+        let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dropper.local_addr().unwrap().port();
+        let dropper_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = dropper.accept().await else {
+                    break;
+                };
+                drop(s);
+            }
+        });
+
+        let client = NetClient::new(NetConfig {
+            mode: NetMode::AutoAntiBlock,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            timeout_secs: 6,
+            ..Default::default()
+        });
+        let err = client
+            .connect_and_tls("127.0.0.1", port)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("категории:"), "must summarize error categories: {msg}");
+        assert!(msg.contains("первая:") && msg.contains("последняя:"), "must include first & last attempt: {msg}");
+        dropper_task.abort();
     }
 }

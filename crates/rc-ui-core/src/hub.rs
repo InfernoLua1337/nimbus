@@ -327,7 +327,7 @@ pub struct CoreHub {
     pub pending_play_request: Option<(Track, Option<f64>, bool)>,
     pub pending_jam_track: Option<(u64, Result<Track, String>)>,
     jam_identified_user_id: Option<u64>,
-    cloud_sync: CloudSyncClient,
+    pub cloud_sync: CloudSyncClient,
     pub leaderboard: Vec<LeaderboardEntry>,
     pub leaderboard_period: LeaderboardPeriod,
     pub leaderboard_loading: bool,
@@ -3761,7 +3761,7 @@ impl CoreHub {
         let tid = track.id;
         let session = api.session_generation();
         self.rt.spawn(async move {
-            match api.get_related_tracks(tid, 10).await {
+            match api.get_smart_similar_tracks(&track, 5).await {
                 Ok(rel) if !rel.is_empty() => {
                     if api.session_generation() == session
                         && (jam_client_opt.is_some()

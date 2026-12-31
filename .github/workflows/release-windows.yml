@@ -1,4 +1,4 @@
-name: Release Windows (Signed Manifest + SignPath Ready)
+name: Release Windows (Signed Manifest)
 
 on:
   push:
@@ -45,18 +45,6 @@ jobs:
           Compress-Archive -Path dist/portable/* -DestinationPath dist/Nimbus-Portable.zip -Force
           $sums = Get-FileHash dist/Nimbus-Setup.exe, dist/Nimbus-Portable.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
           $sums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-
-      # Enable after SignPath Foundation approves the repository (see docs/CODE_SIGNING.md):
-      # - name: Sign Windows binaries via SignPath
-      #   uses: signpath/github-action-submit-signing-request@v1
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-      #     project-slug: 'nimbus'
-      #     signing-policy-slug: 'release-signing'
-      #     github-artifact-id: ...
-      #     wait-for-completion: true
-      #     output-artifact-directory: 'dist/signed'
 
       - name: Sign Ed25519 update manifest (latest.json)
         if: ${{ env.NIMBUS_UPDATE_PUBLIC_KEY != '' }}

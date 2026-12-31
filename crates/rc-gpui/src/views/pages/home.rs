@@ -441,12 +441,58 @@ pub fn render_home(
         WaveLanguage::Russian => "RU",
         WaveLanguage::English => "EN",
     };
-    let wave_status = format!(
-        "{} · {} · {}",
-        wf.character.label_ru(),
-        wf.mood.label_ru(),
-        lang_lbl
-    );
+    let wave_loader_t: f32 = if snap.wave_loading && anim_on {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+    } else {
+        0.0
+    };
+    const WAVE_PHRASE_PERIOD_S: f32 = 1.65;
+    let (wave_loading_phrase, wave_phrase_alpha, wave_phrase_y) = {
+        const PHRASES_RU: [&str; 6] = [
+            "Подбираем треки под твой вайб…",
+            "Слушаем лучшие варианты…",
+            "Сверяемся с текстом и звуком…",
+            "Отсеиваем мимо и ремиксы…",
+            "Ищем скрытые жемчужины…",
+            "Настраиваем идеальный поток…",
+        ];
+        const PHRASES_EN: [&str; 6] = [
+            "Matching tracks to your vibe…",
+            "Auditioning the best picks…",
+            "Checking sound and lyrics…",
+            "Filtering out misses and remixes…",
+            "Digging for hidden gems…",
+            "Tuning the perfect flow…",
+        ];
+        let cycle = wave_loader_t / WAVE_PHRASE_PERIOD_S;
+        let idx = (cycle.floor() as usize) % PHRASES_RU.len();
+        let p = cycle.fract();
+        let (alpha, y_off) = if !anim_on {
+            (1.0f32, 0.0f32)
+        } else if p < 0.22 {
+            let u = (p / 0.22).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - u).powi(3);
+            (e, (1.0 - e) * 7.0)
+        } else if p > 0.80 {
+            let u = ((p - 0.80) / 0.20).clamp(0.0, 1.0);
+            let e = u * u * u;
+            (1.0 - e, -e * 6.0)
+        } else {
+            (1.0, 0.0)
+        };
+        (loc(PHRASES_EN[idx], PHRASES_RU[idx]), alpha, y_off)
+    };
+    let wave_status = if snap.wave_loading {
+        wave_loading_phrase.to_string()
+    } else {
+        format!(
+            "{} · {} · {}",
+            wf.character.label_ru(),
+            wf.mood.label_ru(),
+            lang_lbl
+        )
+    };
 
     let active_filters_count = app.hub.blocklist.blocked_tags.len()
         + app.hub.blocklist.hidden_channels.len();
@@ -502,7 +548,7 @@ pub fn render_home(
     let (wl_dip, wl_flash) = crate::views::btn_press_envelope(wave_like_hkey, anim_on);
     let wave_skip_hkey = hover_key_str("home_wave_skip");
     let wave_skip_ht = hover_progress(wave_skip_hkey, 140.0, anim_on);
-    let (wk_dip, wk_flash) = crate::views::btn_press_envelope(wave_skip_hkey, anim_on);
+    let (_wk_dip, wk_flash) = crate::views::btn_press_envelope(wave_skip_hkey, anim_on);
 
     // Dead-center sculptural glass squircle Play/Pause button isolated on its own row
     let wave_play_slot = div()
@@ -741,53 +787,98 @@ pub fn render_home(
                     cx.notify();
                 })),
             )
-            .child(
+            .child({
+                let tr_more = cur_tr.clone();
+                let dislike_tid = cur_tr.id;
+                let more_hkey = hover_key_str("home_wave_more");
+                let more_ht = hover_progress(more_hkey, 130.0, anim_on);
+                let (_, m_flash) = crate::views::btn_press_envelope(more_hkey, anim_on);
                 div()
-                    .id("home_wave_skip")
-                    .h(px((35.0 + wk_dip * 2.2).clamp(30.0, 38.0)))
-                    .px(px(15.0 + wave_skip_ht * 1.5))
+                    .h(px(35.0))
                     .rounded(px(999.0))
-                    .bg(lerp_rgba(
-                        lerp_rgba(hero_pill_bg, hero_pill_hover, wave_skip_ht),
-                        rgba_u8(wave_acc[0], wave_acc[1], wave_acc[2], 70),
-                        wk_flash * 0.65,
-                    ))
+                    .bg(hero_pill_bg)
                     .border_1()
-                    .border_color(lerp_rgba(
-                        hero_pill_rim,
-                        rgba_u8(255, 255, 255, 140),
-                        wave_skip_ht * 0.65 + wk_flash * 0.35,
-                    ))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: rgba_u8(255, 255, 255, (wave_skip_ht * 22.0 + wk_flash * 34.0) as u8).into(),
-                        offset: gpui::point(px(0.0), px(2.0)),
-                        blur_radius: px(12.0 + wave_skip_ht * 6.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }])
+                    .border_color(hero_pill_rim)
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(lerp_rgba(hero_pill_muted, hero_pill_fg, wave_skip_ht.max(wk_flash)))
-                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-                        set_hover_state(wave_skip_hkey, *hovered);
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        crate::views::trigger_btn_press(wave_skip_hkey);
-                        if this.hub.jam_is_guest() {
-                            this.notify_guest_wave_blocked();
-                        } else {
-                            this.player_next_track();
-                            this.hub.push_toast(loc("Skipped - tuning Wave", "Пропущено - подстраиваем волну"));
-                        }
-                        cx.notify();
-                    }))
-                    .child(loc("Less like this", "Меньше такого")),
-            );
+                    // 👍 Больше такого
+                    .child(
+                        div()
+                            .id("home_wave_more")
+                            .h_full()
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(lerp_rgba(
+                                rgba_u8(0, 0, 0, 0),
+                                rgba_u8(wave_acc[0], wave_acc[1], wave_acc[2], 78),
+                                (more_ht * 0.65 + m_flash * 0.55).clamp(0.0, 1.0),
+                            ))
+                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                set_hover_state(more_hkey, *hovered);
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::views::trigger_btn_press(more_hkey);
+                                if this.hub.jam_is_guest() {
+                                    this.notify_guest_wave_blocked();
+                                } else {
+                                    let a = std::sync::Arc::clone(&this.audio);
+                                    this.hub.queue_similar_vibe(tr_more.clone(), a);
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg("icons/thumb_up.svg").size(px(14.5)).text_color(
+                                lerp_rgba(hero_pill_muted, hero_pill_fg, more_ht.max(m_flash)),
+                            )),
+                    )
+                    // Hairline divider inside dual capsule
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .bg(rgba_u8(255, 255, 255, 34)),
+                    )
+                    // 👎 Меньше такого (actually hides track + penalizes artist + skips!)
+                    .child(
+                        div()
+                            .id("home_wave_skip")
+                            .h_full()
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(lerp_rgba(
+                                rgba_u8(0, 0, 0, 0),
+                                rgba_u8(248, 92, 108, 72),
+                                (wave_skip_ht * 0.65 + wk_flash * 0.55).clamp(0.0, 1.0),
+                            ))
+                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                set_hover_state(wave_skip_hkey, *hovered);
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::views::trigger_btn_press(wave_skip_hkey);
+                                if this.hub.jam_is_guest() {
+                                    this.notify_guest_wave_blocked();
+                                } else {
+                                    this.audio.hide_wave_track(dislike_tid);
+                                    this.hub.push_toast(loc(
+                                        "Hidden - tuning Wave",
+                                        "Скрыто - подстраиваем волну",
+                                    ));
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg("icons/thumb_down.svg").size(px(14.5)).text_color(
+                                lerp_rgba(hero_pill_muted, hero_pill_fg, wave_skip_ht.max(wk_flash)),
+                            )),
+                    )
+            });
     }
 
     // Volumetric 2.5D/3D HLSL metaball lava-lamp shader rendered directly inside `quad_fragment`
@@ -878,28 +969,124 @@ pub fn render_home(
                                         .child(loc("My Wave", "Моя волна")),
                                 ),
                         )
-                        .child(
+                        .child(if snap.wave_loading {
+                            let fg_a = (232.0 * wave_phrase_alpha).round().clamp(0.0, 232.0) as u8;
+                            let sh_a = (92.0 * wave_phrase_alpha).round().clamp(0.0, 92.0) as u8;
+                            let mut eq_bars = div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(2.5))
+                                .h(px(16.0));
+                            for i in 0..5usize {
+                                let ph = wave_loader_t * 6.8 + i as f32 * 0.85;
+                                let h = if anim_on {
+                                    5.0 + ((ph.sin() * 0.5 + 0.5).powf(1.25)) * 11.0
+                                } else {
+                                    8.0 + (i % 2) as f32 * 4.0
+                                };
+                                let bar_a = (165.0 + ((ph.sin() * 0.5 + 0.5) * 80.0))
+                                    .round()
+                                    .clamp(0.0, 250.0) as u8;
+                                eq_bars = eq_bars.child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(h))
+                                        .rounded(px(99.0))
+                                        .bg(rgba_u8(255, 255, 255, bar_a)),
+                                );
+                            }
+                            let track_w = 152.0f32;
+                            let pill_w = 48.0f32;
+                            let travel = track_w - pill_w;
+                            let glide = if anim_on {
+                                (wave_loader_t * 2.15).sin() * 0.5 + 0.5
+                            } else {
+                                0.5
+                            };
+                            let pill_left = travel * glide;
                             div()
-                                .relative()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .absolute()
-                                        .top(px(1.0))
-                                        .left(px(0.0))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgba_u8(0, 0, 0, 88))
-                                        .child(wave_status.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(eq_bars)
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .top(px(wave_phrase_y))
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(1.0))
+                                                        .left(px(0.0))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgba_u8(0, 0, 0, sh_a))
+                                                        .child(wave_status.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgba_u8(248, 248, 250, fg_a))
+                                                        .child(wave_status),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .relative()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(hero_sub_fg)
-                                        .child(wave_status),
-                                ),
-                        ),
+                                        .w(px(track_w))
+                                        .h(px(2.5))
+                                        .rounded(px(99.0))
+                                        .bg(rgba_u8(255, 255, 255, 42))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(0.0))
+                                                .left(px(pill_left))
+                                                .w(px(pill_w))
+                                                .h(px(2.5))
+                                                .rounded(px(99.0))
+                                                .bg(rgba_u8(255, 255, 255, 212)),
+                                        ),
+                                )
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(1.0))
+                                                .left(px(0.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgba_u8(0, 0, 0, 88))
+                                                .child(wave_status.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(hero_sub_fg)
+                                                .child(wave_status),
+                                        ),
+                                )
+                        }),
                 )
                 .child(wave_play_slot)
                 .child(secondary_controls),
@@ -1190,17 +1377,6 @@ pub fn render_home(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(pal.text_primary)
                                 .child(loc("Up next in Wave", "Далее в волне")),
-                        )
-                        .child(
-                            div()
-                                .font_family("Golos Text")
-                                .text_xs()
-                                .text_color(pal.text_muted)
-                                .child(if snap.wave_loading {
-                                    loc("Updating…", "Обновляем…")
-                                } else {
-                                    ""
-                                }),
                         ),
                 )
                 .child(grid),
@@ -1397,7 +1573,30 @@ pub fn render_home(
             }
             grid = grid.child(row);
         }
-        body_inner = body_inner.child(grid);
+        let quick_header = if !app.hub.history.is_empty() {
+            loc("Recently played", "Недавние")
+        } else if !app.hub.likes.is_empty() {
+            loc("From your likes", "Из лайков")
+        } else {
+            loc("Quick picks", "Быстрый выбор")
+        };
+        body_inner = body_inner.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .pt(px(8.0))
+                .child(
+                    div()
+                        .font_family("Golos Text")
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text_primary)
+                        .child(quick_header),
+                )
+                .child(grid),
+        );
     }
 
     if let Some(ref err) = app.hub.home_error {

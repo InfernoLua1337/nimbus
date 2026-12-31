@@ -1674,6 +1674,8 @@ impl AudioEngine {
                         cache.insert(cur_tid, Some(lufs));
                     }
                     let st = self.api.storage();
+                    let net_for_intel = self.api.net();
+                    let buf_for_prof = active_buffer.clone();
                     self.rt.spawn_blocking(move || {
                         let _ = st.set_track_loudness(
                             cur_tid,
@@ -1682,6 +1684,25 @@ impl AudioEngine {
                                 true_peak_db: peak,
                             },
                         );
+                        if let Some(ref b) = buf_for_prof
+                            && let Some(prof) = compute_track_audio_profile(b, lufs, peak)
+                        {
+                            let _ = st.set_track_audio_profile(cur_tid, prof);
+                            if let Some(tok) = st.load_oauth_token()
+                                && let Some(base_url) = rc_core::api_base_url_from_ws_url(
+                                    &rc_core::default_jam_ws_url(),
+                                )
+                            {
+                                let client = rc_core::CloudSyncClient::new(net_for_intel);
+                                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                    rt.spawn(async move {
+                                        let _ = client
+                                            .submit_audio_profile(&base_url, &tok, cur_tid, prof)
+                                            .await;
+                                    });
+                                }
+                            }
+                        }
                     });
                 }
             }
@@ -2206,22 +2227,42 @@ impl AudioEngine {
         if self.is_jam_guest_locked() {
             return;
         }
-        let (artist_id, artist_name) = self
-            .meta
-            .read()
-            .queue_state
-            .current_track()
-            .filter(|t| t.id == track_id)
-            .map(|t| (t.user.id, Some(t.user.display_name().to_string())))
-            .unwrap_or((0, None));
-        let mut hidden: std::collections::HashSet<u64> = self
-            .api
-            .storage()
-            .get_json("wave_hidden_tracks")
-            .unwrap_or_default();
-        hidden.insert(track_id);
-        let _ = self.api.storage().set_json("wave_hidden_tracks", &hidden);
-        self.record_wave_artist_skip(artist_id, artist_name.as_deref(), 2);
+        let (artist_id, artist_name, active_mood) = {
+            let m = self.meta.read();
+            let (aid, aname) = m
+                .queue_state
+                .current_track()
+                .filter(|t| t.id == track_id)
+                .map(|t| (t.user.id, Some(t.user.display_name().to_string())))
+                .unwrap_or((0, None));
+            (aid, aname, m.wave_filter.mood)
+        };
+        if let Some(mood_tag) = rc_core::mood_storage_tag(active_mood) {
+            // Contextual feedback: disliking inside Sad/Calm keeps the track alive in other moods!
+            let st = self.api.storage();
+            let _ = st.record_track_mood_feedback(track_id, mood_tag, -2);
+            if let Some(tok) = st.load_oauth_token()
+                && let Some(base_url) =
+                    rc_core::api_base_url_from_ws_url(&rc_core::default_jam_ws_url())
+            {
+                let client = rc_core::CloudSyncClient::new(self.api.net());
+                let mt = mood_tag.to_string();
+                self.rt.spawn(async move {
+                    let _ = client
+                        .submit_mood_vote(&base_url, &tok, track_id, &mt, -1)
+                        .await;
+                });
+            }
+        } else {
+            let mut hidden: std::collections::HashSet<u64> = self
+                .api
+                .storage()
+                .get_json("wave_hidden_tracks")
+                .unwrap_or_default();
+            hidden.insert(track_id);
+            let _ = self.api.storage().set_json("wave_hidden_tracks", &hidden);
+            self.record_wave_artist_skip(artist_id, artist_name.as_deref(), 2);
+        }
         self.next_track();
     }
 
@@ -2231,7 +2272,9 @@ impl AudioEngine {
         }
         let (request, mut seen, filter) = {
             let mut m = self.meta.write();
-            if m.radio_loading {
+            // Always allow an explicit `initial` wave/mood switch to supersede an in-flight
+            // request or background append (never silently drop the user's new mood!).
+            if !initial && m.radio_loading {
                 return;
             }
             m.radio_loading = true;
@@ -2264,7 +2307,10 @@ impl AudioEngine {
                 .await;
             let (track, load_gen) = {
                 let mut m = engine.meta.write();
-                if m.wave_request != request || !m.personal_wave {
+                if m.wave_request != request || !m.personal_wave || m.wave_filter != filter {
+                    if m.wave_request == request {
+                        m.radio_loading = false;
+                    }
                     return;
                 }
                 if engine.api.session_generation() != session {
@@ -2294,15 +2340,15 @@ impl AudioEngine {
                         return;
                     }
                 };
-                // Remember delivered track IDs (capped ring of 250) so repeating waves stay fresh.
+                // Remember delivered track IDs (capped ring of 800) so repeating waves stay fresh.
                 let mut updated_seen = recent_seen;
                 for t in &tracks {
                     if !updated_seen.contains(&t.id) {
                         updated_seen.push(t.id);
                     }
                 }
-                if updated_seen.len() > 250 {
-                    let drop_n = updated_seen.len() - 250;
+                if updated_seen.len() > 800 {
+                    let drop_n = updated_seen.len() - 800;
                     updated_seen.drain(0..drop_n);
                 }
                 let _ = engine
@@ -2312,7 +2358,8 @@ impl AudioEngine {
                 let user_paused = !initial && m.state == PlayState::Paused;
                 let wave_label = Some("Моя волна".to_string());
                 if initial {
-                    m.queue_state.replace_all_with_source(tracks, 0, wave_label);
+                    m.queue_state
+                        .replace_all_linear_with_source(tracks, 0, wave_label);
                 } else {
                     if m.queue_state.len() > 150 {
                         let trim = m.queue_state.len() - 150;
@@ -2346,6 +2393,77 @@ impl AudioEngine {
             };
             engine.persist_session_now();
             engine.start_loading_track_for_gen(track, None, load_gen, None);
+        });
+    }
+
+    fn spawn_wave_background_append(self: &Arc<Self>, seed: u64) {
+        let (radio_gen, mut seen, filter) = {
+            let mut m = self.meta.write();
+            if m.radio_loading || !m.personal_wave {
+                return;
+            }
+            m.radio_loading = true;
+            let seen: std::collections::HashSet<u64> =
+                m.queue_state.tracks_slice().iter().map(|t| t.id).collect();
+            (m.radio_generation, seen, m.wave_filter)
+        };
+        let recent_seen: Vec<u64> = self
+            .api
+            .storage()
+            .get_json("wave_recent_seen")
+            .unwrap_or_default();
+        seen.extend(recent_seen.iter().copied());
+        let skip_penalties: std::collections::HashMap<u64, u32> = self
+            .api
+            .storage()
+            .get_json("wave_skipped_artists")
+            .unwrap_or_default();
+        let engine = self.clone();
+        let session = self.api.session_generation();
+        self.rt.spawn(async move {
+            let result = engine
+                .api
+                .get_personal_wave_with_filter(Some(seed), &seen, filter, &skip_penalties)
+                .await;
+            let mut m = engine.meta.write();
+            // Always release `radio_loading` if this background preload still matches the active wave
+            // (and never let track skipping kill an in-flight preload or leak `radio_loading = true`!).
+            if m.radio_generation != radio_gen || !m.personal_wave || m.wave_filter != filter {
+                return;
+            }
+            m.radio_loading = false;
+            if engine.api.session_generation() != session
+                || engine.jam_guest_locked.load(Ordering::Acquire)
+            {
+                return;
+            }
+            if let Ok(tracks) = result
+                && !tracks.is_empty()
+            {
+                let mut updated_seen = recent_seen;
+                for t in &tracks {
+                    if !updated_seen.contains(&t.id) {
+                        updated_seen.push(t.id);
+                    }
+                }
+                if updated_seen.len() > 800 {
+                    let drop_n = updated_seen.len() - 800;
+                    updated_seen.drain(0..drop_n);
+                }
+                let _ = engine
+                    .api
+                    .storage()
+                    .set_json("wave_recent_seen", &updated_seen);
+                if m.queue_state.len() > 150 {
+                    let trim = m.queue_state.len() - 150;
+                    m.queue_state.trim_front(trim);
+                }
+                m.queue_state
+                    .extend_end_with_source(tracks, Some("Моя волна".to_string()));
+                drop(m);
+                engine.persist_session_now();
+                engine.wake_ui();
+            }
         });
     }
 
@@ -3377,6 +3495,23 @@ impl AudioEngine {
             self.refill_wave(Some(seed), false);
             return;
         }
+        // Proactively append a fresh batch in the background when <= 8 tracks remain upcoming
+        // so the 6-card "Up next in Wave" shelf never runs dry.
+        let preload_seed = {
+            let m = self.meta.read();
+            let remaining = m
+                .queue_state
+                .len()
+                .saturating_sub(m.queue_state.current_index() + 1);
+            if m.personal_wave && !m.radio_loading && remaining <= 8 {
+                m.queue_state.current_track().map(|track| track.id)
+            } else {
+                None
+            }
+        };
+        if let Some(seed) = preload_seed {
+            self.spawn_wave_background_append(seed);
+        }
         let next = {
             let mut m = self.meta.write();
             if m.queue_state.is_empty() {
@@ -3486,8 +3621,14 @@ impl AudioEngine {
         }
         {
             let mut m = self.meta.write();
-            let next = !m.queue_state.shuffle;
-            m.queue_state.set_shuffle(next);
+            if m.personal_wave {
+                // In My Wave, shuffle ONLY upcoming tracks without dragging played history
+                // back into "Up Next" or putting the same artist back-to-back.
+                m.queue_state.shuffle_upcoming();
+            } else {
+                let next = !m.queue_state.shuffle;
+                m.queue_state.set_shuffle(next);
+            }
         }
         self.cancel_pending_prebuffer();
         if let Some((_, old_b, old_c)) = self.prebuffer.lock().take() {
@@ -3832,6 +3973,113 @@ fn stream_recovery_backoff(attempt: u8, is_transient: bool) -> Duration {
 
 /// Detects transient network, CDN, rate-limit, and chunk-stall errors that should trigger
 /// short-backoff retries (preserving position) rather than skipping or blacklisting a track.
+/// Computes a compact audio feature profile (`crest_factor`, `bass_ratio`,
+/// `spectral_centroid_hz`, `energy`) by sampling up to 12 evenly spaced 2048-sample windows.
+fn compute_track_audio_profile(
+    buffer: &crate::streamer::TrackAudioBuffer,
+    lufs: f32,
+    true_peak_db: f32,
+) -> Option<rc_core::TrackAudioProfile> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+
+    const WIN: usize = 2048;
+    let total = buffer.total_frames();
+    let sr = buffer.sample_rate.max(8_000) as f32;
+    if total < WIN * 2 {
+        return None;
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(WIN);
+    let mut scratch = vec![Complex::new(0.0f32, 0.0f32); WIN];
+
+    let max_windows = 12usize;
+    let step = ((total - WIN) / max_windows).max(WIN);
+    let mut win_count = 0usize;
+    let mut rms_sum = 0.0f32;
+    let mut max_abs = 0.0f32;
+    let mut bass_ratio_sum = 0.0f32;
+    let mut centroid_sum = 0.0f32;
+
+    let mut start = WIN / 2;
+    while start + WIN <= total && win_count < max_windows {
+        if !buffer.has_frame(start) || !buffer.has_frame(start + WIN - 1) {
+            start += step;
+            continue;
+        }
+        let mut sq = 0.0f32;
+        let mut valid = true;
+        for i in 0..WIN {
+            let Some((l, r)) = buffer.read_frame(start + i) else {
+                valid = false;
+                break;
+            };
+            let mono = 0.5 * (l + r);
+            if mono.abs() > max_abs {
+                max_abs = mono.abs();
+            }
+            sq += mono * mono;
+            let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (WIN as f32)).cos());
+            scratch[i] = Complex::new(mono * hann, 0.0);
+        }
+        if !valid {
+            start += step;
+            continue;
+        }
+        let rms = (sq / WIN as f32).sqrt();
+        if rms < 0.005 {
+            start += step;
+            continue;
+        }
+        rms_sum += rms;
+        fft.process(&mut scratch);
+
+        let nyq_bins = WIN / 2;
+        let bin_hz = sr / WIN as f32;
+        let mut total_mag = 0.0f32;
+        let mut bass_mag = 0.0f32;
+        let mut weighted_hz = 0.0f32;
+        for (k, c) in scratch.iter().take(nyq_bins).enumerate().skip(1) {
+            let hz = k as f32 * bin_hz;
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
+            total_mag += mag;
+            weighted_hz += hz * mag;
+            if hz <= 160.0 {
+                bass_mag += mag;
+            }
+        }
+        if total_mag > 1e-6 {
+            bass_ratio_sum += (bass_mag / total_mag).clamp(0.0, 1.0);
+            centroid_sum += (weighted_hz / total_mag).clamp(50.0, 16_000.0);
+            win_count += 1;
+        }
+        start += step;
+    }
+
+    if win_count == 0 {
+        return None;
+    }
+    let avg_rms = (rms_sum / win_count as f32).max(1e-5);
+    let crest_factor = (20.0 * (max_abs.max(avg_rms) / avg_rms).log10()).clamp(0.0, 40.0);
+    let bass_ratio = (bass_ratio_sum / win_count as f32).clamp(0.0, 1.0);
+    let centroid = (centroid_sum / win_count as f32).clamp(50.0, 16_000.0);
+    // Composite energy combines loudness (-22..-6 LUFS), compression (low crest), and brightness.
+    let lufs_norm = ((lufs + 22.0) / 16.0).clamp(0.0, 1.0);
+    let dyn_norm = (1.0 - (crest_factor - 6.0) / 14.0).clamp(0.0, 1.0);
+    let energy = (0.55 * lufs_norm + 0.25 * dyn_norm + 0.20 * bass_ratio).clamp(0.0, 1.0);
+
+    let mut p = rc_core::TrackAudioProfile {
+        integrated_lufs: lufs,
+        true_peak_db,
+        crest_factor,
+        bass_ratio,
+        spectral_centroid_hz: centroid,
+        energy,
+    };
+    p.sanitize();
+    Some(p)
+}
+
 fn is_transient_stream_error(err: &str) -> bool {
     let low = err.to_lowercase();
     if crate::queue::is_permanent_unavailable_error(&low) {
@@ -3895,6 +4143,50 @@ fn pick_output_device(desired_name: Option<&str>) -> Option<(cpal::Device, bool)
     }
     host.default_output_device().map(|d| (d, false))
 }
+
+/// Registers the calling CPAL audio callback thread with Windows MMCSS (`"Pro Audio"`)
+/// once per thread so wireless USB/Bluetooth headsets (e.g. Logitech G435) are not starved
+/// by UI/background scheduling spikes.
+#[cfg(target_os = "windows")]
+#[inline]
+fn ensure_pro_audio_thread_priority() {
+    thread_local! {
+        static MMCSS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    MMCSS_REGISTERED.with(|flag| {
+        if !flag.get() {
+            flag.set(true);
+            #[link(name = "avrt")]
+            unsafe extern "system" {
+                fn AvSetMmThreadCharacteristicsW(
+                    task_name: *const u16,
+                    task_index: *mut u32,
+                ) -> isize;
+            }
+            // "Pro Audio\0" UTF-16
+            const TASK: [u16; 10] = [
+                b'P' as u16,
+                b'r' as u16,
+                b'o' as u16,
+                b' ' as u16,
+                b'A' as u16,
+                b'u' as u16,
+                b'd' as u16,
+                b'i' as u16,
+                b'o' as u16,
+                0,
+            ];
+            let mut task_idx: u32 = 0;
+            unsafe {
+                let _ = AvSetMmThreadCharacteristicsW(TASK.as_ptr(), &mut task_idx);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+fn ensure_pro_audio_thread_priority() {}
 
 /// Real-time CPAL output supervisor with automatic device hot-swap recovery (Bluetooth / USB DAC switch).
 fn spawn_cpal_output_thread(
@@ -3994,6 +4286,7 @@ fn spawn_cpal_output_thread(
                 let mut mixed_micros = 0u64;
                 let mut smoothed_latency_us = 0.0_f64;
                 let render = move |data: &mut [f32], hw_latency_us: u64| {
+                    ensure_pro_audio_thread_priority();
                     callback_heartbeat.fetch_add(1, Ordering::Relaxed);
                     // Lock-free hot path: try_lock only when updating buffer pointer or DSP config!
                     let stamped = atomics_cb.playhead_frames_bits.load(Ordering::Acquire);
@@ -4499,8 +4792,9 @@ fn spawn_cpal_output_thread(
                 let format = supported.sample_format();
                 let mut cfg: cpal::StreamConfig = supported.into();
                 if fixed_buffer {
-                    // Give WASAPI additional headroom during short desktop scheduling stalls.
-                    cfg.buffer_size = cpal::BufferSize::Fixed(out_sr * 45 / 1000);
+                    // 80 ms aligned to 10 ms WASAPI periods prevents crackle/underrun on
+                    // wireless USB/Bluetooth headsets (e.g. Logitech G435) during scheduling spikes.
+                    cfg.buffer_size = cpal::BufferSize::Fixed(out_sr * 80 / 1000);
                 }
                 let stream_res = match format {
                     cpal::SampleFormat::F32 => {

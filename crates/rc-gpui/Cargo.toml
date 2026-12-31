@@ -25,6 +25,7 @@ raw-window-handle.workspace = true
 gpui_platform_windows.workspace = true
 gpui_renderer_d3d11 = "=0.3.0"
 windows-sys.workspace = true
+windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { workspace = true, features = ["wayland"] }

@@ -1,6 +1,6 @@
 # Code Signing & Signed Updates (Nimbus)
 
-В Nimbus уже реализованы два независимых уровня доверия:
+В Nimbus предусмотрены два уровня доверия (сейчас активно работает первый):
 
 ## 1. Подписанные автообновления (Ed25519 + SHA-256)
 
@@ -29,24 +29,6 @@ cargo run --release -p rc-core --bin release-sign -- sign `
 
 ---
 
-## 2. Бесплатная подпись Windows `.exe` (SignPath Foundation)
+## 2. Подпись Windows `.exe` (Authenticode)
 
-Чтобы Windows SmartScreen не показывал предупреждение «Неизвестный издатель», open-source проекты могут получить бесплатный сертификат через [SignPath Foundation](https://signpath.org/).
-
-### Что нужно сделать вручную
-1. Зарегистрироваться на `https://signpath.io/` и подать заявку в **SignPath Foundation** для репозитория `https://github.com/NimbusMusic/nimbus` (GPL-3.0-only, публичный репо, активные релизы).
-2. Добавить в `README.md` раздел **Code signing policy** (обязательное требование SignPath):
-   ```markdown
-   ## Code signing policy
-
-   Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-   - Committers and reviewers: [NimbusMusic](https://github.com/NimbusMusic)
-   - Approvers: [NimbusMusic](https://github.com/NimbusMusic)
-
-   Windows builds (installer and portable) are built and submitted for signing from GitHub Actions. Every signing request is approved manually.
-   ```
-3. После одобрения заявки создать в SignPath проект, Signing Policy (`release-signing`), Artifact Configuration и добавить в GitHub Secrets:
-   - `SIGNPATH_API_TOKEN`
-   - `SIGNPATH_ORGANIZATION_ID`
-4. Раскомментировать шаг `SignPath submit-signing-request` в `.github/workflows/release-windows.yml`.
+Authenticode-подпись Windows-бинарников пока не настроена, поэтому при первом запуске Windows SmartScreen может показывать предупреждение «Неизвестный издатель». Для проверки целостности сборок используйте `SHA256SUMS.txt` и Ed25519-подпись манифеста `latest.json` (см. раздел выше).

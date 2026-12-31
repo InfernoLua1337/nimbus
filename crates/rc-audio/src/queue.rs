@@ -186,6 +186,78 @@ impl QueueState {
         *self = next;
     }
 
+    /// Replaces the entire queue in strict linear order (`shuffle = false`), used by My Wave
+    /// so a playlist's prior shuffle flag never scrambles MMR-ranked recommendations.
+    pub fn replace_all_linear_with_source(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        source: Option<String>,
+    ) {
+        let mut next = Self::new(tracks, start_index, false);
+        if let Some(ref src) = source {
+            for e in &mut next.entries {
+                e.source = Some(src.clone());
+            }
+            next.default_source = Some(src.clone());
+            next.rebuild_arc();
+        }
+        *self = next;
+    }
+
+    /// Shuffles ONLY the upcoming tracks strictly after `current_index`, preserving playback
+    /// history behind the cursor, explicit `priority_next` entries right after current, and
+    /// avoiding back-to-back tracks by the same artist.
+    pub fn shuffle_upcoming(&mut self) {
+        self.shuffle_upcoming_with_seed(next_shuffle_seed());
+    }
+
+    pub fn shuffle_upcoming_with_seed(&mut self, seed: u64) {
+        let start = (self.current_index + 1).min(self.entries.len());
+        if self.entries.len().saturating_sub(start) <= 1 {
+            return;
+        }
+        // Keep explicit "Play Next" entries pinned right after the current track.
+        let mut rest_start = start;
+        let prio_ids: Vec<u64> = self.priority_next.iter().copied().collect();
+        for pid in prio_ids {
+            if let Some(pos) = self.entries[rest_start..]
+                .iter()
+                .position(|e| e.entry_id == pid)
+            {
+                let abs_pos = rest_start + pos;
+                if abs_pos != rest_start {
+                    let item = self.entries.remove(abs_pos);
+                    self.entries.insert(rest_start, item);
+                }
+                rest_start += 1;
+            }
+        }
+        if self.entries.len().saturating_sub(rest_start) > 1 {
+            fisher_yates_shuffle(&mut self.entries[rest_start..], seed);
+            // Anti-adjacent-artist pass so two tracks by the same artist don't sit back-to-back.
+            for i in rest_start..self.entries.len() {
+                let prev_artist = i
+                    .checked_sub(1)
+                    .and_then(|p| self.entries.get(p))
+                    .map(|e| e.track.user.display_name().to_lowercase());
+                let cur_artist = self.entries[i].track.user.display_name().to_lowercase();
+                if prev_artist.as_deref() == Some(cur_artist.as_str()) && !cur_artist.is_empty() {
+                    if let Some(swap_rel) = self.entries[(i + 1)..]
+                        .iter()
+                        .position(|e| e.track.user.display_name().to_lowercase() != cur_artist)
+                    {
+                        self.entries.swap(i, i + 1 + swap_rel);
+                    }
+                }
+            }
+        }
+        self.shuffle = false;
+        self.original_order = None;
+        self.shuffle_played_entries.clear();
+        self.rebuild_arc();
+    }
+
     /// Replaces only the upcoming tracks after `current_index` without disturbing the current track.
     pub fn replace_upcoming(&mut self, upcoming: Vec<Track>) {
         if self.entries.is_empty() {
@@ -1144,5 +1216,58 @@ mod tests {
             }),
             RecoveryAction::PreservePositionAndStop { .. }
         ));
+    }
+
+    #[test]
+    fn wave_linear_replace_and_shuffle_upcoming_preserve_history_and_spread_artists() {
+        let mk = |id: u64, artist: &str| Track {
+            id,
+            title: format!("Track {id}"),
+            user: rc_core::UserProfile {
+                id,
+                username: artist.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut q = QueueState::new(vec![mk(1, "A"), mk(2, "B"), mk(3, "C")], 0, true);
+        assert!(q.shuffle);
+
+        let wave = vec![
+            mk(10, "A"),
+            mk(11, "B"),
+            mk(12, "C"),
+            mk(13, "A"),
+            mk(14, "D"),
+            mk(15, "A"),
+            mk(16, "E"),
+            mk(17, "F"),
+        ];
+        q.replace_all_linear_with_source(wave.clone(), 0, Some("Моя волна".to_string()));
+        assert!(!q.shuffle, "My Wave must never inherit stale shuffle flag");
+        let got_ids: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(got_ids, vec![10, 11, 12, 13, 14, 15, 16, 17]);
+
+        // Advance to index 2 (played: 10, 11; current: 12), add a priority-next track 99.
+        let _ = q.jump_to(2);
+        q.enqueue_next(mk(99, "Prio"));
+        q.shuffle_upcoming_with_seed(42);
+
+        let after: Vec<u64> = q.tracks_slice().iter().map(|t| t.id).collect();
+        assert_eq!(&after[..=2], &[10, 11, 12], "history and current must remain untouched");
+        assert_eq!(after[3], 99, "priority_next must stay pinned immediately after current");
+        assert_eq!(q.current_index(), 2);
+        assert!(!q.shuffle);
+
+        // No adjacent duplicate artists in the shuffled tail.
+        let tail = &q.tracks_slice()[4..];
+        for pair in tail.windows(2) {
+            assert_ne!(
+                pair[0].user.display_name().to_lowercase(),
+                pair[1].user.display_name().to_lowercase(),
+                "shuffle_upcoming should avoid back-to-back tracks by the same artist"
+            );
+        }
     }
 }

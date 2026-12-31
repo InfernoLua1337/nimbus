@@ -13,14 +13,20 @@ const SECRET_JSON_PREFIX: &[u8] = b"Nimbus.DPAPI\0";
 const LEGACY_SECRET_JSON_PREFIX: &[u8] = b"Rustsound.DPAPI\0";
 const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-/// Quick toggle presets for anti-garbage filtering (all off by default).
+/// Quick toggle presets for anti-garbage filtering across search, feed, and library.
 pub const PRESET_BLOCK_TAGS: &[&str] = &[
     "sped up",
-    "type beat",
-    "8d",
+    "speed up",
+    "slowed",
+    "reverb",
+    "bass boosted",
+    "bass boost",
     "remix",
     "nightcore",
-    "bass boosted",
+    "8d",
+    "type beat",
+    "mashup",
+    "tiktok",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +178,92 @@ impl FileOperationReport {
 pub struct TrackLoudness {
     pub integrated_lufs: f32,
     pub true_peak_db: f32,
+}
+
+/// Compact local audio feature vector computed once per played track via `rustfft` + RMS.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrackAudioProfile {
+    pub integrated_lufs: f32,
+    pub true_peak_db: f32,
+    /// Peak-to-RMS dynamics in dB (higher = dynamic/soft, lower = loud/compressed).
+    pub crest_factor: f32,
+    /// Share of low-end energy (< 160 Hz) in `0.0..=1.0`.
+    pub bass_ratio: f32,
+    /// Average spectral brightness in Hz.
+    pub spectral_centroid_hz: f32,
+    /// Composite energy score in `0.0..=1.0`.
+    pub energy: f32,
+}
+
+impl TrackAudioProfile {
+    pub fn sanitize(&mut self) {
+        let f = |v: f32, def: f32, lo: f32, hi: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+        self.integrated_lufs = f(self.integrated_lufs, -14.0, -60.0, 6.0);
+        self.true_peak_db = f(self.true_peak_db, -1.0, -60.0, 6.0);
+        self.crest_factor = f(self.crest_factor, 10.0, 0.0, 40.0);
+        self.bass_ratio = f(self.bass_ratio, 0.35, 0.0, 1.0);
+        self.spectral_centroid_hz = f(self.spectral_centroid_hz, 1600.0, 50.0, 16000.0);
+        self.energy = f(self.energy, 0.5, 0.0, 1.0);
+    }
+}
+
+/// Zero-shot CLAP mood similarity scores in `-1.0..=1.0` computed from track audio (no slang rules).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct MoodScores {
+    #[serde(default)]
+    pub sad: f32,
+    #[serde(default)]
+    pub calm: f32,
+    #[serde(default)]
+    pub happy: f32,
+    #[serde(default)]
+    pub energetic: f32,
+    #[serde(default)]
+    pub aggressive: f32,
+}
+
+impl MoodScores {
+    pub fn score_for(&self, mood_tag: &str) -> f32 {
+        match mood_tag {
+            "sad" => self.sad,
+            "calm" => self.calm,
+            "happy" => self.happy,
+            "energetic" => self.energetic,
+            "aggressive" => self.aggressive,
+            _ => 0.0,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        let f = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        self.sad = f(self.sad);
+        self.calm = f(self.calm);
+        self.happy = f(self.happy);
+        self.energetic = f(self.energetic);
+        self.aggressive = f(self.aggressive);
+    }
+}
+
+/// Locally cached INT8-quantized CLAP track embedding (~512 bytes) + mood scores (TinyML style).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedTrackEmbedding {
+    pub model: String,
+    pub mood_scores: MoodScores,
+    pub qvec: Vec<i8>,
+    pub updated_at: i64,
+}
+
+pub fn mood_storage_tag(mood: crate::WaveMood) -> Option<&'static str> {
+    match mood {
+        crate::WaveMood::Any => None,
+        crate::WaveMood::Energetic => Some("energetic"),
+        crate::WaveMood::Aggressive => Some("aggressive"),
+        crate::WaveMood::Happy => Some("happy"),
+        crate::WaveMood::Calm => Some("calm"),
+        crate::WaveMood::Sad => Some("sad"),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -387,8 +479,36 @@ impl Storage {
                 tag TEXT PRIMARY KEY,
                 added_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS track_embeddings (
+                track_id INTEGER PRIMARY KEY,
+                model TEXT NOT NULL,
+                mood_json TEXT NOT NULL,
+                qvec BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
+
+        // Automatically invalidate local embedding cache when mood calibration/fusion version bumps
+        // so pre-E5 / uncalibrated scores never poison My Wave after an upgrade.
+        const EMB_CACHE_VER: &str = "clap-e5-v3";
+        let cur_emb_ver: Option<String> = conn
+            .query_row(
+                "SELECT val FROM kv WHERE key = 'emb_cache_version'",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        if cur_emb_ver.as_deref() != Some(EMB_CACHE_VER) {
+            let _ = conn.execute("DELETE FROM track_embeddings", []);
+            let _ = conn.execute(
+                "INSERT INTO kv (key, val) VALUES ('emb_cache_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                params![EMB_CACHE_VER.as_bytes()],
+            );
+        }
 
         // Track schema format version and create a safety snapshot before upgrading an existing DB.
         let existing_ver: Option<u32> = conn
@@ -980,6 +1100,187 @@ impl Storage {
             return Ok(());
         }
         self.set_json(&format!("loudness_v1_{track_id}"), &loudness)
+    }
+
+    pub fn get_track_audio_profile(&self, track_id: u64) -> Option<TrackAudioProfile> {
+        if track_id == 0 {
+            return None;
+        }
+        let mut p: TrackAudioProfile = self.get_json(&format!("audio_profile_v1_{track_id}"))?;
+        p.sanitize();
+        Some(p)
+    }
+
+    pub fn set_track_audio_profile(&self, track_id: u64, mut profile: TrackAudioProfile) -> Result<()> {
+        if track_id == 0 {
+            return Ok(());
+        }
+        profile.sanitize();
+        self.set_json(&format!("audio_profile_v1_{track_id}"), &profile)
+    }
+
+    pub fn upsert_track_embedding(
+        &self,
+        track_id: u64,
+        model: &str,
+        mut mood_scores: MoodScores,
+        qvec: &[i8],
+    ) -> Result<()> {
+        if track_id == 0 || qvec.len() < 64 || qvec.len() > 1024 {
+            return Ok(());
+        }
+        mood_scores.sanitize();
+        let mood_json = serde_json::to_string(&mood_scores)?;
+        let raw: Vec<u8> = qvec.iter().map(|&b| b as u8).collect();
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO track_embeddings (track_id, model, mood_json, qvec, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+               model = excluded.model,
+               mood_json = excluded.mood_json,
+               qvec = excluded.qvec,
+               updated_at = excluded.updated_at",
+            params![track_id as i64, model, mood_json, raw, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track_embeddings_batch(
+        &self,
+        ids: &[u64],
+    ) -> std::collections::HashMap<u64, CachedTrackEmbedding> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let capped: Vec<u64> = ids.iter().copied().filter(|&id| id != 0).take(150).collect();
+        if capped.is_empty() {
+            return out;
+        }
+        let placeholders = vec!["?"; capped.len()].join(",");
+        let sql = format!(
+            "SELECT track_id, model, mood_json, qvec, updated_at
+             FROM track_embeddings WHERE track_id IN ({placeholders})"
+        );
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return out;
+        };
+        let params_iter = rusqlite::params_from_iter(capped.iter().map(|&id| id as i64));
+        let Ok(rows) = stmt.query_map(params_iter, |row| {
+            let tid: i64 = row.get(0)?;
+            let model: String = row.get(1)?;
+            let mood_json: String = row.get(2)?;
+            let raw: Vec<u8> = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
+            Ok((tid as u64, model, mood_json, raw, updated_at))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            let (tid, model, mood_json, raw, updated_at) = row;
+            if raw.len() < 64 {
+                continue;
+            }
+            let mut mood_scores: MoodScores =
+                serde_json::from_str(&mood_json).unwrap_or_default();
+            mood_scores.sanitize();
+            let qvec: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+            out.insert(
+                tid,
+                CachedTrackEmbedding {
+                    model,
+                    mood_scores,
+                    qvec,
+                    updated_at,
+                },
+            );
+        }
+        out
+    }
+
+    /// Returns up to `limit` locally cached CLAP+E5 track embeddings (for instant offline mood pools).
+    pub fn get_local_embeddings_all(&self, limit: usize) -> Vec<(u64, CachedTrackEmbedding)> {
+        let mut out = Vec::new();
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT track_id, model, mood_json, qvec, updated_at
+             FROM track_embeddings
+             ORDER BY updated_at DESC
+             LIMIT ?",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([cap], |row| {
+            let tid: i64 = row.get(0)?;
+            let model: String = row.get(1)?;
+            let mood_json: String = row.get(2)?;
+            let raw: Vec<u8> = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
+            Ok((tid as u64, model, mood_json, raw, updated_at))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            let (tid, model, mood_json, raw, updated_at) = row;
+            if raw.len() < 64 {
+                continue;
+            }
+            let mut mood_scores: MoodScores =
+                serde_json::from_str(&mood_json).unwrap_or_default();
+            mood_scores.sanitize();
+            let qvec: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+            out.push((
+                tid,
+                CachedTrackEmbedding {
+                    model,
+                    mood_scores,
+                    qvec,
+                    updated_at,
+                },
+            ));
+        }
+        out
+    }
+
+    /// Records contextual mood feedback (`(track_id, mood) -> delta`), clamped to `-10..=+10`.
+    pub fn record_track_mood_feedback(
+        &self,
+        track_id: u64,
+        mood_tag: &str,
+        delta: i32,
+    ) -> Result<()> {
+        if track_id == 0 || mood_tag.is_empty() {
+            return Ok(());
+        }
+        let key = format!("mood_fb_v1_{mood_tag}");
+        let mut map: std::collections::HashMap<u64, i32> = self.get_json(&key).unwrap_or_default();
+        let cur = map.get(&track_id).copied().unwrap_or(0);
+        let next = (cur + delta).clamp(-10, 10);
+        if next == 0 {
+            map.remove(&track_id);
+        } else {
+            map.insert(track_id, next);
+        }
+        if map.len() > 2000 {
+            // Drop neutral/smallest-magnitude entries first to stay bounded.
+            let mut entries: Vec<(u64, i32)> = map.into_iter().collect();
+            entries.sort_by_key(|&(_, v)| -v.abs());
+            entries.truncate(1500);
+            map = entries.into_iter().collect();
+        }
+        self.set_json(&key, &map)
+    }
+
+    pub fn load_mood_feedback_map(&self, mood_tag: &str) -> std::collections::HashMap<u64, i32> {
+        if mood_tag.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        self.get_json(&format!("mood_fb_v1_{mood_tag}"))
+            .unwrap_or_default()
     }
 
     pub fn get_offline_track_path(&self, track_id: u64) -> Option<PathBuf> {

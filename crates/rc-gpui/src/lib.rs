@@ -11,6 +11,7 @@ mod smooth_scroll;
 mod text_input;
 mod theme;
 mod views;
+mod wallpaper;
 
 use crate::app::NimbusGpuiApp;
 use crate::images::GpuiImageStore;

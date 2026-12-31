@@ -549,13 +549,16 @@ impl WaveMood {
                 "ambient", "lofi", "lo-fi", "chill", "chillwave", "study", "sleep", "jazz",
                 "acoustic", "piano", "instrumental", "downtempo", "soft", "dream", "calm",
                 "focus", "meditation", "soul", "cloud", "ethereal", "relax", "спокойн", "чилл",
-                "чиллаут", "ночь", "атмосфер", "мягк",
+                "чиллаут", "ночь", "атмосфер", "мягк", "эмбиент", "пианино", "акустик", "лофи",
+                "нежно", "тихо",
             ],
             Self::Sad => &[
-                "sad", "melanchol", "emo", "slow", "doomer", "dark", "depress", "lonely", "rain",
-                "night", "blues", "ballad", "post-punk", "postpunk", "cry", "heartbreak", "slowed",
-                "reverb", "miss", "pain", "broken", "tears", "грустн", "тоск", "депресс", "боль",
-                "одинок", "меланхол", "постпанк", "эмо", "дождь",
+                "sad", "melanchol", "emo", "doomer", "depress", "lonely", "rain", "blues",
+                "ballad", "post-punk", "postpunk", "heartbreak", "slow ballad", "slow song",
+                "broken", "tears", "alone", "miss you", "hurt", "pain", "cry", "грустн",
+                "тоск", "депресс", "боль", "одинок", "меланхол", "постпанк", "эмо", "дождь",
+                "печал", "пусто", "скуча", "расставан", "слез", "слёз", "прости", "лирик",
+                "грустил", "тяжело", "уходи",
             ],
         }
     }
@@ -570,11 +573,14 @@ impl WaveMood {
             Self::Calm => &[
                 "rage", "hardstyle", "gabber", "hardcore", "metal", "deathcore", "dubstep",
                 "riddim", "tearout", "mosh", "aggressive", "screamo", "phonk", "drill", "rave",
-                "агресс", "мясо", "слэм", "жёстк", "жестк",
+                "gym", "workout", "агресс", "мясо", "слэм", "жёстк", "жестк", "дрилл", "рейдж",
+                "фонк",
             ],
             Self::Sad => &[
                 "party", "happy", "summer", "disco", "tropical", "rave", "gym", "workout",
-                "hardstyle", "jumpstyle", "весел", "весё", "туса", "праздник",
+                "hardstyle", "jumpstyle", "rage", "drill", "phonk", "metal", "deathcore",
+                "hardcore", "aggressive", "mosh", "весел", "весё", "туса", "праздник", "дрилл",
+                "рейдж", "фонк", "агресс", "мясо", "слэм",
             ],
             Self::Happy => &[
                 "depress", "doomer", "sad", "cry", "deathcore", "black metal", "funeral",

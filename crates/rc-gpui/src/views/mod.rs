@@ -2270,6 +2270,9 @@ pub fn borderless_track_tile(
     let q_hov = Arc::clone(&queue);
     let q_ctx = Arc::clone(&queue);
     let q_like = Arc::clone(&queue);
+    let q_next = Arc::clone(&queue);
+    let q_end = Arc::clone(&queue);
+    let q_hide = Arc::clone(&queue);
     let artist_id = track.user.id;
     let transp = rgba_u8(0, 0, 0, 0);
     let play_fg = if pal.is_light {
@@ -2461,6 +2464,99 @@ pub fn borderless_track_tile(
                                 .items_center()
                                 .justify_center()
                                 .child(icon_svg("icons/play.svg").size(px(14.0)).text_color(play_fg)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .px(px(3.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(rgba_u8(12, 12, 16, 178))
+                                .border_1()
+                                .border_color(rgba_u8(255, 255, 255, 38))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    icon_btn(
+                                        (id_prefix, idx * 4 + 1),
+                                        "icons/next.svg",
+                                        22.0,
+                                        11.0,
+                                        rgba_u8(245, 245, 245, 255),
+                                        transp,
+                                        rgba_u8(255, 255, 255, 38),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(tr) = q_next
+                                            .get(idx)
+                                            .filter(|t| t.id == track_id)
+                                            .or_else(|| q_next.iter().find(|t| t.id == track_id))
+                                        {
+                                            this.player_enqueue_next(tr.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    icon_btn(
+                                        (id_prefix, idx * 4 + 100_000),
+                                        "icons/queue.svg",
+                                        22.0,
+                                        11.0,
+                                        rgba_u8(245, 245, 245, 255),
+                                        transp,
+                                        rgba_u8(255, 255, 255, 38),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(tr) = q_end
+                                            .get(idx)
+                                            .filter(|t| t.id == track_id)
+                                            .or_else(|| q_end.iter().find(|t| t.id == track_id))
+                                        {
+                                            this.player_enqueue_end(tr.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .children((artist_id != 0).then(|| {
+                                    icon_btn(
+                                        (id_prefix, idx * 4 + 200_000),
+                                        "icons/close.svg",
+                                        22.0,
+                                        10.5,
+                                        rgba_u8(248, 130, 140, 255),
+                                        transp,
+                                        rgba_u8(248, 92, 108, 60),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(tr) = q_hide
+                                            .get(idx)
+                                            .filter(|t| t.id == track_id)
+                                            .or_else(|| q_hide.iter().find(|t| t.id == track_id))
+                                        {
+                                            let uname = tr.user.display_name().to_string();
+                                            this.hub.hide_channel(artist_id, &uname);
+                                            this.hub.push_toast_with_kind(
+                                                rc_ui_core::hub::ToastKind::Info,
+                                                format!(
+                                                    "{}: {uname}",
+                                                    loc("Channel hidden", "Канал скрыт")
+                                                ),
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                })),
                         )
                         .into_any_element(),
                 )

@@ -355,6 +355,17 @@ fn extract_inbox_event(raw: &str) -> Option<rc_core::ipc::IpcLinkEvent> {
         Some((r, q)) => (r.trim_end_matches('/').to_ascii_lowercase(), Some(q)),
         None => (rest.to_ascii_lowercase(), None),
     };
+    if route == "theme" || route.starts_with("theme/") {
+        let candidate = if let Some(q) = rest_after_route {
+            q.split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "code").map(|(_, v)| v))
+                .map(percent_decode)?
+        } else {
+            rest.split_once('/')?.1.to_string()
+        };
+        return rc_core::ipc::normalize_theme_code(&candidate)
+            .map(rc_core::ipc::IpcLinkEvent::ThemeImport);
+    }
     if route == "jam" || route.starts_with("jam/") {
         let candidate = if let Some(q) = rest_after_route {
             q.split('&')
@@ -387,6 +398,7 @@ fn queue_inbox_events(events: &[rc_core::ipc::IpcLinkEvent]) {
                 rc_core::ipc::queue_soundcloud_url(url)
             }
             rc_core::ipc::IpcLinkEvent::JamJoin(code) => rc_core::ipc::queue_jam_code(code),
+            rc_core::ipc::IpcLinkEvent::ThemeImport(code) => rc_core::ipc::queue_theme_code(code),
         };
         if res.is_err() {
             show_startup_error("Не удалось передать ссылку в Nimbus.");

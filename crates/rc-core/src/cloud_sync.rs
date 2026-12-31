@@ -13,6 +13,17 @@ use std::time::Duration;
 use crate::stats::SyncPlayRecord;
 use crate::storage::{ContentBlocklist, Storage};
 
+/// Computes lowercase SHA-256 hex digest using the already-bundled `ring` crate.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Maximum records sent per `/api/v1/plays/sync` batch (matches server limit).
 pub const SYNC_BATCH_SIZE: usize = 200;
 
@@ -126,6 +137,191 @@ pub struct UserNimbusStatus {
     pub track_title: Option<String>,
     #[serde(default)]
     pub track_artist: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedThemePublishResponse {
+    pub code: String,
+    #[serde(default)]
+    pub deduplicated: bool,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedThemePayload {
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub schema_version: u32,
+    pub theme_json: String,
+    #[serde(default)]
+    pub wallpaper_asset_id: Option<String>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedThemeAsset {
+    pub asset_id: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PublishThemeBody<'a> {
+    name: &'a str,
+    theme_json: &'a str,
+    schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallpaper_asset_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrowdAudioProfile {
+    pub integrated_lufs: f32,
+    pub crest_factor: f32,
+    pub bass_ratio: f32,
+    pub spectral_centroid_hz: f32,
+    pub energy: f32,
+    #[serde(default)]
+    pub samples: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CrowdMoodVotes {
+    #[serde(default)]
+    pub sad: i64,
+    #[serde(default)]
+    pub calm: i64,
+    #[serde(default)]
+    pub happy: i64,
+    #[serde(default)]
+    pub energetic: i64,
+    #[serde(default)]
+    pub aggressive: i64,
+}
+
+impl CrowdMoodVotes {
+    pub fn score_for(&self, mood_tag: &str) -> i64 {
+        match mood_tag {
+            "sad" => self.sad,
+            "calm" => self.calm,
+            "happy" => self.happy,
+            "energetic" => self.energetic,
+            "aggressive" => self.aggressive,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodPoolItem {
+    pub track_id: u64,
+    pub mood_scores: crate::storage::MoodScores,
+    #[serde(default)]
+    pub emb_model: String,
+    #[serde(default)]
+    pub emb_dim: u16,
+    #[serde(default)]
+    pub emb_i8_b64: Option<String>,
+}
+
+impl MoodPoolItem {
+    pub fn decode_embedding_i8(&self) -> Option<Vec<i8>> {
+        let b64 = self.emb_i8_b64.as_deref()?;
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        if raw.len() < 64 || (self.emb_dim > 0 && raw.len() != usize::from(self.emb_dim)) {
+            return None;
+        }
+        Some(raw.into_iter().map(|b| b as i8).collect())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MoodPoolReply {
+    #[serde(default)]
+    items: Vec<MoodPoolItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CrowdTrackIntel {
+    #[serde(default)]
+    pub profile: Option<CrowdAudioProfile>,
+    #[serde(default)]
+    pub moods: CrowdMoodVotes,
+    #[serde(default)]
+    pub mood_scores: Option<crate::storage::MoodScores>,
+    #[serde(default)]
+    pub emb_model: Option<String>,
+    #[serde(default)]
+    pub emb_dim: Option<u16>,
+    #[serde(default)]
+    pub emb_i8_b64: Option<String>,
+}
+
+impl CrowdTrackIntel {
+    pub fn decode_embedding_i8(&self) -> Option<Vec<i8>> {
+        use base64::Engine as _;
+        let dim = self.emb_dim? as usize;
+        let b64 = self.emb_i8_b64.as_deref()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()?;
+        if bytes.len() != dim || !(64..=1024).contains(&dim) {
+            return None;
+        }
+        Some(bytes.into_iter().map(|b| b as i8).collect())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingJobRequest {
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub permalink_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RequestEmbeddingsPayload<'a> {
+    tracks: &'a [EmbeddingJobRequest],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RequestEmbeddingsReply {
+    #[serde(default)]
+    queued: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SubmitAudioProfileBody {
+    track_id: u64,
+    lufs: f32,
+    crest_factor: f32,
+    bass_ratio: f32,
+    spectral_centroid_hz: f32,
+    energy: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SubmitMoodVoteBody<'a> {
+    track_id: u64,
+    mood: &'a str,
+    delta: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BatchIntelBody<'a> {
+    track_ids: &'a [u64],
+    include_embeddings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,5 +699,288 @@ impl CloudSyncClient {
             bail!("user presence returned HTTP {}", resp.status.as_u16());
         }
         resp.json().context("invalid user presence JSON")
+    }
+
+    /// Publishes a sanitized theme JSON to Nimbus Server and returns its short `THM-XXXXXX` key.
+    pub async fn publish_theme(
+        &self,
+        base_url: &str,
+        sc_oauth_token: &str,
+        name: &str,
+        theme_json: &str,
+        schema_version: u32,
+        wallpaper_asset_id: Option<&str>,
+    ) -> Result<SharedThemePublishResponse> {
+        let body = serde_json::to_vec(&PublishThemeBody {
+            name,
+            theme_json,
+            schema_version,
+            wallpaper_asset_id,
+        })?;
+        let resp = self
+            .authed_request(Method::POST, base_url, "/api/v1/themes", sc_oauth_token, Some(body))
+            .await?;
+        if !resp.status.is_success() {
+            bail!("publish theme failed: HTTP {}", resp.status.as_u16());
+        }
+        resp.json().context("invalid publish theme JSON")
+    }
+
+    /// Fetches a shared theme by its short `THM-XXXXXX` key.
+    pub async fn fetch_shared_theme(
+        &self,
+        base_url: &str,
+        code: &str,
+    ) -> Result<SharedThemePayload> {
+        let encoded = url::form_urlencoded::byte_serialize(code.trim().as_bytes()).collect::<String>();
+        let url = format!("{base_url}/api/v1/themes/{encoded}");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(12),
+            self.net.get_bytes(&url, &[("Accept", "application/json")]),
+        )
+        .await
+        .context("theme fetch timed out")?
+        .context("theme fetch failed")?;
+        if !resp.status.is_success() {
+            bail!("theme lookup returned HTTP {}", resp.status.as_u16());
+        }
+        resp.json().context("invalid shared theme JSON")
+    }
+
+    /// Uploads a wallpaper MP4 or image (<= 25 MiB) to Nimbus Server (deduplicated by SHA-256).
+    pub async fn upload_theme_asset(
+        &self,
+        base_url: &str,
+        sc_oauth_token: &str,
+        raw_bytes: Vec<u8>,
+    ) -> Result<UploadedThemeAsset> {
+        const MAX_BYTES: usize = 25 * 1024 * 1024;
+        if raw_bytes.is_empty() || raw_bytes.len() > MAX_BYTES {
+            bail!("wallpaper file must be <= 25 MiB");
+        }
+        let token = self.ensure_session_token(base_url, sc_oauth_token).await?;
+        let auth_hdr = format!("Bearer {token}");
+        let url = format!("{base_url}/api/v1/themes/assets");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.net.request(
+                Method::POST,
+                &url,
+                &[
+                    ("Authorization", auth_hdr.as_str()),
+                    ("Content-Type", "application/octet-stream"),
+                    ("Accept", "application/json"),
+                ],
+                Some(Bytes::from(raw_bytes)),
+            ),
+        )
+        .await
+        .context("asset upload timed out")?
+        .context("asset upload failed")?;
+        if !resp.status.is_success() {
+            bail!("asset upload failed: HTTP {}", resp.status.as_u16());
+        }
+        resp.json().context("invalid asset upload JSON")
+    }
+
+    /// Downloads a hosted wallpaper asset into `dest_path` atomically (<= 25 MiB).
+    pub async fn download_theme_asset_to_file(
+        &self,
+        base_url: &str,
+        asset_id: &str,
+        dest_path: &std::path::Path,
+    ) -> Result<u64> {
+        let id_clean = asset_id.trim().to_ascii_lowercase();
+        if id_clean.len() != 64 || !id_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid asset id");
+        }
+        let url = format!("{base_url}/api/v1/themes/assets/{id_clean}");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.net.get_bytes(&url, &[]),
+        )
+        .await
+        .context("asset download timed out")?
+        .context("asset download failed")?;
+        if !resp.status.is_success() {
+            bail!("asset download returned HTTP {}", resp.status.as_u16());
+        }
+        const MAX_BYTES: usize = 25 * 1024 * 1024;
+        if resp.body.len() > MAX_BYTES {
+            bail!("downloaded asset exceeds 25 MiB limit");
+        }
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = dest_path.with_extension("part");
+        tokio::fs::write(&tmp, &resp.body).await?;
+        if let Err(e) = tokio::fs::rename(&tmp, dest_path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        Ok(resp.body.len() as u64)
+    }
+
+    /// Uploads a locally computed audio feature vector to Nimbus Server crowd DB.
+    pub async fn submit_audio_profile(
+        &self,
+        base_url: &str,
+        sc_oauth_token: &str,
+        track_id: u64,
+        profile: crate::storage::TrackAudioProfile,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&SubmitAudioProfileBody {
+            track_id,
+            lufs: profile.integrated_lufs,
+            crest_factor: profile.crest_factor,
+            bass_ratio: profile.bass_ratio,
+            spectral_centroid_hz: profile.spectral_centroid_hz,
+            energy: profile.energy,
+        })?;
+        let resp = self
+            .authed_request(
+                Method::POST,
+                base_url,
+                "/api/v1/intel/audio-profile",
+                sc_oauth_token,
+                Some(body),
+            )
+            .await?;
+        if !resp.status.is_success() {
+            bail!("audio profile submit failed: HTTP {}", resp.status.as_u16());
+        }
+        Ok(())
+    }
+
+    /// Submits a contextual mood vote (`+1` like/complete, `-1` dislike/early skip in mood).
+    pub async fn submit_mood_vote(
+        &self,
+        base_url: &str,
+        sc_oauth_token: &str,
+        track_id: u64,
+        mood_tag: &str,
+        delta: i32,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&SubmitMoodVoteBody {
+            track_id,
+            mood: mood_tag,
+            delta: delta.clamp(-2, 2),
+        })?;
+        let resp = self
+            .authed_request(
+                Method::POST,
+                base_url,
+                "/api/v1/intel/mood-vote",
+                sc_oauth_token,
+                Some(body),
+            )
+            .await?;
+        if !resp.status.is_success() {
+            bail!("mood vote submit failed: HTTP {}", resp.status.as_u16());
+        }
+        Ok(())
+    }
+
+    /// Fetches crowd-aggregated audio profiles, mood votes, zero-shot CLAP mood scores,
+    /// and optionally INT8 quantized track embeddings for up to 100 tracks in one call.
+    pub async fn batch_fetch_track_intel(
+        &self,
+        base_url: &str,
+        track_ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, CrowdTrackIntel>> {
+        self.batch_fetch_track_intel_opts(base_url, track_ids, true).await
+    }
+
+    pub async fn batch_fetch_track_intel_opts(
+        &self,
+        base_url: &str,
+        track_ids: &[u64],
+        include_embeddings: bool,
+    ) -> Result<std::collections::HashMap<u64, CrowdTrackIntel>> {
+        if track_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let capped: Vec<u64> = track_ids.iter().copied().filter(|&id| id != 0).take(100).collect();
+        let body = serde_json::to_vec(&BatchIntelBody {
+            track_ids: &capped,
+            include_embeddings,
+        })?;
+        let url = format!("{base_url}/api/v1/intel/batch-lookup");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.net.request(
+                Method::POST,
+                &url,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Accept", "application/json"),
+                ],
+                Some(Bytes::from(body)),
+            ),
+        )
+        .await
+        .context("intel lookup timed out")?
+        .context("intel lookup failed")?;
+        if !resp.status.is_success() {
+            bail!("intel lookup returned HTTP {}", resp.status.as_u16());
+        }
+        let raw: std::collections::HashMap<String, CrowdTrackIntel> =
+            resp.json().context("invalid intel lookup JSON")?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+            .collect())
+    }
+
+    /// Enqueues tracks missing CLAP embeddings so the external Python worker indexes them asynchronously.
+    pub async fn request_track_embeddings(
+        &self,
+        base_url: &str,
+        sc_oauth_token: &str,
+        tracks: &[EmbeddingJobRequest],
+    ) -> Result<usize> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let capped = &tracks[..tracks.len().min(30)];
+        let body = serde_json::to_vec(&RequestEmbeddingsPayload { tracks: capped })?;
+        let resp = self
+            .authed_request(
+                Method::POST,
+                base_url,
+                "/api/v1/intel/embeddings/request",
+                sc_oauth_token,
+                Some(body),
+            )
+            .await?;
+        if !resp.status.is_success() {
+            bail!("embedding request failed: HTTP {}", resp.status.as_u16());
+        }
+        let parsed: RequestEmbeddingsReply = resp.json().unwrap_or(RequestEmbeddingsReply { queued: 0 });
+        Ok(parsed.queued)
+    }
+
+    /// Fetches a randomized pool of verified high-dim (CLAP+E5) tracks matching `mood`
+    /// so mood waves start immediately with verified tracks instead of unindexed `/related` guesses.
+    pub async fn fetch_verified_mood_pool(
+        &self,
+        base_url: &str,
+        mood: &str,
+        limit: usize,
+    ) -> Result<Vec<MoodPoolItem>> {
+        let cap = limit.clamp(1, 200);
+        let url = format!("{base_url}/api/v1/intel/embeddings/by-mood?mood={mood}&limit={cap}");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.net.request(Method::GET, &url, &[("Accept", "application/json")], None),
+        )
+        .await
+        .context("mood pool request timed out")?
+        .context("mood pool request failed")?;
+        if !resp.status.is_success() {
+            bail!("mood pool returned HTTP {}", resp.status.as_u16());
+        }
+        let parsed: MoodPoolReply = resp.json().context("invalid mood pool JSON")?;
+        Ok(parsed.items)
     }
 }

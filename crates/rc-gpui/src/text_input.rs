@@ -24,6 +24,7 @@ pub enum ActiveTextField {
     WaveBlockTag,
     JamCode,
     JamServerUrl,
+    ThemeKeyInput,
 }
 
 /// Cursor and selection state for a single text input buffer.
@@ -103,7 +104,7 @@ impl TextInputState {
 /// Per-field bank of [`TextInputState`] values for every [`ActiveTextField`].
 #[derive(Debug, Clone, Default)]
 pub struct TextEditBank {
-    states: [TextInputState; 15],
+    states: [TextInputState; 16],
 }
 
 impl TextEditBank {
@@ -134,6 +135,7 @@ impl TextEditBank {
             ActiveTextField::WaveBlockTag => Some(12),
             ActiveTextField::JamCode => Some(13),
             ActiveTextField::JamServerUrl => Some(14),
+            ActiveTextField::ThemeKeyInput => Some(15),
         }
     }
 

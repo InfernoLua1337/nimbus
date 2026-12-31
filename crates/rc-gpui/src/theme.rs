@@ -217,7 +217,7 @@ pub fn backdrop_appearance(
     }
 }
 
-/// Strictly 2 themes: `Legacy` (SoundCloud Dark/Light) and `New` (`New Dark` graphite / `New Light` pearl).
+/// Strictly canonical presets: `Legacy` (SoundCloud Dark/Light) and `Dark` / `Light` (plus optional Custom colors).
 /// Computes the unified adaptive surface palette from pure neutral graphite/pearl (`R == G == B`)
 /// softly tinted by the current `animated_accent` (and strictly 0% chromatic tint when settled on
 /// `CoverColorClass::MonochromeLight` / `MonochromeDark`).
@@ -228,7 +228,11 @@ pub fn palette_from_theme(
     transparent_window: bool,
     safe_mode: bool,
 ) -> GpuiPalette {
-    let is_light = theme.classic_variant == ClassicVariant::Light;
+    let is_light = if theme.studio.use_custom_colors && theme.mode == UiMode::CustomGlassStudio {
+        theme.studio.is_light_base
+    } else {
+        theme.classic_variant == ClassicVariant::Light
+    };
     let is_legacy = theme.mode == UiMode::SoundCloudClassic;
     let heart_red = rgba_u8(255, 55, 95, 255); // Apple Music #FF375F
     let sc_orange = rgba_u8(255, 85, 0, 255);
@@ -303,7 +307,90 @@ pub fn palette_from_theme(
         };
     }
 
-    // Nimbus `New` theme: pure neutral graphite / pearl + unified adaptive tint from `animated_accent`
+    // Custom user-defined theme palette (activated via theme editor or imported share key).
+    if theme.studio.use_custom_colors {
+        let s = &theme.studio;
+        let mix_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let mix_rgb = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+            [mix_u8(a[0], b[0], t), mix_u8(a[1], b[1], t), mix_u8(a[2], b[2], t)]
+        };
+        let base_acc = [s.accent_color[0], s.accent_color[1], s.accent_color[2]];
+        let acc_rgb = if s.dynamic_album_accent {
+            if let Some(dyn_c) = dynamic_accent {
+                mix_rgb(base_acc, [dyn_c[0], dyn_c[1], dyn_c[2]], 0.55)
+            } else {
+                base_acc
+            }
+        } else {
+            base_acc
+        };
+        let bg_rgb = [s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]];
+        let card_rgb = [s.card_tint[0], s.card_tint[1], s.card_tint[2]];
+        let hover_target = [255, 255, 255];
+        let card_hov_rgb = mix_rgb(card_rgb, hover_target, if is_light { 0.35 } else { 0.08 });
+        let glass_rgb = mix_rgb(bg_rgb, card_rgb, 0.72);
+        let glass_elev_rgb = mix_rgb(card_rgb, if is_light { [255, 255, 255] } else { acc_rgb }, if is_light { 0.25 } else { 0.14 });
+        let surf_base = if is_light { [24, 24, 28] } else { [245, 245, 250] };
+        let border_base = if is_light { [18, 18, 24] } else { [255, 255, 255] };
+        let p_op = s.panel_opacity.clamp(0.18, 1.0);
+        let b_op = s.border_opacity.clamp(0.02, 0.55);
+        let card_r = s.card_rounding.clamp(4.0, 28.0);
+        let btn_r = s.button_rounding.clamp(4.0, 24.0);
+        let allow_transp =
+            transparent_window && !safe_mode && s.dwm_backdrop != DwmBackdrop::Solid;
+        let has_wp = s.wallpaper.kind != rc_ui_core::theme::WallpaperKind::Default;
+        let bg_a = if has_wp {
+            0
+        } else if allow_transp {
+            (218.0 * p_op).clamp(160.0, 240.0).round() as u8
+        } else {
+            255
+        };
+        let glass_a = (210.0 * p_op).clamp(96.0, 242.0).round() as u8;
+        let card_a = (182.0 * p_op).clamp(72.0, 232.0).round() as u8;
+        let border_a = (255.0 * b_op).clamp(12.0, 140.0).round() as u8;
+        let rim_a = (border_a as f32 * 1.4).clamp(16.0, 160.0).round() as u8;
+        let text_pri = [s.text_primary[0], s.text_primary[1], s.text_primary[2]];
+        let text_sec = [s.text_secondary[0], s.text_secondary[1], s.text_secondary[2]];
+        let text_mut = mix_rgb(text_sec, bg_rgb, 0.30);
+
+        return GpuiPalette {
+            is_light,
+            is_legacy: false,
+            bg: rgba_u8(bg_rgb[0], bg_rgb[1], bg_rgb[2], bg_a),
+            topbar_bg: rgba_u8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 0),
+            player_bg: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], glass_a.max(180)),
+            glass: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], glass_a),
+            glass_elevated: rgba_u8(glass_elev_rgb[0], glass_elev_rgb[1], glass_elev_rgb[2], (glass_a as u16 + 24).min(246) as u8),
+            glass_rim: rgba_u8(border_base[0], border_base[1], border_base[2], rim_a),
+            card: rgba_u8(card_rgb[0], card_rgb[1], card_rgb[2], card_a),
+            card_hover: rgba_u8(card_hov_rgb[0], card_hov_rgb[1], card_hov_rgb[2], (card_a as u16 + 34).min(238) as u8),
+            surface: rgba_u8(surf_base[0], surf_base[1], surf_base[2], if is_light { 22 } else { 32 }),
+            surface_hover: rgba_u8(surf_base[0], surf_base[1], surf_base[2], if is_light { 38 } else { 52 }),
+            border: rgba_u8(border_base[0], border_base[1], border_base[2], border_a),
+            text_primary: rgba_u8(text_pri[0], text_pri[1], text_pri[2], 255),
+            text_secondary: rgba_u8(text_sec[0], text_sec[1], text_sec[2], 255),
+            text_muted: rgba_u8(text_mut[0], text_mut[1], text_mut[2], 255),
+            accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
+            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 54),
+            accent_rgb: acc_rgb,
+            accent_fg: contrast_fg(acc_rgb),
+            pill_active_bg: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
+            pill_active_fg: contrast_fg(acc_rgb),
+            heart_red,
+            ok_green: if is_light { rgba_u8(22, 163, 108, 255) } else { ok_green },
+            warn_amber: if is_light { rgba_u8(202, 138, 4, 255) } else { warn_amber },
+            err_red: if is_light { rgba_u8(225, 29, 72, 255) } else { err_red },
+            card_rounding: card_r,
+            btn_rounding: btn_r,
+        };
+    }
+
+    // Nimbus `Dark` / `Light` theme: pure neutral graphite / pearl + unified adaptive tint from `animated_accent`
     let acc_rgb = dynamic_accent
         .map(|c| [c[0], c[1], c[2]])
         .unwrap_or_else(|| {

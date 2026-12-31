@@ -1529,15 +1529,18 @@ pub fn render_artist(
                                 pal.text_muted
                             };
                             let dot_ring = rgba_u8(74, 222, 128, if pal.is_light { 42 } else { 52 });
+                            let acc = pal.accent_rgb;
                             let shell_bg = if pal.is_light {
-                                rgba_u8(255, 255, 255, 168)
+                                let c = rc_ui_core::theme::adaptive_tint_rgb(245, acc, 0.22, None);
+                                rgba_u8(c[0], c[1], c[2], 188)
                             } else {
-                                rgba_u8(14, 15, 20, 118)
+                                let c = rc_ui_core::theme::adaptive_tint_rgb(26, acc, 0.34, None);
+                                rgba_u8(c[0], c[1], c[2], 152)
                             };
                             let shell_rim = if pal.is_light {
-                                rgba_u8(15, 23, 42, 22)
+                                rgba_u8(acc[0], acc[1], acc[2], 78)
                             } else {
-                                rgba_u8(255, 255, 255, 28)
+                                rgba_u8(acc[0], acc[1], acc[2], 96)
                             };
                             let has_second_line = playing_title.is_some();
                             let mut card = div()

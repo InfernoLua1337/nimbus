@@ -1895,7 +1895,11 @@ pub fn render_settings(
                 ));
         }
 
-        inner = inner.child(main_group).child(effects_group);
+        let customization_group = render_customization_section(app, pal, anim_on, cx);
+        inner = inner
+            .child(main_group)
+            .child(customization_group)
+            .child(effects_group);
     }
 
     // 2. Full Equalizer (Pro-Q 4 Visual Curve + Classic Sliders)
@@ -4118,4 +4122,658 @@ fn open_allowed_link(url: &str) {
             );
         }
     }
+}
+
+/// Customization & live wallpaper editor + server/offline theme key export/import.
+fn render_customization_section(
+    app: &mut NimbusGpuiApp,
+    pal: &GpuiPalette,
+    anim_on: bool,
+    cx: &mut Context<NimbusGpuiApp>,
+) -> AnyElement {
+    use rc_ui_core::theme::{BackdropPreset, FontPreset, WallpaperKind};
+
+    let act_bg = pal.pill_active_bg;
+    let act_fg = pal.pill_active_fg;
+    let custom_on = app.theme.studio.use_custom_colors;
+    let wp_kind = app.theme.studio.wallpaper.kind;
+    let wp_preset = app.theme.studio.wallpaper.shader_preset;
+    let cur_scrim = app.theme.studio.wallpaper.scrim_opacity;
+    let cur_opacity = app.theme.studio.panel_opacity;
+    let cur_round = app.theme.studio.card_rounding;
+    let cur_font = app.theme.studio.font_preset;
+    let cur_accent = app.theme.studio.accent_color;
+    let dyn_acc = app.theme.studio.dynamic_album_accent;
+    let pause_unfoc = app.theme.studio.wallpaper.pause_unfocused;
+    let wp_err = app.wallpaper_player.last_error().map(str::to_string);
+    let busy = app.theme_busy.load(std::sync::atomic::Ordering::Acquire);
+    let last_key = app.theme_last_exported_key.clone();
+
+    let mut card = studio_group_card(
+        loc("Customization & Live Wallpapers", "Кастомизация и живые обои"),
+        Some(loc(
+            "Colors, MP4/image backgrounds, glass tuning, and shareable THM keys",
+            "Цвета, фон MP4/картинка, стекло и обмен по ключу THM-...",
+        )),
+        pal,
+    );
+
+    // 1. Enable custom theme mode toggle
+    card = card.child(setting_row(
+        loc("Custom theme", "Своя тема"),
+        Some(loc(
+            "Overrides default Dark/Light colors and wallpaper",
+            "Переопределяет стандартные цвета Dark/Light и фон",
+        )),
+        toggle_switch("set_custom_theme_on", "set_custom_theme_on", custom_on, pal, anim_on, cx)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = !this.theme.studio.use_custom_colors;
+                this.theme.studio.use_custom_colors = next;
+                if next {
+                    this.theme.mode = UiMode::CustomGlassStudio;
+                    this.theme.studio.is_light_base =
+                        this.theme.classic_variant == ClassicVariant::Light;
+                }
+                this.save_theme();
+                cx.notify();
+            }))
+            .into_any_element(),
+        pal,
+        false,
+    ));
+
+    // 2. Accent color swatches + dynamic album accent
+    let swatches: &[(u8, u8, u8, &str)] = &[
+        (245, 245, 245, "White"),
+        (78, 152, 255, "Blue"),
+        (52, 211, 153, "Emerald"),
+        (255, 102, 74, "Coral"),
+        (167, 139, 250, "Violet"),
+        (251, 191, 36, "Amber"),
+        (244, 114, 182, "Rose"),
+        (34, 211, 238, "Cyan"),
+    ];
+    let mut swatch_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+    for (idx, &(r, g, b, _name)) in swatches.iter().enumerate() {
+        let sel = custom_on
+            && cur_accent[0] == r
+            && cur_accent[1] == g
+            && cur_accent[2] == b;
+        swatch_row = swatch_row.child(
+            div()
+                .id(("cust_acc", idx))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(999.0))
+                .bg(rgba_u8(r, g, b, 255))
+                .border_2()
+                .border_color(if sel { pal.text_primary } else { pal.border })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.theme.mode = UiMode::CustomGlassStudio;
+                    this.theme.studio.use_custom_colors = true;
+                    this.theme.studio.is_light_base =
+                        this.theme.classic_variant == ClassicVariant::Light;
+                    this.theme.studio.accent_color = [r, g, b, 255];
+                    this.save_theme();
+                    cx.notify();
+                })),
+        );
+    }
+    card = card.child(setting_row(
+        loc("Accent color", "Акцентный цвет"),
+        None::<&str>,
+        swatch_row.into_any_element(),
+        pal,
+        true,
+    ));
+
+    card = card.child(setting_row(
+        loc("Mix with cover color", "Смешивать с цветом обложки"),
+        Some(loc("Blends accent smoothly with the active track cover", "Плавно подмешивает цвет обложки к вашему акценту")),
+        toggle_switch("set_cust_dyn_acc", "set_cust_dyn_acc", dyn_acc, pal, anim_on, cx)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.theme.studio.dynamic_album_accent = !this.theme.studio.dynamic_album_accent;
+                this.save_theme();
+                cx.notify();
+            }))
+            .into_any_element(),
+        pal,
+        true,
+    ));
+
+    // 3. Background source: Default / Shader / File (MP4 or image)
+    let mut wp_src_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+    for (idx, (lbl, active)) in [
+        (loc("Default", "Обычный"), wp_kind == WallpaperKind::Default),
+        (loc("Shader", "Шейдер"), wp_kind == WallpaperKind::ShaderPreset),
+        (loc("File (MP4 / Image)", "Файл (MP4 / Фото)"), matches!(wp_kind, WallpaperKind::Image | WallpaperKind::VideoMp4)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        wp_src_row = wp_src_row.child(
+            action_pill(
+                ("cust_wp_src", idx),
+                lbl,
+                if active { act_bg } else { pal.surface },
+                if active { act_fg } else { pal.text_primary },
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match idx {
+                    0 => {
+                        this.theme.studio.wallpaper.kind = WallpaperKind::Default;
+                        this.wallpaper_player.clear();
+                        this.save_theme();
+                    }
+                    1 => {
+                        this.theme.mode = UiMode::CustomGlassStudio;
+                        this.theme.studio.use_custom_colors = true;
+                        this.theme.studio.is_light_base =
+                            this.theme.classic_variant == ClassicVariant::Light;
+                        this.theme.studio.wallpaper.kind = WallpaperKind::ShaderPreset;
+                        this.save_theme();
+                    }
+                    _ => {
+                        this.pick_local_wallpaper();
+                    }
+                }
+                cx.notify();
+            })),
+        );
+    }
+    let wp_desc = match wp_kind {
+        WallpaperKind::VideoMp4 => Some(loc(
+            "MP4 live wallpaper cached locally (auto-pauses in tray & games)",
+            "Живые MP4-обои сохранены локально (автопауза в трее и играх)",
+        )),
+        WallpaperKind::Image => Some(loc(
+            "Image/GIF wallpaper cached locally",
+            "Картинка/GIF сохранены локально",
+        )),
+        _ => None,
+    };
+    card = card.child(setting_row(
+        loc("Background source", "Источник фона"),
+        wp_desc,
+        wp_src_row.into_any_element(),
+        pal,
+        true,
+    ));
+
+    if wp_kind == WallpaperKind::ShaderPreset {
+        let mut preset_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (idx, &p) in BackdropPreset::ALL.iter().enumerate() {
+            let sel = wp_preset == p;
+            preset_row = preset_row.child(
+                action_pill(
+                    ("cust_shader_p", idx),
+                    p.title(),
+                    if sel { act_bg } else { pal.surface },
+                    if sel { act_fg } else { pal.text_primary },
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.theme.studio.wallpaper.shader_preset = p;
+                    this.theme.studio.wallpaper.kind = WallpaperKind::ShaderPreset;
+                    this.theme.studio.use_custom_colors = true;
+                    this.save_theme();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card.child(setting_row(
+            loc("Shader preset", "Пресет фона"),
+            None::<&str>,
+            preset_row.into_any_element(),
+            pal,
+            true,
+        ));
+    }
+
+    if let Some(err) = wp_err {
+        card = card.child(
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .text_xs()
+                .text_color(pal.err_red)
+                .child(err),
+        );
+    }
+
+    if matches!(wp_kind, WallpaperKind::Image | WallpaperKind::VideoMp4) {
+        let mut scrim_row = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, (val, lbl)) in [(0.0, "0%"), (0.25, "25%"), (0.45, "45%"), (0.65, "65%"), (0.80, "80%")]
+            .into_iter()
+            .enumerate()
+        {
+            let sel = (cur_scrim - val).abs() < 0.08;
+            scrim_row = scrim_row.child(
+                action_pill(
+                    ("cust_scrim", idx),
+                    lbl,
+                    if sel { act_bg } else { pal.surface },
+                    if sel { act_fg } else { pal.text_primary },
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.theme.studio.wallpaper.scrim_opacity = val;
+                    this.save_theme();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card.child(setting_row(
+            loc("Readability dim", "Затемнение обоев"),
+            Some(loc("Keeps lyrics and track titles readable", "Чтобы текст оставался читаемым на ярких обоях")),
+            scrim_row.into_any_element(),
+            pal,
+            true,
+        ));
+    }
+
+    if wp_kind == WallpaperKind::VideoMp4 || wp_kind == WallpaperKind::ShaderPreset {
+        card = card.child(setting_row(
+            loc("Pause live wallpaper unfocused", "Пауза фона без фокуса"),
+            Some(loc("Saves GPU/battery when Nimbus is in the background", "Экономит GPU и батарею, когда окно не активно")),
+            toggle_switch("set_wp_pause_unfoc", "set_wp_pause_unfoc", pause_unfoc, pal, anim_on, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.theme.studio.wallpaper.pause_unfocused =
+                        !this.theme.studio.wallpaper.pause_unfocused;
+                    this.save_theme();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            pal,
+            true,
+        ));
+    }
+
+    // 4. Glass opacity, rounding, font
+    let mut op_row = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, (val, lbl)) in [(0.42, "40%"), (0.60, "60%"), (0.75, "75%"), (0.92, "90%")]
+        .into_iter()
+        .enumerate()
+    {
+        let sel = (cur_opacity - val).abs() < 0.08;
+        op_row = op_row.child(
+            action_pill(
+                ("cust_op", idx),
+                lbl,
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.theme.studio.use_custom_colors = true;
+                this.theme.studio.panel_opacity = val;
+                this.save_theme();
+                cx.notify();
+            })),
+        );
+    }
+    card = card.child(setting_row(
+        loc("Panel opacity", "Плотность стекла"),
+        None::<&str>,
+        op_row.into_any_element(),
+        pal,
+        true,
+    ));
+
+    let mut rad_row = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, (val, lbl)) in [(6.0, "6 px"), (12.0, "12 px"), (18.0, "18 px"), (24.0, "24 px")]
+        .into_iter()
+        .enumerate()
+    {
+        let sel = (cur_round - val).abs() < 2.0;
+        rad_row = rad_row.child(
+            action_pill(
+                ("cust_rad", idx),
+                lbl,
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.theme.studio.card_rounding = val;
+                this.theme.studio.button_rounding = (val - 2.0).max(4.0);
+                this.save_theme();
+                cx.notify();
+            })),
+        );
+    }
+    card = card.child(setting_row(
+        loc("Corner radius", "Скругление карточек"),
+        None::<&str>,
+        rad_row.into_any_element(),
+        pal,
+        true,
+    ));
+
+    let mut font_row = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, fp) in [
+        FontPreset::GolosText,
+        FontPreset::Inter,
+        FontPreset::Manrope,
+        FontPreset::Onest,
+        FontPreset::SegoeUi,
+        FontPreset::Consolas,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sel = cur_font == fp;
+        font_row = font_row.child(
+            action_pill(
+                ("cust_font", idx),
+                fp.title(),
+                if sel { act_bg } else { pal.surface },
+                if sel { act_fg } else { pal.text_primary },
+                pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.theme.studio.use_custom_colors = true;
+                this.theme.studio.font_preset = fp;
+                this.save_theme();
+                cx.notify();
+            })),
+        );
+    }
+    card = card.child(setting_row(
+        loc("Font", "Шрифт"),
+        None::<&str>,
+        font_row.into_any_element(),
+        pal,
+        true,
+    ));
+
+    // 5. Export / Import via THM-... server key or offline NMBT1:... code
+    let input_active = app.active_field == ActiveTextField::ThemeKeyInput;
+    let display_text = text_box_display(
+        "cust_theme_key_box",
+        &app.theme_key_input,
+        loc("Paste THM-... or NMBT1:...", "Вставьте THM-... или NMBT1:..."),
+        input_active,
+        false,
+        pal,
+    )
+    .flex_1()
+    .min_w(px(190.0))
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.focus_text_field(ActiveTextField::ThemeKeyInput);
+        cx.notify();
+    }));
+    let import_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(display_text)
+        .child(
+            action_pill(
+                "cust_theme_import_btn",
+                if busy { loc("Loading…", "Загрузка…") } else { loc("Import", "Применить") },
+                act_bg,
+                act_fg,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let raw = this.theme_key_input.clone();
+                this.import_theme_from_input(&raw);
+                cx.notify();
+            })),
+        );
+
+    let export_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            action_pill(
+                "cust_theme_pub_srv",
+                loc("Save to server (THM key)", "Сохранить на сервер (THM-ключ)"),
+                pal.accent_soft,
+                pal.text_primary,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.publish_theme_to_server();
+                cx.notify();
+            })),
+        )
+        .child(
+            action_pill(
+                "cust_theme_exp_off",
+                loc("Copy NMBT1 code", "Офлайн-код NMBT1"),
+                pal.surface,
+                pal.text_primary,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.export_theme_offline_code(cx);
+                cx.notify();
+            })),
+        )
+        .child(
+            action_pill(
+                "cust_theme_reset",
+                loc("Reset", "Сбросить"),
+                pal.surface,
+                pal.text_secondary,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset_custom_theme();
+                cx.notify();
+            })),
+        );
+
+    let mut share_col = div().w_full().flex().flex_col().gap(px(8.0)).child(import_row).child(export_row);
+    if let Some(k) = last_key {
+        let preview = if k.len() > 48 {
+            format!("{}…", &k[..48])
+        } else {
+            k.clone()
+        };
+        let k_copy = k.clone();
+        let share_key = rc_ui_core::theme::normalize_theme_key(&k);
+        share_col = share_col.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("cust_last_key_pill")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(k_copy.clone()));
+                            this.hub
+                                .push_toast(loc("Copied to clipboard", "Скопировано в буфер обмена"));
+                            cx.notify();
+                        }))
+                        .child(format!(
+                            "{} {preview}",
+                            loc("Last key (click to copy):", "Последний ключ (клик — копировать):")
+                        )),
+                )
+                .children(share_key.map(|code| {
+                    action_pill(
+                        "cust_last_key_share",
+                        loc("Share link", "Поделиться ссылкой"),
+                        pal.accent_soft,
+                        pal.text_primary,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_theme_share_link(&code, cx);
+                        cx.notify();
+                    }))
+                })),
+        );
+    }
+
+    card = card.child(setting_row(
+        loc("Share & Import", "Экспорт и импорт"),
+        Some(loc(
+            "Themes download from server once and are cached locally",
+            "Темы и MP4-обои скачиваются с сервера и кэшируются локально",
+        )),
+        share_col.into_any_element(),
+        pal,
+        true,
+    ));
+
+    // 6. My Themes — local saved presets & imported THM-... keys (1-click switch + Share link)
+    let saved_presets = app.theme.saved_presets.clone();
+    let active_name = app.theme.studio.preset_name.clone();
+    let active_key = app.theme.studio.shared_key.clone();
+    let mut my_themes_col = div().w_full().flex().flex_col().gap(px(8.0));
+    let mut cards_wrap = div().w_full().flex().flex_wrap().gap(px(8.0));
+    for (idx, preset) in saved_presets.into_iter().enumerate() {
+        let is_builtin = preset.preset_name == "Dark" || preset.preset_name == "Light";
+        let is_active = if let Some(ref pk) = preset.shared_key {
+            active_key.as_ref() == Some(pk)
+        } else {
+            active_name == preset.preset_name && active_key.is_none()
+        };
+        let sw = preset.accent_color;
+        let bg_sw = preset.bg_tint;
+        let p_name = preset.preset_name.clone();
+        let p_key = preset.shared_key.clone();
+        let p_apply = preset.clone();
+        cards_wrap = cards_wrap.child(
+            div()
+                .id(("my_theme_card", idx))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(12.0))
+                .bg(if is_active { pal.accent_soft } else { pal.surface })
+                .border_1()
+                .border_color(if is_active { pal.accent } else { pal.border })
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_saved_theme(p_apply.clone());
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded(px(999.0))
+                        .bg(rgba_u8(sw[0], sw[1], sw[2], 255))
+                        .border_2()
+                        .border_color(rgba_u8(bg_sw[0], bg_sw[1], bg_sw[2], 255)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                .text_color(pal.text_primary)
+                                .child(p_name),
+                        )
+                        .children(p_key.clone().map(|k| {
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(pal.text_muted)
+                                .child(k)
+                        })),
+                )
+                .children(p_key.map(|code| {
+                    div()
+                        .id(("my_theme_share", idx))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(pal.glass_elevated)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_theme_share_link(&code, cx);
+                            cx.notify();
+                        }))
+                        .child(loc("Share", "Поделиться"))
+                }))
+                .children((!is_builtin).then(|| {
+                    div()
+                        .id(("my_theme_del", idx))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .text_size(px(11.0))
+                        .text_color(pal.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover).text_color(pal.err_red))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_saved_theme(idx);
+                            cx.notify();
+                        }))
+                        .child("×")
+                })),
+        );
+    }
+    my_themes_col = my_themes_col.child(cards_wrap).child(
+        div().flex().gap(px(6.0)).child(
+            action_pill(
+                "my_themes_save_cur",
+                loc("Save current to My Themes", "Сохранить текущую в «Мои темы»"),
+                pal.surface,
+                pal.text_primary,
+                pal,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let mut cur = this.theme.studio.clone();
+                cur.use_custom_colors = true;
+                this.save_preset_to_my_themes(cur);
+                this.hub.push_toast_with_kind(
+                    rc_ui_core::hub::ToastKind::Success,
+                    loc("Saved to My Themes", "Сохранено в «Мои темы»"),
+                );
+                cx.notify();
+            })),
+        ),
+    );
+
+    card = card.child(setting_row(
+        loc("My Themes", "Мои темы"),
+        Some(loc(
+            "One-click switch between saved presets and imported THM keys",
+            "Переключение в один клик между сохранёнными и импортированными темами",
+        )),
+        my_themes_col.into_any_element(),
+        pal,
+        true,
+    ));
+
+    card.into_any_element()
 }

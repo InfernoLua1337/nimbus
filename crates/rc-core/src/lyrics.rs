@@ -1614,7 +1614,46 @@ fn fuzzy_token_overlap(want: &[String], cand: &[String]) -> f64 {
     (recall * 0.72 + precision * 0.28).clamp(0.0, 1.0)
 }
 
-fn fuzzy_field_similarity(want: &str, cand: &str) -> f64 {
+/// Collapses consecutive identical chars (`расстояние` -> `растояние`) for typo-tolerant matching.
+fn collapse_double_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        if prev != Some(c) {
+            out.push(c);
+            prev = Some(c);
+        }
+    }
+    out
+}
+
+/// Strips parenthetical/bracketed glosses such as `(Distance)` or `[Official Audio]`.
+fn strip_parens_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth_round = 0usize;
+    let mut depth_sq = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => depth_round += 1,
+            ')' => {
+                if depth_round > 0 {
+                    depth_round -= 1;
+                }
+            }
+            '[' => depth_sq += 1,
+            ']' => {
+                if depth_sq > 0 {
+                    depth_sq -= 1;
+                }
+            }
+            _ if depth_round == 0 && depth_sq == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn raw_field_similarity(want: &str, cand: &str) -> f64 {
     let wt = normalize_tokens(want);
     let ct = normalize_tokens(cand);
     let tok_sim = fuzzy_token_overlap(&wt, &ct);
@@ -1633,6 +1672,39 @@ fn fuzzy_field_similarity(want: &str, cand: &str) -> f64 {
         0.0
     };
     tok_sim.max(lev_sim).max(nospace_sim)
+}
+
+fn fuzzy_field_similarity(want: &str, cand: &str) -> f64 {
+    let mut best = raw_field_similarity(want, cand);
+
+    // Strip English/gloss parentheticals on Genius titles (e.g. `Расстояние (Distance)` -> `Расстояние`).
+    let want_stripped = strip_parens_text(want);
+    let cand_stripped = strip_parens_text(cand);
+    let w_base = if !want_stripped.trim().is_empty() {
+        want_stripped.as_str()
+    } else {
+        want
+    };
+    let c_base = if !cand_stripped.trim().is_empty() {
+        cand_stripped.as_str()
+    } else {
+        cand
+    };
+    if w_base != want || c_base != cand {
+        best = best.max(raw_field_similarity(w_base, c_base) * 0.99);
+    }
+
+    // Collapse repeated characters (`расстояние` <-> `растояние`) only on non-trivial strings.
+    let wc = normalize_text_compact(w_base);
+    let cc = normalize_text_compact(c_base);
+    if wc.chars().count() >= 5 && cc.chars().count() >= 5 {
+        let w_col = collapse_double_chars(&wc);
+        let c_col = collapse_double_chars(&cc);
+        if w_col != wc || c_col != cc {
+            best = best.max(raw_field_similarity(&w_col, &c_col) * 0.97);
+        }
+    }
+    best
 }
 
 /// Fuzzy fallback matcher checking direct `(artist, title)`, swapped `(title, artist)`,
@@ -3371,7 +3443,9 @@ pub async fn fetch_track_lyrics_with_override(
         && let Ok(mut cached) = serde_json::from_str::<TrackLyrics>(&raw)
         && should_use_cached_lyrics(&cached, cached_at, now_unix, force_refresh, has_manual_override)
     {
-        cached.offset_secs = prev_offset;
+        if stored_offset_ms != 0 {
+            cached.offset_secs = prev_offset;
+        }
         return cached;
     }
 
@@ -4023,6 +4097,30 @@ pub async fn fetch_track_lyrics_with_override(
         let mut iter = scored_cands.into_iter().map(|(_, c)| c);
         let winner = iter.next().unwrap();
         let alternatives: Vec<LyricCandidate> = iter.take(7).collect();
+        let mut final_offset = prev_offset;
+        if stored_offset_ms == 0
+            && !has_manual_override
+            && !is_tempo_modified
+            && !winner.synced.is_empty()
+            && winner
+                .duration_secs
+                .is_some_and(|d| track_dur_secs - d >= 0.8)
+            && let Some(wf_url) = track.waveform_url.as_deref()
+            && is_public_sndcdn_waveform_url(wf_url)
+        {
+            let first_ts = winner.synced.first().map(|l| l.time_secs);
+            if let Some(auto_shift) = fetch_waveform_auto_offset_secs(
+                net,
+                wf_url,
+                track_dur_secs,
+                winner.duration_secs,
+                first_ts,
+            )
+            .await
+            {
+                final_offset = auto_shift;
+            }
+        }
         let res = TrackLyrics {
             schema_version: LYRICS_SCHEMA_VERSION,
             track_id: track.id,
@@ -4035,7 +4133,7 @@ pub async fn fetch_track_lyrics_with_override(
             found: true,
             identified,
             time_scale: winner.time_scale,
-            offset_secs: prev_offset,
+            offset_secs: final_offset,
             alternatives,
             alignment_revision: 0,
         };
@@ -4046,6 +4144,130 @@ pub async fn fetch_track_lyrics_with_override(
     let miss = TrackLyrics::not_found(track.id, identified);
     cache_lyrics(storage, track.id, &miss);
     miss
+}
+
+fn default_wave_height() -> f32 {
+    140.0
+}
+
+fn is_public_sndcdn_waveform_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let low = host.to_ascii_lowercase();
+    low == "sndcdn.com" || low.ends_with(".sndcdn.com")
+}
+
+/// Detects leading digital/near-digital silence in SoundCloud waveform JSON samples.
+/// Requires 2 consecutive samples above threshold so a single click doesn't mask silence.
+fn detect_leading_silence_secs(samples: &[f32], height: f32, track_dur_secs: f64) -> f64 {
+    if samples.len() < 4 || !track_dur_secs.is_finite() || track_dur_secs <= 0.0 {
+        return 0.0;
+    }
+    let max_sample = samples.iter().copied().fold(0.0_f32, f32::max);
+    if !max_sample.is_finite() || max_sample <= 0.0 {
+        return 0.0;
+    }
+    let h = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        140.0
+    };
+    let thresh = (max_sample * 0.035).max(1.5).min(h * 0.06);
+    let mut first_audible = None;
+    for i in 0..(samples.len() - 1) {
+        if samples[i] > thresh && samples[i + 1] > thresh {
+            first_audible = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = first_audible else {
+        return 0.0;
+    };
+    if idx == 0 {
+        return 0.0;
+    }
+    (idx as f64 / samples.len() as f64) * track_dur_secs
+}
+
+/// Returns signed `TrackLyrics.offset_secs` (`-` delays lyrics to align with delayed SC audio).
+/// Returns `0.0` when there is no significant duration gap or leading silence.
+fn compute_auto_lyrics_offset_secs(
+    track_dur_secs: f64,
+    winner_dur_secs: Option<f64>,
+    _first_lyric_ts: Option<f64>,
+    leading_silence_secs: f64,
+) -> f64 {
+    let Some(wd) = winner_dur_secs else {
+        return 0.0;
+    };
+    if !track_dur_secs.is_finite()
+        || !wd.is_finite()
+        || !leading_silence_secs.is_finite()
+        || track_dur_secs <= 0.0
+    {
+        return 0.0;
+    }
+    let extra_dur = track_dur_secs - wd;
+    if extra_dur < 0.8 {
+        return 0.0;
+    }
+    if !(0.45..=12.0).contains(&leading_silence_secs) {
+        return 0.0;
+    }
+    if leading_silence_secs >= track_dur_secs * 0.25 {
+        return 0.0;
+    }
+    let shift = leading_silence_secs.min(extra_dur + 0.5);
+    if shift < 0.45 {
+        0.0
+    } else {
+        -shift
+    }
+}
+
+async fn fetch_waveform_auto_offset_secs(
+    net: &Arc<NetClient>,
+    waveform_url: &str,
+    track_dur_secs: f64,
+    winner_dur_secs: Option<f64>,
+    first_lyric_ts: Option<f64>,
+) -> Option<f64> {
+    #[derive(Deserialize)]
+    struct RawWave {
+        #[serde(default = "default_wave_height")]
+        height: f32,
+        samples: Vec<f32>,
+    }
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        net.get_bytes(waveform_url, &[]),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status.is_success() {
+        return None;
+    }
+    let raw: RawWave = resp.json().ok()?;
+    let leading_silence = detect_leading_silence_secs(&raw.samples, raw.height, track_dur_secs);
+    let offset = compute_auto_lyrics_offset_secs(
+        track_dur_secs,
+        winner_dur_secs,
+        first_lyric_ts,
+        leading_silence,
+    );
+    if offset.abs() >= 0.45 {
+        Some(offset)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4374,6 +4596,8 @@ fn pick_best_genius_hit(
         if low_a.contains("genius")
             || low_a.contains("translation")
             || low_a.contains("romanization")
+            || low_t.contains("translation")
+            || low_t.contains("romanization")
             || low_t.contains("tracklist")
             || low_t.contains("annotated")
         {
@@ -4381,14 +4605,32 @@ fn pick_best_genius_hit(
         }
 
         let sim = if manual_override {
-            let s = strict_token_similarity(
-                &normalize_tokens(want_title),
-                &normalize_tokens(hit_title),
-            );
-            if s < 0.50 {
+            let s = fuzzy_field_similarity(want_title, hit_title);
+            if s < 0.55 {
                 continue;
             }
-            s
+            let artist_boost = if want_artists.is_empty() {
+                0.0
+            } else {
+                let check_artists: Vec<&str> = if hit_artists.is_empty() {
+                    vec![display_artist]
+                } else {
+                    let mut v: Vec<&str> = hit_artists.iter().map(String::as_str).collect();
+                    if !display_artist.is_empty() {
+                        v.push(display_artist);
+                    }
+                    v
+                };
+                let best_a = want_artists
+                    .iter()
+                    .flat_map(|wa| check_artists.iter().map(move |ha| (wa.as_str(), *ha)))
+                    .map(|(wa, ha)| {
+                        artist_similarity(wa, ha).max(fuzzy_field_similarity(wa, ha))
+                    })
+                    .fold(0.0_f64, f64::max);
+                best_a * 0.18
+            };
+            s + artist_boost
         } else {
             let mut best_s: Option<f64> = None;
             let check_artists: Vec<&str> = if hit_artists.is_empty() {
@@ -5950,5 +6192,94 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn fuzzy_match_handles_double_char_typo_gloss_and_rejects_genius_translation() {
+        assert_eq!(collapse_double_chars("расстояние"), "растояние");
+        assert_eq!(strip_parens_text("Расстояние (Distance)"), "Расстояние ");
+        assert!(fuzzy_field_similarity("растояние", "Расстояние (Distance)") >= 0.95);
+
+        let resp: Value = serde_json::from_str(
+            r#"{
+                "response": {
+                    "hits": [
+                        {
+                            "type": "song",
+                            "result": {
+                                "url": "https://genius.com/Genius-english-translations-luvdakash-distance-english-translation-lyrics",
+                                "title": "luvdakash & AUGUST - Расстояние (Distance) (English Translation)",
+                                "artist_names": "Genius English Translations",
+                                "primary_artist": { "name": "Genius English Translations" }
+                            }
+                        },
+                        {
+                            "type": "song",
+                            "result": {
+                                "url": "https://genius.com/Luvdakash-and-august-distance-lyrics",
+                                "title": "Расстояние (Distance)",
+                                "artist_names": "luvdakash & AUGUST",
+                                "primary_artist": { "name": "luvdakash" },
+                                "featured_artists": [{ "name": "AUGUST" }]
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let want = vec!["luvdakash".to_string(), "august".to_string()];
+        for manual_override in [false, true] {
+            let hit = pick_best_genius_hit(
+                &resp,
+                "luvdakash, august",
+                &want,
+                "растояние",
+                true,
+                true,
+                manual_override,
+            )
+            .expect("should match luvdakash & AUGUST despite typo and English gloss");
+            assert_eq!(
+                hit.0,
+                "https://genius.com/Luvdakash-and-august-distance-lyrics"
+            );
+            assert_eq!(hit.2, "Расстояние (Distance)");
+        }
+    }
+
+    #[test]
+    fn waveform_auto_offset_detects_leading_silence_and_guards_edges() {
+        let mut samples = vec![0.0_f32; 100];
+        // Single transient click should NOT break leading silence detection
+        samples[2] = 25.0;
+        // Real audio starts at sample 5 (5% of 100s = 5.0s)
+        for s in &mut samples[5..] {
+            *s = 90.0;
+        }
+        let silence = detect_leading_silence_secs(&samples, 140.0, 100.0);
+        assert!((silence - 5.0).abs() < 0.01, "got {silence}");
+
+        // Valid extra duration gap (100s SC upload vs 95s LRCLIB) -> negative offset delays lyrics
+        let off = compute_auto_lyrics_offset_secs(100.0, Some(95.0), Some(10.0), silence);
+        assert!((off + 5.0).abs() < 0.01, "expected -5.0, got {off}");
+
+        // Clamped to extra_dur + 0.5
+        let clamped = compute_auto_lyrics_offset_secs(100.0, Some(98.0), Some(10.0), 5.0);
+        assert!((clamped + 2.5).abs() < 0.01, "expected -2.5, got {clamped}");
+
+        // Gap too small (< 0.8s) -> no offset
+        assert_eq!(
+            compute_auto_lyrics_offset_secs(100.0, Some(99.5), Some(10.0), 2.0),
+            0.0
+        );
+        // Silence too short (< 0.45s) -> no offset
+        assert_eq!(
+            compute_auto_lyrics_offset_secs(100.0, Some(95.0), Some(10.0), 0.2),
+            0.0
+        );
+        // Missing winner duration -> no offset
+        assert_eq!(compute_auto_lyrics_offset_secs(100.0, None, Some(10.0), 2.0), 0.0);
     }
 }

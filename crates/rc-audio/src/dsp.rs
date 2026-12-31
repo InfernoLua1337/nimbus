@@ -630,7 +630,7 @@ impl Biquad {
         let w0 =
             2.0 * std::f64::consts::PI * finite_clamp_f64(cutoff_hz, 8000.0, 600.0, sr * 0.44) / sr;
         let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * 0.707_106_781_186_547_6);
+        let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
         let b0 = (1.0 - cos_w0) * 0.5;
         let b1 = 1.0 - cos_w0;
         let b2 = (1.0 - cos_w0) * 0.5;
@@ -1223,7 +1223,7 @@ impl BandTracker {
         level_mix: f32,
         onset_gain: f32,
     ) -> Self {
-        let q = 0.707_106_781_186_547_6;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         let max_f = (sr as f64 * 0.44).max(lo_hz + 50.0);
         let safe_hi = hi_hz.min(max_f);
         let mut hp1 = Biquad::default();
@@ -1571,8 +1571,8 @@ impl DspProcessor {
         if vinyl > 0.005 {
             // Delicate high-frequency warmth roll-off: 13 kHz down to 11 kHz.
             let cutoff = (13_000.0 - vinyl * 2_000.0) as f64;
-            self.vinyl_lp_l.set_low_pass_wide(sr, cutoff, 0.707_106_781_186_547_6);
-            self.vinyl_lp_r.set_low_pass_wide(sr, cutoff, 0.707_106_781_186_547_6);
+            self.vinyl_lp_l.set_low_pass_wide(sr, cutoff, std::f64::consts::FRAC_1_SQRT_2);
+            self.vinyl_lp_r.set_low_pass_wide(sr, cutoff, std::f64::consts::FRAC_1_SQRT_2);
         }
         if !self.config.reverb_enabled && muffled <= 0.005 {
             self.reverb.clear();
@@ -1664,7 +1664,7 @@ impl DspProcessor {
             self.fft_ring[self.fft_cursor] = mono_raw;
             self.fft_cursor = (self.fft_cursor + 1) & 1023;
             self.fft_samples_since_compute += 1;
-            if self.fft_samples_since_compute >= 512 {
+            if self.fft_samples_since_compute >= 1024 {
                 self.fft_samples_since_compute = 0;
                 self.compute_fft_bars();
             }

@@ -35,8 +35,10 @@ pub use lyrics::{
     parse_and_clean_track, parse_lrc, parse_section_header, save_lyrics_offset,
 };
 pub use cloud_sync::{
-    AppReleaseInfo, CloudSyncClient, GlobalTrackEntry, LeaderboardEntry, LeaderboardPeriod,
-    PlaySyncResponse, PublicServerConfig, SYNC_BATCH_SIZE, ServerUpdateCheck, UserNimbusStatus,
+    AppReleaseInfo, CloudSyncClient, CrowdAudioProfile, CrowdMoodVotes, CrowdTrackIntel,
+    EmbeddingJobRequest, GlobalTrackEntry, LeaderboardEntry, LeaderboardPeriod, PlaySyncResponse,
+    PublicServerConfig, SYNC_BATCH_SIZE, ServerUpdateCheck, SharedThemePayload,
+    SharedThemePublishResponse, UploadedThemeAsset, UserNimbusStatus, sha256_hex,
 };
 pub use jam::{
     ClockEstimator, DEFAULT_JAM_HEALTH_URL, DEFAULT_JAM_WS_URL, FriendPresence,
@@ -62,8 +64,9 @@ pub use stats::{
     StatsSummary, SyncPlayRecord, compute_stats, mark_monthly_recap_seen, pending_monthly_recap_key,
 };
 pub use storage::{
-    AppPaths, ContentBlocklist, FileOperationReport, HiddenChannel, PRESET_BLOCK_TAGS, SocialKind,
-    Storage, StorageError, TrackLoudness, normalize_block_tag,
+    AppPaths, CachedTrackEmbedding, ContentBlocklist, FileOperationReport, HiddenChannel,
+    MoodScores, PRESET_BLOCK_TAGS, SocialKind, Storage, StorageError, TrackAudioProfile,
+    TrackLoudness, mood_storage_tag, normalize_block_tag,
 };
 pub use tagging::{encode_ringtone_wav, inject_ogg_opus_tags};
 pub use updater::{

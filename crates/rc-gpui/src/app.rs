@@ -234,6 +234,18 @@ pub struct CachedStatsSummary {
     pub listening_age_note: String,
 }
 
+pub enum ThemeAsyncResult {
+    Published {
+        code: String,
+        asset_id: Option<String>,
+    },
+    Imported {
+        code: String,
+        config: rc_ui_core::theme::CustomStudioConfig,
+    },
+    Error(String),
+}
+
 #[derive(Clone)]
 pub enum ContextMenuKind {
     Track(rc_core::Track),
@@ -429,6 +441,12 @@ pub struct NimbusGpuiApp {
     pub lyrics_scroll_offset: f32,
     pub lyrics_scroll_target: f32,
     pub lyrics_user_scrolled_at: Option<Instant>,
+    pub wallpaper_player: crate::wallpaper::WallpaperPlayer,
+    pub theme_key_input: String,
+    pub theme_last_exported_key: Option<String>,
+    pub theme_busy: Arc<std::sync::atomic::AtomicBool>,
+    theme_async_tx: std::sync::mpsc::Sender<ThemeAsyncResult>,
+    theme_async_rx: std::sync::mpsc::Receiver<ThemeAsyncResult>,
     pub last_artist_id: Option<u64>,
     last_frame_instant: Instant,
     next_frame_due: Option<Instant>,
@@ -455,6 +473,7 @@ impl NimbusGpuiApp {
         tray_rx: Option<Receiver<TrayCommand>>,
         tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
     ) -> Self {
+        let (theme_async_tx, theme_async_rx) = std::sync::mpsc::channel();
         let cached_output_devices = audio.list_output_devices();
         let st = hub.api.storage();
         let wave_filter: WaveFilter = st.get_json("wave_filter_v1").unwrap_or_default();
@@ -803,6 +822,12 @@ impl NimbusGpuiApp {
             lyrics_scroll_offset: 0.0,
             lyrics_scroll_target: 0.0,
             lyrics_user_scrolled_at: None,
+            wallpaper_player: crate::wallpaper::WallpaperPlayer::new(),
+            theme_key_input: String::new(),
+            theme_last_exported_key: None,
+            theme_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            theme_async_tx,
+            theme_async_rx,
             last_artist_id: None,
             last_frame_instant: Instant::now(),
             next_frame_due: None,
@@ -1868,6 +1893,426 @@ impl NimbusGpuiApp {
         });
     }
 
+    pub fn active_font_family(&self) -> &'static str {
+        if !self.theme.studio.use_custom_colors {
+            return "Golos Text";
+        }
+        match self.theme.studio.font_preset {
+            rc_ui_core::theme::FontPreset::GolosText | rc_ui_core::theme::FontPreset::CustomTtf => {
+                "Golos Text"
+            }
+            rc_ui_core::theme::FontPreset::Inter => "Inter",
+            rc_ui_core::theme::FontPreset::Manrope => "Manrope",
+            rc_ui_core::theme::FontPreset::Onest => "Onest",
+            rc_ui_core::theme::FontPreset::SegoeUi => "Segoe UI",
+            rc_ui_core::theme::FontPreset::Bahnschrift => "Bahnschrift",
+            rc_ui_core::theme::FontPreset::Calibri => "Calibri",
+            rc_ui_core::theme::FontPreset::Consolas => "Consolas",
+        }
+    }
+
+    /// Exports a portable offline share code (`NMBT1:...`) to clipboard immediately.
+    pub fn export_theme_offline_code(&mut self, cx: &mut Context<Self>) {
+        match self.theme.studio.export_share_code() {
+            Ok(code) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                self.theme_last_exported_key = Some(code);
+                self.hub.push_toast_with_kind(
+                    rc_ui_core::hub::ToastKind::Success,
+                    rc_ui_core::i18n::loc("Theme code copied", "Код темы скопирован"),
+                );
+            }
+            Err(e) => {
+                self.hub.push_toast_with_kind(
+                    rc_ui_core::hub::ToastKind::Error,
+                    format!("{}: {e}", rc_ui_core::i18n::loc("Export failed", "Ошибка экспорта")),
+                );
+            }
+        }
+    }
+
+    /// Uploads current custom theme (+ cached MP4/image wallpaper if attached) to Nimbus Server
+    /// and receives a short `THM-XXXXXX` key; falls back to offline `NMBT1:` code on error.
+    pub fn publish_theme_to_server(&mut self) {
+        if self.theme_busy.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let oauth_token = self.hub.api.storage().load_oauth_token();
+        let Some(token) = oauth_token else {
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Error,
+                rc_ui_core::i18n::loc(
+                    "Sign in to upload theme to server",
+                    "Войдите в аккаунт для сохранения темы на сервер",
+                ),
+            );
+            return;
+        };
+        let ws_url = self.hub.prefs.effective_jam_server_url();
+        let Some(base_url) = rc_core::api_base_url_from_ws_url(&ws_url) else {
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Error,
+                rc_ui_core::i18n::loc(
+                    "Invalid Nimbus server URL",
+                    "Некорректный адрес сервера Nimbus",
+                ),
+            );
+            return;
+        };
+        let themes_dir = self.hub.api.storage().paths().themes_dir.clone();
+        let mut portable = self.theme.studio.to_portable();
+        let local_wp = crate::wallpaper::resolve_wallpaper_path(&self.theme.studio.wallpaper, &themes_dir);
+        let client = self.hub.cloud_sync.clone();
+        let tx = self.theme_async_tx.clone();
+        let busy = Arc::clone(&self.theme_busy);
+        busy.store(true, std::sync::atomic::Ordering::Release);
+        self.hub.push_toast_with_kind(
+            rc_ui_core::hub::ToastKind::Info,
+            rc_ui_core::i18n::loc("Uploading theme…", "Сохраняем тему на сервер…"),
+        );
+
+        self.hub.rt.spawn(async move {
+            let mut uploaded_asset_id = portable.wallpaper.server_asset_id.clone();
+            if matches!(
+                portable.wallpaper.kind,
+                rc_ui_core::theme::WallpaperKind::Image | rc_ui_core::theme::WallpaperKind::VideoMp4
+            ) && let Some(path) = local_wp
+            {
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= crate::wallpaper::MAX_WALLPAPER_BYTES => {
+                        match client.upload_theme_asset(&base_url, &token, bytes).await {
+                            Ok(asset) => {
+                                uploaded_asset_id = Some(asset.asset_id.clone());
+                                portable.wallpaper.server_asset_id = Some(asset.asset_id);
+                                portable.wallpaper.asset_ext = Some(asset.ext);
+                            }
+                            Err(e) => {
+                                busy.store(false, std::sync::atomic::Ordering::Release);
+                                let _ = tx.send(ThemeAsyncResult::Error(format!(
+                                    "Не удалось загрузить обои на сервер: {e}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        busy.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = tx.send(ThemeAsyncResult::Error(
+                            "Файл обоев превышает лимит 25 МБ".to_string(),
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        busy.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = tx.send(ThemeAsyncResult::Error(format!(
+                            "Не удалось прочитать файл обоев: {e}"
+                        )));
+                        return;
+                    }
+                }
+            }
+            let json = match portable.to_portable_json() {
+                Ok(j) => j,
+                Err(e) => {
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = tx.send(ThemeAsyncResult::Error(e.to_string()));
+                    return;
+                }
+            };
+            match client
+                .publish_theme(
+                    &base_url,
+                    &token,
+                    &portable.preset_name,
+                    &json,
+                    portable.schema_version,
+                    uploaded_asset_id.as_deref(),
+                )
+                .await
+            {
+                Ok(resp) => {
+                    let _ = tx.send(ThemeAsyncResult::Published {
+                        code: resp.code,
+                        asset_id: uploaded_asset_id,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(ThemeAsyncResult::Error(format!(
+                        "Не удалось сохранить тему: {e}"
+                    )));
+                }
+            }
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    /// Imports either an offline share code (`NMBT1:`/`RC1:`/JSON) or a short server key (`THM-XXXXXX`).
+    pub fn import_theme_from_input(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Offline share code or raw JSON.
+        if trimmed.starts_with("NMBT1:")
+            || trimmed.starts_with("RC1:")
+            || trimmed.starts_with('{')
+        {
+            match rc_ui_core::theme::CustomStudioConfig::import_share_code(trimmed) {
+                Ok(mut cfg) => {
+                    cfg.use_custom_colors = true;
+                    self.theme.mode = UiMode::CustomGlassStudio;
+                    self.theme.studio = cfg;
+                    self.save_theme();
+                    self.theme_key_input.clear();
+                    self.hub.push_toast_with_kind(
+                        rc_ui_core::hub::ToastKind::Success,
+                        rc_ui_core::i18n::loc("Theme applied", "Тема применена"),
+                    );
+                }
+                Err(e) => {
+                    self.hub.push_toast_with_kind(
+                        rc_ui_core::hub::ToastKind::Error,
+                        format!("{e}"),
+                    );
+                }
+            }
+            return;
+        }
+
+        // Server key lookup (`THM-XXXXXX` or bare 4-10 char key).
+        let Some(code) = rc_ui_core::theme::normalize_theme_key(trimmed) else {
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Error,
+                rc_ui_core::i18n::loc(
+                    "Enter THM-... key or NMBT1:... code",
+                    "Введите ключ THM-... или код NMBT1:...",
+                ),
+            );
+            return;
+        };
+        if self.theme_busy.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let ws_url = self.hub.prefs.effective_jam_server_url();
+        let Some(base_url) = rc_core::api_base_url_from_ws_url(&ws_url) else {
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Error,
+                rc_ui_core::i18n::loc(
+                    "Invalid Nimbus server URL",
+                    "Некорректный адрес сервера Nimbus",
+                ),
+            );
+            return;
+        };
+        let themes_dir = self.hub.api.storage().paths().themes_dir.clone();
+        let client = self.hub.cloud_sync.clone();
+        let tx = self.theme_async_tx.clone();
+        let busy = Arc::clone(&self.theme_busy);
+        busy.store(true, std::sync::atomic::Ordering::Release);
+        self.hub.push_toast_with_kind(
+            rc_ui_core::hub::ToastKind::Info,
+            format!("{} {code}…", rc_ui_core::i18n::loc("Loading theme", "Загрузка темы")),
+        );
+
+        self.hub.rt.spawn(async move {
+            let fetched = match client.fetch_shared_theme(&base_url, &code).await {
+                Ok(p) => p,
+                Err(e) => {
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = tx.send(ThemeAsyncResult::Error(format!(
+                        "Не удалось загрузить тему {code}: {e}"
+                    )));
+                    return;
+                }
+            };
+            let mut cfg = match rc_ui_core::theme::CustomStudioConfig::import_share_code(
+                &fetched.theme_json,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = tx.send(ThemeAsyncResult::Error(format!("Повреждённая тема: {e}")));
+                    return;
+                }
+            };
+            if let Some(asset_id) = fetched
+                .wallpaper_asset_id
+                .or_else(|| cfg.wallpaper.server_asset_id.clone())
+            {
+                let ext = cfg
+                    .wallpaper
+                    .asset_ext
+                    .clone()
+                    .unwrap_or_else(|| {
+                        if cfg.wallpaper.kind == rc_ui_core::theme::WallpaperKind::VideoMp4 {
+                            "mp4".to_string()
+                        } else {
+                            "png".to_string()
+                        }
+                    });
+                let dest = crate::wallpaper::wallpapers_cache_dir(&themes_dir)
+                    .join(format!("{asset_id}.{ext}"));
+                if !dest.is_file() {
+                    if let Err(e) = client
+                        .download_theme_asset_to_file(&base_url, &asset_id, &dest)
+                        .await
+                    {
+                        busy.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = tx.send(ThemeAsyncResult::Error(format!(
+                            "Тема получена, но обои не скачались: {e}"
+                        )));
+                        return;
+                    }
+                }
+                cfg.wallpaper.sha256 = Some(asset_id.clone());
+                cfg.wallpaper.server_asset_id = Some(asset_id);
+                cfg.wallpaper.asset_ext = Some(ext);
+                cfg.wallpaper.local_path = Some(dest.to_string_lossy().to_string());
+            }
+            cfg.use_custom_colors = true;
+            let _ = tx.send(ThemeAsyncResult::Imported {
+                code: fetched.code,
+                config: cfg,
+            });
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    /// Lets the user pick a local MP4 live wallpaper or static/animated image and caches it safely.
+    pub fn pick_local_wallpaper(&mut self) {
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("Обои (MP4, PNG, JPG, WebP, GIF)", &["mp4", "png", "jpg", "jpeg", "webp", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        let themes_dir = self.hub.api.storage().paths().themes_dir.clone();
+        match crate::wallpaper::import_wallpaper_file(&src, &themes_dir) {
+            Ok((dest, hash, ext, kind)) => {
+                self.theme.mode = UiMode::CustomGlassStudio;
+                self.theme.studio.use_custom_colors = true;
+                self.theme.studio.wallpaper.kind = kind;
+                self.theme.studio.wallpaper.local_path = Some(dest.to_string_lossy().to_string());
+                self.theme.studio.wallpaper.sha256 = Some(hash);
+                self.theme.studio.wallpaper.asset_ext = Some(ext);
+                self.theme.studio.wallpaper.server_asset_id = None;
+                self.save_theme();
+                self.hub.push_toast_with_kind(
+                    rc_ui_core::hub::ToastKind::Success,
+                    rc_ui_core::i18n::loc("Wallpaper applied", "Обои установлены"),
+                );
+            }
+            Err(e) => {
+                self.hub.push_toast_with_kind(
+                    rc_ui_core::hub::ToastKind::Error,
+                    format!("{e}"),
+                );
+            }
+        }
+    }
+
+    pub fn reset_custom_theme(&mut self) {
+        let is_light = self.theme.classic_variant == rc_ui_core::theme::ClassicVariant::Light;
+        self.theme.studio = if is_light {
+            rc_ui_core::theme::CustomStudioConfig::preset_new_light()
+        } else {
+            rc_ui_core::theme::CustomStudioConfig::preset_new_dark()
+        };
+        self.theme.studio.use_custom_colors = false;
+        self.theme.mode = UiMode::CustomGlassStudio;
+        self.wallpaper_player.clear();
+        self.theme_last_exported_key = None;
+        self.save_theme();
+        self.hub.push_toast_with_kind(
+            rc_ui_core::hub::ToastKind::Success,
+            rc_ui_core::i18n::loc("Theme reset to default", "Тема сброшена"),
+        );
+    }
+
+    /// Saves or updates a theme preset in local "My Themes" (`theme.saved_presets`).
+    pub fn save_preset_to_my_themes(&mut self, mut cfg: rc_ui_core::theme::CustomStudioConfig) {
+        cfg.sanitize();
+        let name_trimmed = cfg.preset_name.trim();
+        if name_trimmed.is_empty()
+            || name_trimmed.eq_ignore_ascii_case("Dark")
+            || name_trimmed.eq_ignore_ascii_case("Light")
+        {
+            let count = self
+                .theme
+                .saved_presets
+                .iter()
+                .filter(|p| p.preset_name != "Dark" && p.preset_name != "Light")
+                .count();
+            cfg.preset_name = format!("Custom {}", count + 1);
+        }
+        if let Some(pos) = self.theme.saved_presets.iter().position(|p| {
+            (cfg.shared_key.is_some() && p.shared_key == cfg.shared_key)
+                || p.preset_name.eq_ignore_ascii_case(&cfg.preset_name)
+        }) {
+            self.theme.saved_presets[pos] = cfg;
+        } else {
+            self.theme.saved_presets.push(cfg);
+            if self.theme.saved_presets.len() > 40 {
+                let first_custom = self
+                    .theme
+                    .saved_presets
+                    .iter()
+                    .position(|p| p.preset_name != "Dark" && p.preset_name != "Light");
+                if let Some(idx) = first_custom {
+                    self.theme.saved_presets.remove(idx);
+                }
+            }
+        }
+        self.save_theme();
+    }
+
+    pub fn apply_saved_theme(&mut self, cfg: rc_ui_core::theme::CustomStudioConfig) {
+        self.theme.mode = UiMode::CustomGlassStudio;
+        if cfg.preset_name == "Light" && !cfg.use_custom_colors {
+            self.theme.classic_variant = rc_ui_core::theme::ClassicVariant::Light;
+        } else if cfg.preset_name == "Dark" && !cfg.use_custom_colors {
+            self.theme.classic_variant = rc_ui_core::theme::ClassicVariant::Dark;
+        }
+        self.theme_last_exported_key = cfg.shared_key.clone();
+        self.theme.studio = cfg;
+        self.save_theme();
+        self.hub.push_toast_with_kind(
+            rc_ui_core::hub::ToastKind::Success,
+            format!(
+                "{}: {}",
+                rc_ui_core::i18n::loc("Theme applied", "Тема применена"),
+                self.theme.studio.preset_name
+            ),
+        );
+    }
+
+    pub fn delete_saved_theme(&mut self, idx: usize) {
+        if let Some(p) = self.theme.saved_presets.get(idx)
+            && (p.preset_name == "Dark" || p.preset_name == "Light")
+        {
+            return;
+        }
+        if idx < self.theme.saved_presets.len() {
+            self.theme.saved_presets.remove(idx);
+            self.save_theme();
+        }
+    }
+
+    pub fn copy_theme_share_link(&mut self, code: &str, cx: &mut Context<Self>) {
+        let Some(norm) = rc_ui_core::theme::normalize_theme_key(code) else {
+            return;
+        };
+        let link = format!("nimbus://theme?code={norm}");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+        self.hub.push_toast_with_kind(
+            rc_ui_core::hub::ToastKind::Success,
+            format!(
+                "{} {link}",
+                rc_ui_core::i18n::loc("Share link copied:", "Ссылка скопирована:")
+            ),
+        );
+    }
+
     pub fn save_wave_filter(&mut self) {
         if self.hub.jam_is_guest() {
             self.notify_guest_wave_blocked();
@@ -2782,6 +3227,9 @@ impl NimbusGpuiApp {
                 self.text_edits
                     .focus_at_end(field, &self.hub.jam_server_url_draft);
             }
+            ActiveTextField::ThemeKeyInput => {
+                self.text_edits.focus_at_end(field, &self.theme_key_input);
+            }
             ActiveTextField::None => {}
         }
     }
@@ -3630,6 +4078,9 @@ impl NimbusGpuiApp {
                             format!("Подключаюсь к Jam {code}..."),
                         );
                     }
+                    rc_core::ipc::IpcLinkEvent::ThemeImport(code) => {
+                        self.import_theme_from_input(&code);
+                    }
                 }
                 window.activate_window();
             }
@@ -3824,6 +4275,11 @@ impl NimbusGpuiApp {
                         self.hub.jam_apply_server_url();
                         self.active_field = ActiveTextField::None;
                     }
+                    ActiveTextField::ThemeKeyInput => {
+                        let raw = self.theme_key_input.clone();
+                        self.import_theme_from_input(&raw);
+                        self.active_field = ActiveTextField::None;
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -3982,6 +4438,15 @@ impl NimbusGpuiApp {
                         shift,
                         clip_text.as_deref(),
                     ),
+                    ActiveTextField::ThemeKeyInput => apply_key_with_state(
+                        &mut self.theme_key_input,
+                        state,
+                        key,
+                        key_char,
+                        ctrl,
+                        shift,
+                        clip_text.as_deref(),
+                    ),
                     ActiveTextField::None => Default::default(),
                 }
             } else {
@@ -4030,6 +4495,35 @@ impl NimbusGpuiApp {
             self.player_toggle_play_pause();
             cx.notify();
             return;
+        }
+        if !ctrl && !shift && !alt && !self.command_palette_open && !self.karaoke_mode {
+            let show_np = matches!(self.hub.auth, AuthPhase::Authenticated(_))
+                && self.hub.page != NavPage::Stats
+                && self.hub.page != NavPage::Reels
+                && self.viewport_size[0] >= 1080.0
+                && self.hub.prefs.now_playing_side != NowPlayingSide::Hidden
+                && self.audio.current_track().is_some();
+            if key.eq_ignore_ascii_case("q") {
+                if show_np && !self.queue_open {
+                    self.np_tab = if self.np_tab == 1 { 0 } else { 1 };
+                } else {
+                    self.queue_open = !self.queue_open;
+                }
+                cx.notify();
+                return;
+            }
+            if key.eq_ignore_ascii_case("l") {
+                if self.queue_open {
+                    self.queue_open = false;
+                    self.np_tab = 0;
+                } else if show_np {
+                    self.np_tab = if self.np_tab == 0 { 1 } else { 0 };
+                } else {
+                    self.queue_open = true;
+                }
+                cx.notify();
+                return;
+            }
         }
         if self.hub.page == NavPage::Reels && !self.command_palette_open && !self.karaoke_mode {
             if key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("j") {
@@ -5094,6 +5588,7 @@ impl gpui::Render for NimbusGpuiApp {
                 || friends_anim_active
                 || settings_anim_active
                 || wave_upnext_anim_active
+                || (snap.wave_loading && self.hub.page == NavPage::Home && anim_on)
                 || snap.state == rc_audio::PlayState::Loading
                 || (like_pulse > 0.001 && anim_on)
                 || (active_audio_anim && (win_focused || self.karaoke_mode)));
@@ -5319,8 +5814,11 @@ impl gpui::Render for NimbusGpuiApp {
         } else {
             0.0
         };
+        let has_custom_wallpaper = self.theme.studio.use_custom_colors
+            && self.theme.studio.wallpaper.kind != rc_ui_core::theme::WallpaperKind::Default
+            && !self.safe_mode;
         crate::shader_bridge::set_nimbus_shader_state(crate::shader_bridge::NimbusShaderState {
-            enabled: !pal.is_legacy && !self.safe_mode && !gm_active,
+            enabled: !pal.is_legacy && !self.safe_mode && !gm_active && !has_custom_wallpaper,
             is_light: pal.is_light,
             time_secs: t_shader,
             backdrop_alpha: bd_alpha,
@@ -5419,6 +5917,27 @@ impl gpui::Render for NimbusGpuiApp {
                 // Use 29ms (instead of 33ms) so OS timer jitter on 60Hz displays lands cleanly on the
                 // 33.3ms (2-VSync) slot instead of slipping to 50.0ms (3-VSync / 20 FPS).
                 let target_ms = if is_lite { 62 } else { 29 };
+                out = cap_after(out, target_ms);
+            }
+            if self.theme.studio.use_custom_colors
+                && matches!(
+                    self.theme.studio.wallpaper.kind,
+                    rc_ui_core::theme::WallpaperKind::VideoMp4
+                        | rc_ui_core::theme::WallpaperKind::ShaderPreset
+                )
+                && !win_minimized
+                && !gm_active
+                && !is_lite
+                && (!self.theme.studio.wallpaper.pause_unfocused || win_focused)
+                && !high_hz
+            {
+                let target_ms = if self.theme.studio.wallpaper.kind
+                    == rc_ui_core::theme::WallpaperKind::VideoMp4
+                {
+                    40
+                } else {
+                    66
+                };
                 out = cap_after(out, target_ms);
             }
             if matches!(self.hub.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved)
@@ -5563,11 +6082,119 @@ impl gpui::Render for NimbusGpuiApp {
                 .into_any_element()
         };
 
+        // Drain completed async theme publish/import jobs.
+        while let Ok(msg) = self.theme_async_rx.try_recv() {
+            match msg {
+                ThemeAsyncResult::Published { code, asset_id } => {
+                    if let Some(aid) = asset_id {
+                        self.theme.studio.wallpaper.server_asset_id = Some(aid);
+                    }
+                    self.theme.studio.shared_key = Some(code.clone());
+                    let snap_cfg = self.theme.studio.clone();
+                    self.save_preset_to_my_themes(snap_cfg);
+                    self.theme_last_exported_key = Some(code.clone());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                    self.hub.push_toast_with_kind(
+                        rc_ui_core::hub::ToastKind::Success,
+                        format!("{} {code}", rc_ui_core::i18n::loc("Theme saved! Key copied:", "Тема сохранена! Ключ скопирован:")),
+                    );
+                }
+                ThemeAsyncResult::Imported { code, mut config } => {
+                    config.shared_key = Some(code.clone());
+                    self.theme.mode = UiMode::CustomGlassStudio;
+                    self.theme.studio = config.clone();
+                    self.theme_last_exported_key = Some(code.clone());
+                    self.save_preset_to_my_themes(config);
+                    self.theme_key_input.clear();
+                    self.hub.push_toast_with_kind(
+                        rc_ui_core::hub::ToastKind::Success,
+                        format!("{} {code}", rc_ui_core::i18n::loc("Applied theme", "Применена тема")),
+                    );
+                }
+                ThemeAsyncResult::Error(err) => {
+                    self.hub.push_toast_with_kind(rc_ui_core::hub::ToastKind::Error, err);
+                }
+            }
+        }
+
+        // Sync custom wallpaper / live MP4 player and free retired GPU frames.
+        let wp_paused = win_minimized
+            || gm_active
+            || is_lite
+            || (self.theme.studio.wallpaper.pause_unfocused && !win_focused);
+        let themes_dir = self.hub.api.storage().paths().themes_dir.clone();
+        self.wallpaper_player
+            .sync_config(&self.theme.studio.wallpaper, &themes_dir, wp_paused);
+        for old_img in self.wallpaper_player.drain_dropped_images() {
+            window.drop_image(old_img).ok();
+        }
+        let custom_wp_layer: Option<gpui::AnyElement> =
+            if self.theme.studio.use_custom_colors && !self.safe_mode {
+                let wp = &self.theme.studio.wallpaper;
+                let scrim_rgb = if pal.is_light { [248, 248, 252] } else { [8, 8, 12] };
+                let scrim_a = (wp.scrim_opacity.clamp(0.0, 0.88) * 255.0).round() as u8;
+                match wp.kind {
+                    rc_ui_core::theme::WallpaperKind::Default => None,
+                    rc_ui_core::theme::WallpaperKind::ShaderPreset => {
+                        let (top, bot, _glow) = crate::wallpaper::WallpaperPlayer::preset_gradient(
+                            wp.shader_preset,
+                            pal.is_light,
+                            self.wallpaper_player.anim_phase(),
+                        );
+                        Some(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(gpui::linear_gradient(
+                                    135.0,
+                                    gpui::linear_color_stop(rgba_u8(top[0], top[1], top[2], 255), 0.0),
+                                    gpui::linear_color_stop(rgba_u8(bot[0], bot[1], bot[2], 255), 1.0),
+                                ))
+                                .into_any_element(),
+                        )
+                    }
+                    rc_ui_core::theme::WallpaperKind::Image
+                    | rc_ui_core::theme::WallpaperKind::VideoMp4 => {
+                        let base_bg = rgba_u8(
+                            self.theme.studio.bg_tint[0],
+                            self.theme.studio.bg_tint[1],
+                            self.theme.studio.bg_tint[2],
+                            255,
+                        );
+                        let img_el = self.wallpaper_player.current_image().map(|img| {
+                            gpui::img(std::sync::Arc::clone(img))
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                        });
+                        Some(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(base_bg)
+                                .children(img_el)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(rgba_u8(scrim_rgb[0], scrim_rgb[1], scrim_rgb[2], scrim_a)),
+                                )
+                                .into_any_element(),
+                        )
+                    }
+                }
+            } else {
+                None
+            };
+
         let overlay_els = overlays::render_overlays(self, &snap, &pal, cx);
         // Only Windows D3D11 renders a custom HLSL backdrop shader behind a transparent root;
         // on Linux/WGPU keep the root surface painted with `pal.bg` so compositors never show
         // a transparent blurred hole through the window.
-        let root_bg = if cfg!(target_os = "windows") && !pal.is_legacy && !self.safe_mode {
+        let root_bg = if cfg!(target_os = "windows")
+            && !pal.is_legacy
+            && !self.safe_mode
+            && custom_wp_layer.is_none()
+        {
             rgba_u8(0, 0, 0, 0)
         } else {
             pal.bg
@@ -5579,9 +6206,10 @@ impl gpui::Render for NimbusGpuiApp {
             .relative()
             .size_full()
             .overflow_hidden()
-            .font_family("Golos Text")
+            .font_family(self.active_font_family())
             .bg(root_bg)
             .text_color(pal.text_primary)
+            .children(custom_wp_layer)
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.scrub_dragging = false;
                 this.vol_dragging = false;
