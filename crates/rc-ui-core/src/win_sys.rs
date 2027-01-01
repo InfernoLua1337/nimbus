@@ -352,18 +352,24 @@ pub fn is_current_process_foreground() -> bool {
     true
 }
 
-/// Returns true when another application (game, browser video, etc.) occupies the full monitor,
-/// excluding Nimbus itself, the Windows desktop, and taskbar shell windows.
+/// Returns true when another application (exclusive or borderless fullscreen game like Dota 2,
+/// F11 browser video, etc.) genuinely fills the entire monitor's client area, excluding Nimbus
+/// itself, the Windows desktop, File Explorer windows, taskbar shell windows, and maximized
+/// desktop windows.
 #[cfg(target_os = "windows")]
 pub fn is_other_app_fullscreen() -> bool {
-    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
+        SHQueryUserNotificationState,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
-        GetWindowThreadProcessId,
+        GetClassNameW, GetClientRect, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+        GetWindowRect, GetWindowThreadProcessId, IsZoomed,
     };
     unsafe {
         let fg = GetForegroundWindow();
@@ -381,13 +387,28 @@ pub fn is_other_app_fullscreen() -> bool {
             let cls = String::from_utf16_lossy(&buf[..len as usize]);
             if matches!(
                 cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "CabinetWClass"
+                    | "ExploreWClass"
+                    | "TaskListThumbnailWnd"
+                    | "Windows.UI.Core.CoreWindow"
             ) {
                 return false;
             }
         }
-        let mut wr: RECT = std::mem::zeroed();
-        if GetWindowRect(fg, &mut wr) == 0 {
+        let mut quns: QUERY_USER_NOTIFICATION_STATE = 0;
+        if SHQueryUserNotificationState(&mut quns) == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        if GetClientRect(fg, &mut cr) == 0 {
+            return false;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if ClientToScreen(fg, &mut origin) == 0 {
             return false;
         }
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
@@ -400,7 +421,20 @@ pub fn is_other_app_fullscreen() -> bool {
             return false;
         }
         let mr = mi.rcMonitor;
-        wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+        // Normal maximized windows with an auto-hidden taskbar still carry an outward DWM frame
+        // (e.g. `wr.left == -8`), whereas borderless fullscreen games (including Dota 2/SDL_app,
+        // which keep `WS_CAPTION` set) sit flush on the monitor rect with `IsZoomed == 0`.
+        if IsZoomed(fg) != 0 {
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(fg, &mut wr) != 0 && wr.left < mr.left - 2 && wr.top < mr.top - 2 {
+                return false;
+            }
+        }
+        let cl = origin.x;
+        let ct = origin.y;
+        let cright = origin.x + cr.right;
+        let cbottom = origin.y + cr.bottom;
+        cl <= mr.left + 1 && ct <= mr.top + 1 && cright >= mr.right - 1 && cbottom >= mr.bottom - 1
     }
 }
 

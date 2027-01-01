@@ -2367,10 +2367,10 @@ float4 nimbus_backdrop_fragment(NimbusFullscreenInput input) : SV_Target {
             float3 silk_col = lerp(rich_1, rich_3, 0.5 + 0.5 * sin(wp.x * 1.4 - t * 0.18));
             float cover_bloom = lobe1 * 0.62 + lobe2 * 0.52 + lobe3 * 0.44 + silk * 0.28 + 0.14;
             if (is_light) {
-                float3 pastel = lerp(float3(0.92, 0.92, 0.92), grad_col, lerp(0.84, 0.35, mono_k));
-                float3 pastel_silk = lerp(float3(0.95, 0.95, 0.95), silk_col, lerp(0.76, 0.30, mono_k));
-                color = lerp(color, pastel, saturate(ca * cover_bloom * 0.68));
-                color = lerp(color, pastel_silk, saturate(ca * silk * 0.28));
+                float3 pastel = lerp(float3(0.90, 0.90, 0.92), grad_col, lerp(0.90, 0.30, mono_k));
+                float3 pastel_silk = lerp(float3(0.94, 0.94, 0.96), silk_col, lerp(0.84, 0.28, mono_k));
+                color = lerp(color, pastel, saturate(ca * cover_bloom * 0.78));
+                color = lerp(color, pastel_silk, saturate(ca * silk * 0.34));
             } else {
                 float3 deep_base = base_lum * lerp(float3(1.0, 1.0, 1.0), rich_1 / max(luma_1, 0.12), 0.34 * (1.0 - mono_k));
                 color = lerp(color, saturate(deep_base), tint_w * 0.80);

@@ -498,10 +498,41 @@ impl NimbusGpuiApp {
             .map(|s| SeasonMode::from_storage_tag(&s))
             .unwrap_or_default();
         let mut theme = theme;
+        let mut theme_dirty = false;
+        let prev_name = theme.studio.preset_name.clone();
+        theme.studio.sanitize();
+        if theme.studio.preset_name != prev_name {
+            theme_dirty = true;
+        }
+        for p in &mut theme.saved_presets {
+            let before = (p.preset_name.clone(), p.is_light_base);
+            p.sanitize();
+            if p.preset_name != before.0 || p.is_light_base != before.1 {
+                theme_dirty = true;
+            }
+        }
+        // Keep `classic_variant` and `studio.is_light_base` coherent on startup.
+        if theme.studio.use_custom_colors {
+            let desired = if theme.studio.is_light_base {
+                rc_ui_core::theme::ClassicVariant::Light
+            } else {
+                rc_ui_core::theme::ClassicVariant::Dark
+            };
+            if theme.classic_variant != desired {
+                theme.classic_variant = desired;
+                theme_dirty = true;
+            }
+        } else if theme.studio.is_light_base != (theme.classic_variant == rc_ui_core::theme::ClassicVariant::Light) {
+            theme.studio.is_light_base = theme.classic_variant == rc_ui_core::theme::ClassicVariant::Light;
+            theme_dirty = true;
+        }
         if !st.get_json::<bool>("ui_new_glass_v4").unwrap_or(false) {
             theme.mode = UiMode::CustomGlassStudio;
-            let _ = st.set_json("ui_theme_state_v2", &theme);
             let _ = st.set_json("ui_new_glass_v4", &true);
+            theme_dirty = true;
+        }
+        if theme_dirty {
+            let _ = st.set_json("ui_theme_state_v2", &theme);
         }
         audio.set_wave_filter(wave_filter);
         audio.set_smart_mix(hub.prefs.smart_mix);
@@ -2382,12 +2413,21 @@ impl NimbusGpuiApp {
         self.save_theme();
     }
 
-    pub fn apply_saved_theme(&mut self, cfg: rc_ui_core::theme::CustomStudioConfig) {
+    pub fn apply_saved_theme(&mut self, mut cfg: rc_ui_core::theme::CustomStudioConfig) {
+        cfg.sanitize();
         self.theme.mode = UiMode::CustomGlassStudio;
-        if cfg.preset_name == "Light" && !cfg.use_custom_colors {
+        if cfg.preset_name == "Light" {
             self.theme.classic_variant = rc_ui_core::theme::ClassicVariant::Light;
-        } else if cfg.preset_name == "Dark" && !cfg.use_custom_colors {
+            cfg.is_light_base = true;
+        } else if cfg.preset_name == "Dark" {
             self.theme.classic_variant = rc_ui_core::theme::ClassicVariant::Dark;
+            cfg.is_light_base = false;
+        } else {
+            self.theme.classic_variant = if cfg.is_light_base {
+                rc_ui_core::theme::ClassicVariant::Light
+            } else {
+                rc_ui_core::theme::ClassicVariant::Dark
+            };
         }
         self.theme_last_exported_key = cfg.shared_key.clone();
         self.theme.studio = cfg;
@@ -2404,7 +2444,7 @@ impl NimbusGpuiApp {
 
     pub fn delete_saved_theme(&mut self, idx: usize) {
         if let Some(p) = self.theme.saved_presets.get(idx)
-            && (p.preset_name == "Dark" || p.preset_name == "Light")
+            && matches!(p.preset_name.as_str(), "Dark" | "Light" | "New Dark" | "New Light")
         {
             return;
         }
@@ -3597,10 +3637,14 @@ impl NimbusGpuiApp {
             let prev_liked = st.is_liked;
             let prev_tid = st.track_id;
             let prev_enabled = st.enabled;
+            let prev_hide_fs = st.hide_in_fullscreen;
             let prev_show_lyrics = st.show_lyrics;
             st.enabled = self.island_enabled;
             st.hide_in_fullscreen = self.hub.prefs.hide_island_in_fullscreen;
             st.show_lyrics = self.hub.prefs.island_show_lyrics;
+            if prev_hide_fs != st.hide_in_fullscreen {
+                island_changed = true;
+            }
             st.is_light = pal.is_light;
             st.is_playing = snap.state.is_active();
             st.is_loading = snap.state == rc_audio::PlayState::Loading;
@@ -6528,12 +6572,12 @@ impl gpui::Render for NimbusGpuiApp {
                 // Balanced frosted readability scrim: dark enough for crisp text & cards,
                 // transparent enough that the real cover art shines unmistakably behind everything.
                 let veil_bg = if pal.is_light {
-                    rgba_u8(244, 244, 246, 174)
+                    rgba_u8(246, 246, 249, 102)
                 } else {
                     rgba_u8(10, 10, 12, 126)
                 };
                 let vig_edge = if pal.is_light {
-                    rgba_u8(236, 236, 240, 110)
+                    rgba_u8(238, 238, 244, 56)
                 } else {
                     rgba_u8(6, 6, 8, 128)
                 };

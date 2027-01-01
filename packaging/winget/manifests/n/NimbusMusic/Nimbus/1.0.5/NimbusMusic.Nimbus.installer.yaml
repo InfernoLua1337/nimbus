@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+﻿# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: NimbusMusic.Nimbus
 PackageVersion: 1.0.5
@@ -19,6 +19,6 @@ ReleaseDate: 2027-01-02
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/NimbusMusic/nimbus/releases/download/v1.0.5/Nimbus-Setup.exe
-  InstallerSha256: 83AC9E8685DE9905B421D8155D3C1219D3C93CEF3F975621C30F447C6F3F5675
+  InstallerSha256: 4BE3EA8E38700F59B2B915D04175FC0D98984DDDFF649E81BA3D81895B7864DD
 ManifestType: installer
 ManifestVersion: 1.6.0

@@ -1710,10 +1710,18 @@ pub fn render_settings(
                     0 => {
                         this.theme.mode = UiMode::CustomGlassStudio;
                         this.theme.classic_variant = ClassicVariant::Dark;
+                        this.theme.studio.is_light_base = false;
+                        this.theme.studio.use_custom_colors = false;
+                        this.theme.studio.preset_name = "Dark".to_string();
+                        this.theme.studio.shared_key = None;
                     }
                     1 => {
                         this.theme.mode = UiMode::CustomGlassStudio;
                         this.theme.classic_variant = ClassicVariant::Light;
+                        this.theme.studio.is_light_base = true;
+                        this.theme.studio.use_custom_colors = false;
+                        this.theme.studio.preset_name = "Light".to_string();
+                        this.theme.studio.shared_key = None;
                     }
                     _ => {
                         this.theme.mode = UiMode::SoundCloudClassic;
@@ -3730,7 +3738,7 @@ pub fn render_settings(
                 }))
                 .child(
                     crate::assets::icon_svg(icon_path)
-                        .size(px(15.5))
+                        .size(px(16.0))
                         .flex_shrink_0()
                         .text_color(icon_col),
                 )
@@ -4863,53 +4871,78 @@ fn render_customization_section(
     let mut my_themes_col = div().w_full().flex().flex_col().gap(px(8.0));
     let mut cards_wrap = div().w_full().flex().flex_wrap().gap(px(8.0));
     for (idx, preset) in saved_presets.into_iter().enumerate() {
-        let is_builtin = preset.preset_name == "Dark" || preset.preset_name == "Light";
+        let is_builtin = matches!(
+            preset.preset_name.as_str(),
+            "Dark" | "Light" | "New Dark" | "New Light"
+        );
+        let display_name = match preset.preset_name.as_str() {
+            "New Dark" | "Dark" => loc("Dark", "Тёмная").to_string(),
+            "New Light" | "Light" => loc("Light", "Светлая").to_string(),
+            other => other.to_string(),
+        };
+        let norm_name = match preset.preset_name.as_str() {
+            "New Dark" => "Dark",
+            "New Light" => "Light",
+            other => other,
+        };
         let is_active = if let Some(ref pk) = preset.shared_key {
             active_key.as_ref() == Some(pk)
         } else {
-            active_name == preset.preset_name && active_key.is_none()
+            let cur_norm = match active_name.as_str() {
+                "New Dark" => "Dark",
+                "New Light" => "Light",
+                other => other,
+            };
+            cur_norm == norm_name && active_key.is_none()
         };
         let sw = preset.accent_color;
         let bg_sw = preset.bg_tint;
-        let p_name = preset.preset_name.clone();
         let p_key = preset.shared_key.clone();
         let p_apply = preset.clone();
         cards_wrap = cards_wrap.child(
             div()
                 .id(("my_theme_card", idx))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(12.0))
+                .min_h(px(32.0))
+                .px(px(11.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
                 .bg(if is_active { pal.accent_soft } else { pal.surface })
                 .border_1()
                 .border_color(if is_active { pal.accent } else { pal.border })
                 .flex()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.apply_saved_theme(p_apply.clone());
+                    window.set_background_appearance(backdrop_appearance(
+                        &this.theme,
+                        this.hub.prefs.transparent_window,
+                        this.safe_mode,
+                    ));
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .w(px(14.0))
-                        .h(px(14.0))
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .flex_shrink_0()
                         .rounded(px(999.0))
-                        .bg(rgba_u8(sw[0], sw[1], sw[2], 255))
-                        .border_2()
-                        .border_color(rgba_u8(bg_sw[0], bg_sw[1], bg_sw[2], 255)),
+                        .bg(rgba_u8(bg_sw[0], bg_sw[1], bg_sw[2], 255))
+                        .border_1()
+                        .border_color(rgba_u8(sw[0], sw[1], sw[2], 210)),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
+                        .justify_center()
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                 .text_color(pal.text_primary)
-                                .child(p_name),
+                                .child(display_name),
                         )
                         .children(p_key.clone().map(|k| {
                             div()
@@ -4942,10 +4975,13 @@ fn render_customization_section(
                 .children((!is_builtin).then(|| {
                     div()
                         .id(("my_theme_del", idx))
-                        .px(px(5.0))
-                        .py(px(2.0))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
                         .rounded(px(999.0))
-                        .text_size(px(11.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_color(pal.text_muted)
                         .cursor_pointer()
                         .hover(|s| s.bg(pal.surface_hover).text_color(pal.err_red))
@@ -4955,7 +4991,11 @@ fn render_customization_section(
                             this.delete_saved_theme(idx);
                             cx.notify();
                         }))
-                        .child("×")
+                        .child(
+                            crate::assets::icon_svg("icons/close.svg")
+                                .size(px(10.0))
+                                .text_color(pal.text_muted),
+                        )
                 })),
         );
     }

@@ -1,5 +1,6 @@
 //! Apple-grade floating Desktop Dynamic Island (`UpdateLayeredWindow` + `ULW_ALPHA` + `WS_EX_NOACTIVATE`).
-//! - Persistent desktop pill when `enabled` and Windows Desktop is active (`Progman` / `WorkerW` / `Shell_TrayWnd`).
+//! - Persistent floating pill when `enabled` over the desktop and non-fullscreen apps
+//!   (auto-hides inside Nimbus itself, and hides in fullscreen apps when `hide_in_fullscreen` is on).
 //! - Standalone always-popout notifications glide down smoothly over ANY window (including Nimbus) whenever
 //!   `notif_seq` increments, regardless of `enabled` (respecting `hide_in_fullscreen`).
 //! - Native DPI-aware physical pixel rendering with soft multi-layer drop shadow, translucent obsidian/pearl
@@ -13,7 +14,7 @@
 
 use parking_lot::Mutex;
 use rc_audio::AudioEngine;
-use rc_ui_core::win_sys::{is_desktop_foreground, is_other_app_fullscreen, monitor_refresh_hz};
+use rc_ui_core::win_sys::{is_current_process_foreground, is_other_app_fullscreen, monitor_refresh_hz};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -2666,8 +2667,8 @@ mod win_impl {
                 }
 
                 let fullscreen_blocked = st.hide_in_fullscreen && is_other_app_fullscreen();
-                let on_desktop = is_desktop_foreground() && !fullscreen_blocked;
-                let persistent_show = st.enabled && on_desktop;
+                let over_other_or_desktop = !is_current_process_foreground() && !fullscreen_blocked;
+                let persistent_show = st.enabled && over_other_or_desktop;
 
                 // Always track notif_seq & track_id regardless of visibility so nothing fires stale later.
                 if st.notif_seq != last_notif_seq {
@@ -2716,7 +2717,7 @@ mod win_impl {
                     latched_notif_mode = false;
                 }
 
-                if !want_visible && cur_vis < 0.015 {
+                if !want_visible && cur_vis <= 0.001 {
                     cur_vis = 0.0;
                     cur_expand_a = 0.0;
                     cur_popup_a = 0.0;
@@ -2858,14 +2859,15 @@ mod win_impl {
 
                 let k_size = 1.0 - (-15.0 * dt).exp();
                 let k_fade = 1.0 - (-18.0 * dt).exp();
-                let k_vis = 1.0 - (-18.0 * dt).exp();
                 let k_color = 1.0 - (-8.0 * dt).exp();
                 let k_hover = 1.0 - (-22.0 * dt).exp();
 
                 let tgt_vis = if want_visible { 1.0 } else { 0.0 };
-                cur_vis = lerp(cur_vis, tgt_vis, k_vis);
-                if (tgt_vis - cur_vis).abs() < 0.005 {
-                    cur_vis = tgt_vis;
+                let vis_step = if want_visible { dt / 0.28 } else { dt / 0.26 };
+                if want_visible {
+                    cur_vis = (cur_vis + vis_step).min(1.0);
+                } else {
+                    cur_vis = (cur_vis - vis_step).max(0.0);
                 }
 
                 cur_w = lerp(cur_w, tw, k_size);
@@ -2974,7 +2976,15 @@ mod win_impl {
                 }
 
                 let pill_x_log = (CANVAS_W_LOG - cur_w) * 0.5;
-                let pill_y_log = lerp(-cur_h - 4.0, PILL_TOP, cur_vis);
+                // Smooth Dynamic Island slide into/out of the top screen bezel:
+                // keep the capsule solid while gliding across the top edge and only fade out
+                // softly during the final 28% once nearly tucked behind the monitor border.
+                let vis_eased = cur_vis * cur_vis * (3.0 - 2.0 * cur_vis);
+                let vis_alpha_lin = (cur_vis / 0.28).clamp(0.0, 1.0);
+                let vis_alpha = vis_alpha_lin * vis_alpha_lin * (3.0 - 2.0 * vis_alpha_lin);
+                let screen_top_y = PILL_TOP - SCREEN_TOP_LOG;
+                let hidden_y_log = screen_top_y - cur_h - 6.0;
+                let pill_y_log = lerp(hidden_y_log, PILL_TOP, vis_eased);
                 let is_expanded = persistent_show && cur_h >= 100.0;
 
                 *CUR_GEOM.lock() = IslandGeom {
@@ -3768,7 +3778,7 @@ mod win_impl {
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: (cur_vis * 255.0).round().clamp(0.0, 255.0) as u8,
+                    SourceConstantAlpha: (vis_alpha * 255.0).round().clamp(0.0, 255.0) as u8,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 UpdateLayeredWindow(

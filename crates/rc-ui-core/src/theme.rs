@@ -849,6 +849,13 @@ impl CustomStudioConfig {
         } else if self.preset_name == "New Light" {
             self.preset_name = "Light".to_string();
         }
+        if !self.use_custom_colors {
+            if self.preset_name == "Light" {
+                self.is_light_base = true;
+            } else if self.preset_name == "Dark" {
+                self.is_light_base = false;
+            }
+        }
         self.blur_strength = finite_or(self.blur_strength, 0.72, 0.0, 1.0);
         self.panel_opacity = finite_or(self.panel_opacity, 0.72, 0.05, 1.0);
         self.border_opacity = finite_or(self.border_opacity, 0.18, 0.0, 0.6);

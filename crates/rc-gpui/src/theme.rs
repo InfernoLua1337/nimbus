@@ -406,38 +406,40 @@ pub fn palette_from_theme(
     let btn_r = theme.studio.button_rounding.clamp(8.0, 20.0);
 
     if is_light {
-        let base_bg = adaptive_tint_rgb(238, acc_rgb, 0.22, cover_class);
-        let glass_rgb = adaptive_tint_rgb(250, acc_rgb, 0.08, cover_class);
-        let glass_elev_rgb = adaptive_tint_rgb(252, acc_rgb, 0.12, cover_class);
-        let card_rgb = adaptive_tint_rgb(252, acc_rgb, 0.07, cover_class);
-        let card_hov_rgb = adaptive_tint_rgb(255, acc_rgb, 0.10, cover_class);
-        let surface_rgb = adaptive_tint_rgb(26, acc_rgb, 0.10, cover_class);
-        let surface_hov_rgb = adaptive_tint_rgb(26, acc_rgb, 0.14, cover_class);
-        let border_rgb = adaptive_tint_rgb(24, acc_rgb, 0.12, cover_class);
-        let rim_rgb = adaptive_tint_rgb(24, acc_rgb, 0.10, cover_class);
-        let text_sec_rgb = adaptive_tint_rgb(82, acc_rgb, 0.06, cover_class);
-        let text_mut_rgb = adaptive_tint_rgb(122, acc_rgb, 0.05, cover_class);
-        let pill_act_rgb = adaptive_tint_rgb(22, acc_rgb, 0.10, cover_class);
-        let bg_a = if allow_transp { 216 } else { 255 };
+        // Airy Apple Liquid Glass light mode: let the track's blurred cover colors glow cleanly
+        // through translucent pearl cards instead of washing everything in thick opaque gray.
+        let base_bg = adaptive_tint_rgb(244, acc_rgb, 0.10, cover_class);
+        let glass_rgb = adaptive_tint_rgb(252, acc_rgb, 0.045, cover_class);
+        let glass_elev_rgb = adaptive_tint_rgb(254, acc_rgb, 0.07, cover_class);
+        let card_rgb = adaptive_tint_rgb(253, acc_rgb, 0.035, cover_class);
+        let card_hov_rgb = adaptive_tint_rgb(255, acc_rgb, 0.06, cover_class);
+        let surface_rgb = adaptive_tint_rgb(24, acc_rgb, 0.08, cover_class);
+        let surface_hov_rgb = adaptive_tint_rgb(24, acc_rgb, 0.12, cover_class);
+        let border_rgb = adaptive_tint_rgb(24, acc_rgb, 0.10, cover_class);
+        let rim_rgb = adaptive_tint_rgb(255, acc_rgb, 0.08, cover_class);
+        let text_sec_rgb = adaptive_tint_rgb(68, acc_rgb, 0.05, cover_class);
+        let text_mut_rgb = adaptive_tint_rgb(106, acc_rgb, 0.04, cover_class);
+        let pill_act_rgb = adaptive_tint_rgb(22, acc_rgb, 0.12, cover_class);
+        let bg_a = if allow_transp { 208 } else { 255 };
         GpuiPalette {
             is_light: true,
             is_legacy: false,
             bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], bg_a),
             topbar_bg: rgba_u8(base_bg[0], base_bg[1], base_bg[2], 0),
-            player_bg: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 234),
-            glass: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 168),
-            glass_elevated: rgba_u8(glass_elev_rgb[0], glass_elev_rgb[1], glass_elev_rgb[2], 218),
-            glass_rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 54),
-            card: rgba_u8(card_rgb[0], card_rgb[1], card_rgb[2], 158),
-            card_hover: rgba_u8(card_hov_rgb[0], card_hov_rgb[1], card_hov_rgb[2], 208),
-            surface: rgba_u8(surface_rgb[0], surface_rgb[1], surface_rgb[2], 20),
-            surface_hover: rgba_u8(surface_hov_rgb[0], surface_hov_rgb[1], surface_hov_rgb[2], 36),
-            border: rgba_u8(border_rgb[0], border_rgb[1], border_rgb[2], 30),
-            text_primary: rgba_u8(20, 20, 20, 255),
+            player_bg: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 212),
+            glass: rgba_u8(glass_rgb[0], glass_rgb[1], glass_rgb[2], 136),
+            glass_elevated: rgba_u8(glass_elev_rgb[0], glass_elev_rgb[1], glass_elev_rgb[2], 194),
+            glass_rim: rgba_u8(rim_rgb[0], rim_rgb[1], rim_rgb[2], 112),
+            card: rgba_u8(card_rgb[0], card_rgb[1], card_rgb[2], 124),
+            card_hover: rgba_u8(card_hov_rgb[0], card_hov_rgb[1], card_hov_rgb[2], 178),
+            surface: rgba_u8(surface_rgb[0], surface_rgb[1], surface_rgb[2], 18),
+            surface_hover: rgba_u8(surface_hov_rgb[0], surface_hov_rgb[1], surface_hov_rgb[2], 34),
+            border: rgba_u8(border_rgb[0], border_rgb[1], border_rgb[2], 26),
+            text_primary: rgba_u8(18, 18, 22, 255),
             text_secondary: rgba_u8(text_sec_rgb[0], text_sec_rgb[1], text_sec_rgb[2], 255),
             text_muted: rgba_u8(text_mut_rgb[0], text_mut_rgb[1], text_mut_rgb[2], 255),
             accent: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 255),
-            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 62),
+            accent_soft: rgba_u8(acc_rgb[0], acc_rgb[1], acc_rgb[2], 58),
             accent_rgb: acc_rgb,
             accent_fg: contrast_fg(acc_rgb),
             pill_active_bg: rgba_u8(pill_act_rgb[0], pill_act_rgb[1], pill_act_rgb[2], 255),

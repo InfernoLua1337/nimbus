@@ -28,8 +28,8 @@ Tags:
 ReleaseNotes: |-
   - Unified playlist detail view with vibe-matched recommendations and chunked >500-track creation
   - Freshmen wave mode with SQLite growth snapshots and stricter artist/reupload filtering
-  - Lyrics parser v14: LRCLIB word-sync, Kugou LRC, consensus timing, PCM auto-sync, and Alt+Click align
-  - Blurred cover backdrop, Jam pending/bloom animations, keyboard shortcuts card & cache breakdown
+  - Word-synced lyrics (LRCLIB & Kugou), consensus timing, PCM auto-sync, and Alt+Click align
+  - Blurred cover backdrop, Light/Dark theme & glass fix, Dynamic Island slide-up fullscreen hide, Jam animations & cache breakdown
   - Expanded EN/RU localization, nimbusmusic.online domain migration, and log rotation
   - Spotify comma-artist import fix, Yandex HTTP 451 handling, reliability fixes & full Clippy pass
 ReleaseNotesUrl: https://github.com/NimbusMusic/nimbus/releases/tag/v1.0.5
