@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://allah-agency.lol">Сайт</a>
+  <a href="https://nimbusmusic.online">Сайт</a>
   &nbsp;&nbsp;&nbsp;
   <a href="https://github.com/NimbusMusic/nimbus/releases/latest">Скачать</a>
   &nbsp;&nbsp;&nbsp;
@@ -36,7 +36,7 @@ SoundCloud в браузере спокойно съедает под гигаб
 
 ## Скачать
 
-Скачать можно с [официального сайта](https://allah-agency.lol) или напрямую из [GitHub Releases](https://github.com/NimbusMusic/nimbus/releases/latest) (Windows 10 и 11 x64). Новости и свежие сборки публикуются в [Telegram-канале](https://t.me/nimbusclient).
+Скачать можно с [официального сайта](https://nimbusmusic.online) или напрямую из [GitHub Releases](https://github.com/NimbusMusic/nimbus/releases/latest) (Windows 10 и 11 x64). Новости и свежие сборки публикуются в [Telegram-канале](https://t.me/nimbusclient).
 
 - **Установщик:** `Nimbus-Setup.exe` (ставит приложение, регистрирует `nimbus://` и создаёт ярлыки; без прав администратора).
 - **Portable:** `Nimbus-Portable.zip` (внутри `nimbus.exe` и пустой `portable.flag`, настройки и кэш хранятся рядом в этой же папке).
@@ -142,7 +142,7 @@ cargo build --release -p rc-app --locked
 Lightweight native SoundCloud desktop client for Windows 10 and 11, built with **Rust** and **GPUI (D3D11)**. Starts instantly, renders smoothly at your monitor's refresh rate, and avoids keeping a full Chromium tab running in the background.
 
 <p align="center">
-  <a href="https://allah-agency.lol">Website</a>
+  <a href="https://nimbusmusic.online">Website</a>
   &nbsp;&nbsp;&nbsp;
   <a href="https://github.com/NimbusMusic/nimbus/releases/latest">Download</a>
   &nbsp;&nbsp;&nbsp;
@@ -153,7 +153,7 @@ Lightweight native SoundCloud desktop client for Windows 10 and 11, built with *
 
 ### Download
 
-Grab the latest Windows 10/11 x64 build from the [website](https://allah-agency.lol) or [GitHub Releases](https://github.com/NimbusMusic/nimbus/releases/latest).
+Grab the latest Windows 10/11 x64 build from the [website](https://nimbusmusic.online) or [GitHub Releases](https://github.com/NimbusMusic/nimbus/releases/latest).
 
 - **Installer:** `Nimbus-Setup.exe` - per-user Inno Setup installer (no admin required), creates shortcuts and registers `nimbus://`.
 - **Portable:** `Nimbus-Portable.zip` - contains `nimbus.exe` and an empty `portable.flag` so settings, DB, and cache stay in the same folder.
