@@ -34,6 +34,7 @@ thread_local! {
     static SEARCH_RANK_CACHE: RefCell<SearchRankCache> = RefCell::new(SearchRankCache::default());
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum BestSearchResult {
     Track(usize, Track),
@@ -97,8 +98,7 @@ fn tokenize(s: &str) -> Vec<String> {
 /// hyphenated artist names like `"Jay-Z"` or `"Alt-J"`.
 fn split_query_segments(query: &str) -> (Vec<String>, bool) {
     let replaced = query
-        .replace('—', "\u{0}")
-        .replace('–', "\u{0}")
+        .replace(['—', '–'], "\u{0}")
         .replace(" - ", "\u{0}");
     let parts: Vec<String> = replaced
         .split('\u{0}')
@@ -658,6 +658,7 @@ fn section_heading_row(
     row.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn artist_card(
     app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
@@ -902,7 +903,7 @@ fn render_top_result_card(
                     .absolute()
                     .inset_0()
                     .rounded(px(22.0))
-                    .bg(hero_wash.clone())
+                    .bg(hero_wash)
             }))
             .flex()
             .flex_col()

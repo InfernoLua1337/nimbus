@@ -39,6 +39,26 @@ impl ProbeEndpointState {
             Self::Unreachable => "нет соединения".to_string(),
         }
     }
+
+    pub fn label_en(self) -> String {
+        match self {
+            Self::Healthy => "reachable".to_string(),
+            Self::Unauthorized => "auth required (401)".to_string(),
+            Self::Forbidden => "restricted (403)".to_string(),
+            Self::RateLimited => "rate limited (429)".to_string(),
+            Self::ServerError(code) => format!("server error ({code})"),
+            Self::Timeout => "timeout".to_string(),
+            Self::Unreachable => "unreachable".to_string(),
+        }
+    }
+
+    pub fn label(self) -> String {
+        if crate::is_russian() {
+            self.label_ru()
+        } else {
+            self.label_en()
+        }
+    }
 }
 
 pub fn classify_http_probe(
@@ -125,27 +145,48 @@ pub async fn run_quick_selftest(net: &NetClient, auto_recover: bool) -> QuickSel
     );
     let ok = api_ok && cdn_edge_ok;
 
+    let ms = crate::loc("ms", "мс");
     let message = if ok {
         if cdn_state == ProbeEndpointState::Forbidden {
-            format!("Транспорт и API доступны · CDN edge отвечает (требуется подписанный поток) · {ping_ms} мс")
+            format!(
+                "{} · {ping_ms} {ms}",
+                crate::loc(
+                    "Transport and API reachable · CDN edge responded (signed stream required)",
+                    "Транспорт и API доступны · CDN edge отвечает (требуется подписанный поток)",
+                )
+            )
         } else {
-            format!("API и аудиосервер доступны · {ping_ms} мс")
+            format!(
+                "{} · {ping_ms} {ms}",
+                crate::loc(
+                    "API and audio server reachable",
+                    "API и аудиосервер доступны",
+                )
+            )
         }
     } else if api_state == ProbeEndpointState::RateLimited
         || cdn_state == ProbeEndpointState::RateLimited
     {
         format!(
-            "Узел достигнут, но SoundCloud ограничил частоту запросов (HTTP 429) · {ping_ms} мс"
+            "{} · {ping_ms} {ms}",
+            crate::loc(
+                "Endpoint reached, but SoundCloud rate-limited requests (HTTP 429)",
+                "Узел достигнут, но SoundCloud ограничил частоту запросов (HTTP 429)",
+            )
         )
     } else if api_state == ProbeEndpointState::Forbidden {
         format!(
-            "Узел API достигнут, но доступ запрещён (HTTP 403 - проверь прокси/регион) · {ping_ms} мс"
+            "{} · {ping_ms} {ms}",
+            crate::loc(
+                "API reached, but access is forbidden (HTTP 403 - check proxy/region)",
+                "Узел API достигнут, но доступ запрещён (HTTP 403 - проверь прокси/регион)",
+            )
         )
     } else {
         format!(
-            "API: {} · CDN: {} · {ping_ms} мс",
-            api_state.label_ru(),
-            cdn_state.label_ru()
+            "API: {} · CDN: {} · {ping_ms} {ms}",
+            api_state.label(),
+            cdn_state.label()
         )
     };
 

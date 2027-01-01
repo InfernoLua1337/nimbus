@@ -340,7 +340,7 @@ fn make_glyph_icon(glyph: Glyph) -> windows::Win32::UI::WindowsAndMessaging::HIC
         if !bits.is_null() {
             std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
         }
-        let mask_bytes = vec![0u8; (S * S) / 8];
+        let mask_bytes = [0u8; (S * S) / 8];
         let hbm_mask = CreateBitmap(S as i32, S as i32, 1, 1, Some(mask_bytes.as_ptr() as *const _));
         let info = ICONINFO {
             fIcon: true.into(),

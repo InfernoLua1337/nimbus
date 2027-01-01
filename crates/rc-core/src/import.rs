@@ -19,11 +19,11 @@ impl ExternalPlatform {
     pub fn title(self) -> &'static str {
         match self {
             Self::Spotify => "Spotify",
-            Self::YandexMusic => "Яндекс Музыка",
-            Self::VkMusic => "VK Музыка",
+            Self::YandexMusic => rc_net::loc("Yandex Music", "Яндекс Музыка"),
+            Self::VkMusic => rc_net::loc("VK Music", "VK Музыка"),
             Self::Deezer => "Deezer",
             Self::YouTubeMusic => "YouTube Music",
-            Self::File => "Файл",
+            Self::File => rc_net::loc("File", "Файл"),
         }
     }
 }
@@ -243,11 +243,11 @@ pub fn parse_external_playlist_html(
     out
 }
 
+type YandexPlaylistPage = (Option<String>, Option<usize>, usize, Vec<ImportedTrackStub>);
+
 /// Parses a Yandex Music public API playlist JSON payload (`api.music.yandex.net`).
 /// Returns `(playlist_title, total_track_count, raw_entry_count, parsed_stubs)`.
-fn parse_yandex_api_playlist_json(
-    raw: &str,
-) -> Result<(Option<String>, Option<usize>, usize, Vec<ImportedTrackStub>)> {
+fn parse_yandex_api_playlist_json(raw: &str) -> Result<YandexPlaylistPage> {
     let val: serde_json::Value = serde_json::from_str(raw)?;
     let result = val
         .get("result")
@@ -330,7 +330,17 @@ async fn yandex_api_playlist(
 
     let resp = api.net().get_bytes(base.as_str(), &[]).await?;
     if !resp.status.is_success() {
-        bail!("Яндекс Музыка API: HTTP {}", resp.status.as_u16());
+        let code = resp.status.as_u16();
+        if code == 451 {
+            bail!(
+                "{}",
+                rc_net::loc(
+                    "Yandex Music API: HTTP 451 (geo-blocked). If a VPN is enabled, disable it or exclude api.music.yandex.net and music.yandex.ru.",
+                    "Яндекс Музыка API: HTTP 451 (геоблокировка). Если включён VPN, выключи его или добавь api.music.yandex.net и music.yandex.ru в исключения VPN.",
+                )
+            );
+        }
+        bail!("Яндекс Музыка API: HTTP {code}");
     }
     let (playlist_title, total_count, first_raw_len, mut stubs) =
         parse_yandex_api_playlist_json(&resp.text()?)?;
@@ -422,10 +432,19 @@ where
                         if let Some(Err(e)) = other {
                             return Err(e);
                         }
+                        let code = resp.status.as_u16();
+                        if code == 451 {
+                            bail!(
+                                "{}",
+                                rc_net::loc(
+                                    "Yandex Music: HTTP 451 (geo-blocked). Disable your VPN or exclude music.yandex.ru and api.music.yandex.net.",
+                                    "Яндекс Музыка: HTTP 451 (геоблокировка). Выключи VPN или добавь music.yandex.ru и api.music.yandex.net в исключения VPN.",
+                                )
+                            );
+                        }
                         bail!(
-                            "{}: HTTP {}. Проверь, что плейлист публичный и ссылка верная.",
+                            "{}: HTTP {code}. Проверь, что плейлист публичный и ссылка верная.",
                             platform.title(),
-                            resp.status.as_u16()
                         );
                     }
                     let html = resp.text()?;
@@ -464,6 +483,9 @@ where
                 }
                 tracks
             } else {
+                if platform == ExternalPlatform::Spotify {
+                    playlist_title = extract_spotify_playlist_title(&html);
+                }
                 parse_external_playlist_html(platform, &html)
             }
         }
@@ -657,6 +679,9 @@ where
             let on_progress = on_progress.clone();
             let cancel = cancel_inner.clone();
             async move {
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
                 if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return None;
                 }
@@ -698,7 +723,7 @@ where
                 ))
             }
         })
-        .buffer_unordered(6)
+        .buffer_unordered(2)
         .filter_map(|item| async move { item })
         .collect()
         .await;
@@ -782,6 +807,18 @@ fn token_overlap(a: &str, b: &str) -> f32 {
     hits as f32 / ta.len() as f32
 }
 
+fn extract_spotify_playlist_title(html: &str) -> Option<String> {
+    let json_str = extract_next_data_json(html)?;
+    let val = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
+    let entity = val.pointer("/props/pageProps/state/data/entity")?;
+    entity
+        .get("name")
+        .or_else(|| entity.get("title"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace('\u{00a0}', " ").trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn collect_spotify_tracklist(val: &serde_json::Value, out: &mut Vec<ImportedTrackStub>) {
     match val {
         serde_json::Value::Object(map) => {
@@ -791,12 +828,21 @@ fn collect_spotify_tracklist(val: &serde_json::Value, out: &mut Vec<ImportedTrac
                         .get("title")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .trim();
-                    let artist = item
+                        .replace('\u{00a0}', " ");
+                    let title = title.trim();
+                    let raw_artist = item
                         .get("subtitle")
                         .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    // Spotify separates multiple artists with `,\u{00a0}` — split before replacing
+                    // NBSP so solo/band names containing regular `, ` (e.g. "Tyler, The Creator")
+                    // stay intact.
+                    let artist = raw_artist
+                        .split(",\u{00a0}")
+                        .next()
                         .unwrap_or("")
-                        .trim();
+                        .replace('\u{00a0}', " ");
+                    let artist = artist.trim();
                     let dur = item
                         .get("duration")
                         .and_then(|v| v.as_u64())
@@ -1079,11 +1125,15 @@ mod tests {
             normalize_public_playlist_url(ExternalPlatform::Spotify, intl),
             "https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"
         );
-        let alt_html = r#"<script type="application/json" nonce="xyz" id="__NEXT_DATA__">{"props":{"trackList":[{"title":"Nightcall","subtitle":"Kavinsky","duration":258000}]}}</script>"#;
+        let alt_html = r#"<script type="application/json" nonce="xyz" id="__NEXT_DATA__">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Today’s Top Hits","trackList":[{"title":"Nightcall","subtitle":"Kavinsky,\u00a0Lovefoxxx","duration":258000}]}}}}}}</script>"#;
         let alt_stubs = parse_external_playlist_html(ExternalPlatform::Spotify, alt_html);
         assert_eq!(alt_stubs.len(), 1);
         assert_eq!(alt_stubs[0].title, "Nightcall");
         assert_eq!(alt_stubs[0].artist, "Kavinsky");
+        assert_eq!(
+            extract_spotify_playlist_title(alt_html).as_deref(),
+            Some("Today’s Top Hits")
+        );
     }
 
     #[test]

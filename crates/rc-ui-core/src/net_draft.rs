@@ -194,8 +194,11 @@ impl NetConfigDraft {
         }
 
         if cfg.mode == NetMode::UpstreamProxy && cfg.upstream_proxy.is_none() {
-            let msg = "Для режима «Прокси» укажи адрес прокси (socks5://, http:// или https://)."
-                .to_string();
+            let msg = crate::i18n::loc(
+                "For Proxy mode, enter a proxy URL (socks5://, http://, or https://).",
+                "Для режима «Прокси» укажи адрес прокси (socks5://, http:// или https://).",
+            )
+            .to_string();
             self.last_validation_error = Some(msg.clone());
             self.dirty = true;
             return Err(msg);

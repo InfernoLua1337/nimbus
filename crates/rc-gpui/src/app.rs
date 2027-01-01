@@ -241,11 +241,12 @@ pub enum ThemeAsyncResult {
     },
     Imported {
         code: String,
-        config: rc_ui_core::theme::CustomStudioConfig,
+        config: Box<rc_ui_core::theme::CustomStudioConfig>,
     },
     Error(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum ContextMenuKind {
     Track(rc_core::Track),
@@ -341,8 +342,12 @@ pub struct NimbusGpuiApp {
     pub mouse_pos: [f32; 2],
     pub viewport_size: [f32; 2],
     pub animated_accent: [f32; 3],
+    pub animated_accent_2: [f32; 3],
+    pub animated_accent_3: [f32; 3],
     last_stable_accent: Option<[u8; 3]>,
     last_stable_cover_class: Option<rc_ui_core::theme::CoverColorClass>,
+    last_stable_cover_palette: Option<rc_ui_core::theme::CoverPalette>,
+    last_stable_cover_grid: Option<rc_ui_core::theme::CoverGrid>,
     cover_palette_snapped: bool,
     pub hovered_cover_accent: Option<[u8; 3]>,
     pub animated_mood_rgb: [f32; 3],
@@ -388,6 +393,14 @@ pub struct NimbusGpuiApp {
     pub cover_cur_url: String,
     pub cover_cur_image: Option<Arc<gpui::Image>>,
     pub cover_fade_t: f32,
+    cover_prev_blurred: Option<Arc<gpui::RenderImage>>,
+    cover_cur_blurred: Option<Arc<gpui::RenderImage>>,
+    cover_blurred_url: String,
+    cover_blurred_fade_t: f32,
+    cover_blurred_gen: u64,
+    cover_blurred_tx: std::sync::mpsc::Sender<(u64, String, Option<Arc<gpui::RenderImage>>)>,
+    cover_blurred_rx: std::sync::mpsc::Receiver<(u64, String, Option<Arc<gpui::RenderImage>>)>,
+    cover_blurred_dropped: Vec<Arc<gpui::RenderImage>>,
     pub np_meta_prev: Option<(String, String)>,
     pub np_meta_cur_key: (u64, String, String),
     pub np_meta_fade_t: f32,
@@ -473,6 +486,7 @@ impl NimbusGpuiApp {
         tray_rx: Option<Receiver<TrayCommand>>,
         tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
     ) -> Self {
+        let (cover_blurred_tx, cover_blurred_rx) = std::sync::mpsc::channel();
         let (theme_async_tx, theme_async_rx) = std::sync::mpsc::channel();
         let cached_output_devices = audio.list_output_devices();
         let st = hub.api.storage();
@@ -489,7 +503,7 @@ impl NimbusGpuiApp {
             let _ = st.set_json("ui_theme_state_v2", &theme);
             let _ = st.set_json("ui_new_glass_v4", &true);
         }
-        audio.set_wave_filter(wave_filter.clone());
+        audio.set_wave_filter(wave_filter);
         audio.set_smart_mix(hub.prefs.smart_mix);
         let mut anims = TransitionManager::new(hub.prefs.animations_enabled);
         anims.trigger(AnimSlot::AppReveal, 0.0, 1.0, AnimKind::AppReveal);
@@ -722,8 +736,12 @@ impl NimbusGpuiApp {
             mouse_pos: [680.0, 260.0],
             viewport_size: [1320.0, 820.0],
             animated_accent: [112.0, 112.0, 112.0],
+            animated_accent_2: [112.0, 112.0, 112.0],
+            animated_accent_3: [112.0, 112.0, 112.0],
             last_stable_accent: None,
             last_stable_cover_class: None,
+            last_stable_cover_palette: None,
+            last_stable_cover_grid: None,
             cover_palette_snapped: false,
             hovered_cover_accent: None,
             animated_mood_rgb: [112.0, 112.0, 112.0],
@@ -769,6 +787,14 @@ impl NimbusGpuiApp {
             cover_cur_url: String::new(),
             cover_cur_image: None,
             cover_fade_t: 1.0,
+            cover_prev_blurred: None,
+            cover_cur_blurred: None,
+            cover_blurred_url: String::new(),
+            cover_blurred_fade_t: 1.0,
+            cover_blurred_gen: 0,
+            cover_blurred_tx,
+            cover_blurred_rx,
+            cover_blurred_dropped: Vec::new(),
             np_meta_prev: None,
             np_meta_cur_key: (0, String::new(), String::new()),
             np_meta_fade_t: 1.0,
@@ -1118,37 +1144,37 @@ impl NimbusGpuiApp {
     fn current_queue_origin(&self) -> String {
         use rc_ui_core::prefs::{LibraryTab, NavPage};
         match self.hub.page {
-            NavPage::Home => "Главная".to_string(),
-            NavPage::Feed => "Лента".to_string(),
-            NavPage::Reels => "Рилсы".to_string(),
-            NavPage::Friends => "Друзья".to_string(),
-            NavPage::Search => "Поиск".to_string(),
-            NavPage::Stats => "Итоги".to_string(),
-            NavPage::TrackDetail => "Трек".to_string(),
+            NavPage::Home => loc("Home", "Главная").to_string(),
+            NavPage::Feed => loc("Feed", "Лента").to_string(),
+            NavPage::Reels => loc("Reels", "Рилсы").to_string(),
+            NavPage::Friends => loc("Friends", "Друзья").to_string(),
+            NavPage::Search => loc("Search", "Поиск").to_string(),
+            NavPage::Stats => loc("Recap", "Итоги").to_string(),
+            NavPage::TrackDetail => loc("Track", "Трек").to_string(),
             NavPage::Artist => self
                 .hub
                 .current_artist
                 .as_ref()
                 .map(|a| a.profile.display_name().to_string())
                 .filter(|s| !s.is_empty())
-                .map(|n| format!("Артист · {n}"))
-                .unwrap_or_else(|| "Артист".to_string()),
+                .map(|n| format!("{} · {n}", loc("Artist", "Артист")))
+                .unwrap_or_else(|| loc("Artist", "Артист").to_string()),
             NavPage::PlaylistDetail => self
                 .hub
                 .current_playlist
                 .as_ref()
                 .map(|p| p.title.clone())
                 .filter(|s| !s.is_empty())
-                .map(|t| format!("Плейлист · {t}"))
-                .unwrap_or_else(|| "Плейлист".to_string()),
+                .map(|t| format!("{} · {t}", loc("Playlist", "Плейлист")))
+                .unwrap_or_else(|| loc("Playlist", "Плейлист").to_string()),
             NavPage::Library => match self.hub.library_tab {
-                LibraryTab::Likes => "Лайки".to_string(),
-                LibraryTab::Playlists => "Плейлисты".to_string(),
-                LibraryTab::History => "История".to_string(),
-                LibraryTab::Offline => "Офлайн".to_string(),
-                LibraryTab::Local => "Локальные".to_string(),
+                LibraryTab::Likes => loc("Likes", "Лайки").to_string(),
+                LibraryTab::Playlists => loc("Playlists", "Плейлисты").to_string(),
+                LibraryTab::History => loc("History", "История").to_string(),
+                LibraryTab::Offline => loc("Offline", "Офлайн").to_string(),
+                LibraryTab::Local => loc("Local PC", "Локальные").to_string(),
             },
-            NavPage::Settings => "Очередь".to_string(),
+            NavPage::Settings => loc("Queue", "Очередь").to_string(),
         }
     }
 
@@ -1247,7 +1273,7 @@ impl NimbusGpuiApp {
             return;
         }
         self.audio
-            .enqueue_next_from(track, Some("Вручную · далее".to_string()));
+            .enqueue_next_from(track, Some(loc("Manual · next", "Вручную · далее").to_string()));
         self.hub.push_toast_with_kind(
             rc_ui_core::hub::ToastKind::Success,
             loc("Queued next", "Будет играть следующим"),
@@ -1274,7 +1300,7 @@ impl NimbusGpuiApp {
             return;
         }
         self.audio
-            .enqueue_end_from(track, Some("Вручную".to_string()));
+            .enqueue_end_from(track, Some(loc("Manual", "Вручную").to_string()));
         self.hub.push_toast_with_kind(
             rc_ui_core::hub::ToastKind::Success,
             loc("Added to queue", "Добавлено в очередь"),
@@ -1406,44 +1432,44 @@ impl NimbusGpuiApp {
         }
 
         let desired_discord_activity: Option<String> = if self.karaoke_mode {
-            Some("В караоке".to_string())
+            Some(loc("In Karaoke", "В караоке").to_string())
         } else {
             let label = match self.hub.page {
                 NavPage::Home => {
                     if self.audio.snapshot().auto_radio {
-                        "Моя волна".to_string()
+                        loc("My Wave", "Моя волна").to_string()
                     } else {
-                        "Главная".to_string()
+                        loc("Home", "Главная").to_string()
                     }
                 }
-                NavPage::Feed => "Лента".to_string(),
-                NavPage::Reels => "Листает Рилсы".to_string(),
-                NavPage::Friends => "Друзья".to_string(),
-                NavPage::Library => "Медиатека".to_string(),
-                NavPage::Search => "Поиск".to_string(),
-                NavPage::Stats => "Итоги года".to_string(),
+                NavPage::Feed => loc("Feed", "Лента").to_string(),
+                NavPage::Reels => loc("Browsing Reels", "Листает Рилсы").to_string(),
+                NavPage::Friends => loc("Friends", "Друзья").to_string(),
+                NavPage::Library => loc("Library", "Медиатека").to_string(),
+                NavPage::Search => loc("Search", "Поиск").to_string(),
+                NavPage::Stats => loc("Year Recap", "Итоги года").to_string(),
                 NavPage::TrackDetail => self
                     .hub
                     .current_track_detail
                     .as_ref()
                     .map(|t| t.title.trim())
                     .filter(|s| !s.is_empty())
-                    .map(|title| format!("Трек · {title}"))
-                    .unwrap_or_else(|| "Страница трека".to_string()),
+                    .map(|title| format!("{} · {title}", loc("Track", "Трек")))
+                    .unwrap_or_else(|| loc("Track page", "Страница трека").to_string()),
                 NavPage::Artist => self
                     .hub
                     .current_artist
                     .as_ref()
                     .map(|a| a.profile.display_name().trim())
                     .filter(|s| !s.is_empty())
-                    .map(|name| format!("Артист · {name}"))
-                    .unwrap_or_else(|| "Профиль артиста".to_string()),
+                    .map(|name| format!("{} · {name}", loc("Artist", "Артист")))
+                    .unwrap_or_else(|| loc("Artist profile", "Профиль артиста").to_string()),
                 NavPage::PlaylistDetail => self
                     .hub
                     .current_playlist
                     .as_ref()
                     .map(|pl| {
-                        let kind = pl.release_kind_ru();
+                        let kind = loc(pl.release_kind_en(), pl.release_kind_ru());
                         let title = pl.title.trim();
                         if !title.is_empty() {
                             format!("{kind} · {title}")
@@ -1451,8 +1477,8 @@ impl NimbusGpuiApp {
                             kind.to_string()
                         }
                     })
-                    .unwrap_or_else(|| "Плейлист".to_string()),
-                NavPage::Settings => "Настройки".to_string(),
+                    .unwrap_or_else(|| loc("Playlist", "Плейлист").to_string()),
+                NavPage::Settings => loc("Settings", "Настройки").to_string(),
             };
             Some(label)
         };
@@ -1468,10 +1494,16 @@ impl NimbusGpuiApp {
                 .lock()
                 .push_command(crate::island::IslandCommand::OpenMain);
             self.hub.navigate_to(NavPage::Friends);
+            crate::views::overlays::notify_jam_joining(&join_code);
             self.hub.jam_join_room(&join_code);
+            self.jam_popover_open = true;
             self.hub.push_toast_with_kind(
                 rc_ui_core::hub::ToastKind::Info,
-                format!("Подключаюсь к Jam {join_code} из Discord..."),
+                format!(
+                    "{} {join_code} {}...",
+                    loc("Joining Jam", "Подключаюсь к Jam"),
+                    loc("from Discord", "из Discord")
+                ),
             );
         }
 
@@ -2041,7 +2073,11 @@ impl NimbusGpuiApp {
                             Err(e) => {
                                 busy.store(false, std::sync::atomic::Ordering::Release);
                                 let _ = tx.send(ThemeAsyncResult::Error(format!(
-                                    "Не удалось загрузить обои на сервер: {e}"
+                                    "{}: {e}",
+                                    rc_ui_core::i18n::loc(
+                                        "Failed to upload wallpaper to server",
+                                        "Не удалось загрузить обои на сервер",
+                                    )
                                 )));
                                 return;
                             }
@@ -2050,14 +2086,22 @@ impl NimbusGpuiApp {
                     Ok(_) => {
                         busy.store(false, std::sync::atomic::Ordering::Release);
                         let _ = tx.send(ThemeAsyncResult::Error(
-                            "Файл обоев превышает лимит 25 МБ".to_string(),
+                            rc_ui_core::i18n::loc(
+                                "Wallpaper file exceeds 25 MB limit",
+                                "Файл обоев превышает лимит 25 МБ",
+                            )
+                            .to_string(),
                         ));
                         return;
                     }
                     Err(e) => {
                         busy.store(false, std::sync::atomic::Ordering::Release);
                         let _ = tx.send(ThemeAsyncResult::Error(format!(
-                            "Не удалось прочитать файл обоев: {e}"
+                            "{}: {e}",
+                            rc_ui_core::i18n::loc(
+                                "Failed to read wallpaper file",
+                                "Не удалось прочитать файл обоев",
+                            )
                         )));
                         return;
                     }
@@ -2090,7 +2134,11 @@ impl NimbusGpuiApp {
                 }
                 Err(e) => {
                     let _ = tx.send(ThemeAsyncResult::Error(format!(
-                        "Не удалось сохранить тему: {e}"
+                        "{}: {e}",
+                        rc_ui_core::i18n::loc(
+                            "Failed to save theme",
+                            "Не удалось сохранить тему",
+                        )
                     )));
                 }
             }
@@ -2172,7 +2220,11 @@ impl NimbusGpuiApp {
                 Err(e) => {
                     busy.store(false, std::sync::atomic::Ordering::Release);
                     let _ = tx.send(ThemeAsyncResult::Error(format!(
-                        "Не удалось загрузить тему {code}: {e}"
+                        "{} {code}: {e}",
+                        rc_ui_core::i18n::loc(
+                            "Failed to load theme",
+                            "Не удалось загрузить тему",
+                        )
                     )));
                     return;
                 }
@@ -2183,7 +2235,10 @@ impl NimbusGpuiApp {
                 Ok(c) => c,
                 Err(e) => {
                     busy.store(false, std::sync::atomic::Ordering::Release);
-                    let _ = tx.send(ThemeAsyncResult::Error(format!("Повреждённая тема: {e}")));
+                    let _ = tx.send(ThemeAsyncResult::Error(format!(
+                        "{}: {e}",
+                        rc_ui_core::i18n::loc("Corrupted theme", "Повреждённая тема")
+                    )));
                     return;
                 }
             };
@@ -2204,17 +2259,20 @@ impl NimbusGpuiApp {
                     });
                 let dest = crate::wallpaper::wallpapers_cache_dir(&themes_dir)
                     .join(format!("{asset_id}.{ext}"));
-                if !dest.is_file() {
-                    if let Err(e) = client
+                if !dest.is_file()
+                    && let Err(e) = client
                         .download_theme_asset_to_file(&base_url, &asset_id, &dest)
                         .await
-                    {
-                        busy.store(false, std::sync::atomic::Ordering::Release);
-                        let _ = tx.send(ThemeAsyncResult::Error(format!(
-                            "Тема получена, но обои не скачались: {e}"
-                        )));
-                        return;
-                    }
+                {
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = tx.send(ThemeAsyncResult::Error(format!(
+                        "{}: {e}",
+                        rc_ui_core::i18n::loc(
+                            "Theme received, but wallpaper failed to download",
+                            "Тема получена, но обои не скачались",
+                        )
+                    )));
+                    return;
                 }
                 cfg.wallpaper.sha256 = Some(asset_id.clone());
                 cfg.wallpaper.server_asset_id = Some(asset_id);
@@ -2224,7 +2282,7 @@ impl NimbusGpuiApp {
             cfg.use_custom_colors = true;
             let _ = tx.send(ThemeAsyncResult::Imported {
                 code: fetched.code,
-                config: cfg,
+                config: Box::new(cfg),
             });
             busy.store(false, std::sync::atomic::Ordering::Release);
         });
@@ -2233,7 +2291,13 @@ impl NimbusGpuiApp {
     /// Lets the user pick a local MP4 live wallpaper or static/animated image and caches it safely.
     pub fn pick_local_wallpaper(&mut self) {
         let Some(src) = rfd::FileDialog::new()
-            .add_filter("Обои (MP4, PNG, JPG, WebP, GIF)", &["mp4", "png", "jpg", "jpeg", "webp", "gif"])
+            .add_filter(
+                rc_ui_core::i18n::loc(
+                    "Wallpaper (MP4, PNG, JPG, WebP, GIF)",
+                    "Обои (MP4, PNG, JPG, WebP, GIF)",
+                ),
+                &["mp4", "png", "jpg", "jpeg", "webp", "gif"],
+            )
             .pick_file()
         else {
             return;
@@ -2371,8 +2435,8 @@ impl NimbusGpuiApp {
             return;
         }
         let st = self.hub.api.storage();
-        let wf = self.wave_filter.clone();
-        self.audio.set_wave_filter(wf.clone());
+        let wf = self.wave_filter;
+        self.audio.set_wave_filter(wf);
         self.hub.rt.spawn_blocking(move || {
             let _ = st.set_json("wave_filter_v1", &wf);
         });
@@ -2451,8 +2515,8 @@ impl NimbusGpuiApp {
         let mut fallback_meta: HashMap<u64, (String, String, Option<String>)> = HashMap::new();
         let mut artist_art_fallback: HashMap<String, (Option<String>, u64)> = HashMap::new();
         let mut artist_avatar_map: HashMap<String, String> = HashMap::new();
-        let mut track_taste_meta: HashMap<u64, (Option<String>, Option<String>, Option<i32>)> =
-            HashMap::new();
+        type TrackTasteMeta = (Option<String>, Option<String>, Option<i32>);
+        let mut track_taste_meta: HashMap<u64, TrackTasteMeta> = HashMap::new();
         let parse_release_year = |raw: Option<&str>| -> Option<i32> {
             let s = raw?.trim();
             if s.len() < 4 {
@@ -2605,20 +2669,19 @@ impl NimbusGpuiApp {
 
             let mut history = Vec::with_capacity(raw_history.len());
             for mut r in raw_history {
-                if is_broken_title(&r.title)
+                if (is_broken_title(&r.title)
                     || is_generic_artist(&r.artist)
-                    || r.artwork_url.as_deref().is_none_or(|s| s.trim().is_empty())
+                    || r.artwork_url.as_deref().is_none_or(|s| s.trim().is_empty()))
+                    && let Some((fb_title, fb_artist, fb_art)) = fallback_meta.get(&r.track_id)
                 {
-                    if let Some((fb_title, fb_artist, fb_art)) = fallback_meta.get(&r.track_id) {
-                        if is_broken_title(&r.title) {
-                            r.title = fb_title.clone();
-                        }
-                        if is_generic_artist(&r.artist) && !is_generic_artist(fb_artist) {
-                            r.artist = fb_artist.clone();
-                        }
-                        if r.artwork_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                            r.artwork_url = fb_art.clone();
-                        }
+                    if is_broken_title(&r.title) {
+                        r.title = fb_title.clone();
+                    }
+                    if is_generic_artist(&r.artist) && !is_generic_artist(fb_artist) {
+                        r.artist = fb_artist.clone();
+                    }
+                    if r.artwork_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        r.artwork_url = fb_art.clone();
                     }
                 }
                 // Drop genuinely broken rows with no usable title (e.g. "— SoundCloud User")
@@ -2931,10 +2994,10 @@ impl NimbusGpuiApp {
                             *genre_counts.entry(clean).or_insert(0) += 1;
                         }
                     }
-                } else if let Some(tags) = tags_opt.as_deref() {
-                    if let Some(norm) = normalize_genre(tags) {
-                        *genre_counts.entry(norm.to_string()).or_insert(0) += 1;
-                    }
+                } else if let Some(tags) = tags_opt.as_deref()
+                    && let Some(norm) = normalize_genre(tags)
+                {
+                    *genre_counts.entry(norm.to_string()).or_insert(0) += 1;
                 }
                 if let Some(yr) = *yr_opt {
                     let b = if yr >= 2020 {
@@ -2983,7 +3046,7 @@ impl NimbusGpuiApp {
             let top_genre = top_genres
                 .first()
                 .map(|(n, _)| n.clone())
-                .unwrap_or_else(|| "Новая волна".to_string());
+                .unwrap_or_else(|| loc("New Wave", "Новая волна").to_string());
             top_genres.truncate(4);
 
             let era_total: u64 = era_buckets.iter().sum();
@@ -3004,28 +3067,52 @@ impl NimbusGpuiApp {
             let listening_age = raw_age.round().clamp(16.0, 68.0) as u32;
             let (listening_age_label, listening_age_note) = match listening_age {
                 0..=21 => (
-                    "Новая школа".to_string(),
-                    "Ловишь свежие дропы быстрее алгоритмов.".to_string(),
+                    loc("New School", "Новая школа").to_string(),
+                    loc(
+                        "Catching fresh drops faster than the algorithms.",
+                        "Ловишь свежие дропы быстрее алгоритмов.",
+                    )
+                    .to_string(),
                 ),
                 22..=26 => (
-                    "Эпоха стриминга".to_string(),
-                    "Свежие релизы и хиты последних лет - твоя база.".to_string(),
+                    loc("Streaming Era", "Эпоха стриминга").to_string(),
+                    loc(
+                        "Recent releases and hits from the last few years are your core.",
+                        "Свежие релизы и хиты последних лет - твоя база.",
+                    )
+                    .to_string(),
                 ),
                 27..=32 => (
-                    "Золотая эра SoundCloud".to_string(),
-                    "Самый тёплый баланс новой волны и классики 2010-х.".to_string(),
+                    loc("SoundCloud Golden Era", "Золотая эра SoundCloud").to_string(),
+                    loc(
+                        "The warmest balance of the new wave and 2010s classics.",
+                        "Самый тёплый баланс новой волны и классики 2010-х.",
+                    )
+                    .to_string(),
                 ),
                 33..=40 => (
-                    "Классика десятых".to_string(),
-                    "Ты знаешь цену трекам, которые выдержали время.".to_string(),
+                    loc("2010s Classics", "Классика десятых").to_string(),
+                    loc(
+                        "You know the value of tracks that stood the test of time.",
+                        "Ты знаешь цену трекам, которые выдержали время.",
+                    )
+                    .to_string(),
                 ),
                 41..=52 => (
-                    "ДНК нулевых".to_string(),
-                    "Вкус с выдержкой - проверенный звук прошлых эпох.".to_string(),
+                    loc("2000s DNA", "ДНК нулевых").to_string(),
+                    loc(
+                        "Seasoned taste — timeless sound from past eras.",
+                        "Вкус с выдержкой - проверенный звук прошлых эпох.",
+                    )
+                    .to_string(),
                 ),
                 _ => (
-                    "Старая школа".to_string(),
-                    "Редкая глубина: в плейлистах живёт вечная классика.".to_string(),
+                    loc("Old School", "Старая школа").to_string(),
+                    loc(
+                        "Rare depth: timeless classics live in your playlists.",
+                        "Редкая глубина: в плейлистах живёт вечная классика.",
+                    )
+                    .to_string(),
                 ),
             };
 
@@ -3287,15 +3374,15 @@ impl NimbusGpuiApp {
     }
 
     pub fn copy_playlist_link(&mut self, playlist: &rc_core::Playlist, cx: &mut Context<Self>) {
-        if let Some(ref url) = playlist.permalink_url {
-            if !url.is_empty() {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                self.hub.push_toast_with_kind(
-                    rc_ui_core::hub::ToastKind::Success,
-                    rc_ui_core::i18n::loc("Link copied", "Ссылка скопирована"),
-                );
-                return;
-            }
+        if let Some(ref url) = playlist.permalink_url
+            && !url.is_empty()
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+            self.hub.push_toast_with_kind(
+                rc_ui_core::hub::ToastKind::Success,
+                rc_ui_core::i18n::loc("Link copied", "Ссылка скопирована"),
+            );
+            return;
         }
         self.hub.push_toast(rc_ui_core::i18n::loc(
             "Link unavailable",
@@ -3371,9 +3458,9 @@ impl NimbusGpuiApp {
                         st.notif_can_retry_like = false;
                         st.notif_title = tr.title.clone();
                         st.notif_sub = if self.hub.liked_ids.contains(&tr.id) {
-                            "Добавлено в лайки".into()
+                            loc("Added to likes", "Добавлено в лайки").into()
                         } else {
-                            "Убрано из лайков".into()
+                            loc("Removed from likes", "Убрано из лайков").into()
                         };
                     }
                 }
@@ -3445,6 +3532,7 @@ impl NimbusGpuiApp {
         }
         if self.hub.should_quit_for_update {
             self.hub.should_quit_for_update = false;
+            self.hub.api.storage().checkpoint_wal_truncate();
             cx.quit();
             return;
         }
@@ -3921,6 +4009,18 @@ impl NimbusGpuiApp {
         self.cover_prev_image = None;
         self.cover_cur_image = None;
         self.cover_cur_url.clear();
+        self.cover_blurred_gen = self.cover_blurred_gen.wrapping_add(1);
+        self.cover_blurred_url.clear();
+        self.cover_blurred_fade_t = 1.0;
+        if let Some(old) = self.cover_prev_blurred.take() {
+            window.drop_image(old).ok();
+        }
+        if let Some(old) = self.cover_cur_blurred.take() {
+            window.drop_image(old).ok();
+        }
+        for old in self.cover_blurred_dropped.drain(..) {
+            window.drop_image(old).ok();
+        }
         self.images.clear_cache();
         self.images.drain_evictions(window, cx);
         crate::shader_bridge::set_nimbus_shader_state(Default::default());
@@ -3943,11 +4043,13 @@ impl NimbusGpuiApp {
                     self.pending_resume_dt_reset = true;
                 } else {
                     self.audio.flush_playback_storage();
+                    self.hub.api.storage().checkpoint_wal_truncate();
                     cx.quit();
                 }
             }
             CloseBehavior::QuitApp | CloseBehavior::AskEveryTime => {
                 self.audio.flush_playback_storage();
+                self.hub.api.storage().checkpoint_wal_truncate();
                 cx.quit();
             }
         }
@@ -4070,7 +4172,7 @@ impl NimbusGpuiApp {
                 self.hub.prefs.fps_limit.map(|v| v.to_string()).unwrap_or_else(|| "auto".into())
             ),
             audio_device,
-            audio_stage: format!("{:?} · {}", snap.state, snap.playback_stage.label_ru()),
+            audio_stage: format!("{:?} · {}", snap.state, snap.playback_stage.label()),
             auth_stage,
             network_mode: format!(
                 "{:?} | strategy={} | doh={}",
@@ -4106,6 +4208,7 @@ impl NimbusGpuiApp {
                     }
                     TrayCommand::Quit => {
                         self.audio.flush_playback_storage();
+                        self.hub.api.storage().checkpoint_wal_truncate();
                         cx.quit();
                     }
                 }
@@ -4124,10 +4227,12 @@ impl NimbusGpuiApp {
                     }
                     rc_core::ipc::IpcLinkEvent::JamJoin(code) => {
                         self.hub.navigate_to(NavPage::Friends);
+                        crate::views::overlays::notify_jam_joining(&code);
                         self.hub.jam_join_room(&code);
+                        self.jam_popover_open = true;
                         self.hub.push_toast_with_kind(
                             rc_ui_core::hub::ToastKind::Info,
-                            format!("Подключаюсь к Jam {code}..."),
+                            format!("{} {code}...", loc("Joining Jam", "Подключаюсь к Jam")),
                         );
                     }
                     rc_core::ipc::IpcLinkEvent::ThemeImport(code) => {
@@ -4279,7 +4384,7 @@ impl NimbusGpuiApp {
                     ActiveTextField::Search => self.hub.submit_search(),
                     ActiveTextField::AuthToken => self.hub.submit_manual_token(),
                     ActiveTextField::ProxyUrl | ActiveTextField::RelayUrl => {
-                        let _ = self.hub.apply_net_draft(Some("Настройки подключения сохранены"), false);
+                        let _ = self.hub.apply_net_draft(Some(loc("Connection settings saved", "Настройки подключения сохранены")), false);
                     }
                     ActiveTextField::NewPlaylistTitle => {
                         if let Some(tr) = self.hub.add_to_playlist_track.clone() {
@@ -4320,8 +4425,11 @@ impl NimbusGpuiApp {
                     }
                     ActiveTextField::JamCode => {
                         let code = self.hub.jam_code_input.clone();
-                        self.hub.jam_join_room(&code);
-                        self.active_field = ActiveTextField::None;
+                        crate::views::overlays::notify_jam_joining(&code);
+                        if !code.trim().is_empty() {
+                            self.hub.jam_join_room(&code);
+                            self.active_field = ActiveTextField::None;
+                        }
                     }
                     ActiveTextField::JamServerUrl => {
                         self.hub.jam_apply_server_url();
@@ -5376,6 +5484,88 @@ impl gpui::Render for NimbusGpuiApp {
             }
         }
 
+        // Real blurred cover backdrop (Apple Music style): baked once per track on a tiny
+        // background thread (~0.4 ms, 128x128) and crossfaded cleanly with zero per-frame blur cost.
+        while let Ok((gen_id, url, res_img)) = self.cover_blurred_rx.try_recv() {
+            if gen_id != self.cover_blurred_gen || url != self.cover_blurred_url {
+                if let Some(stale) = res_img {
+                    self.cover_blurred_dropped.push(stale);
+                }
+                continue;
+            }
+            if let Some(new_b) = res_img {
+                let had_prev = self.cover_cur_blurred.is_some();
+                if let Some(old_prev) = self.cover_prev_blurred.take() {
+                    self.cover_blurred_dropped.push(old_prev);
+                }
+                self.cover_prev_blurred = self.cover_cur_blurred.take();
+                self.cover_cur_blurred = Some(new_b);
+                self.cover_blurred_fade_t = if anim_on && had_prev { 0.0 } else { 1.0 };
+                cover_fading = cover_fading || self.cover_blurred_fade_t < 1.0;
+            } else {
+                if let Some(old_prev) = self.cover_prev_blurred.take() {
+                    self.cover_blurred_dropped.push(old_prev);
+                }
+                if let Some(old_cur) = self.cover_cur_blurred.take() {
+                    self.cover_blurred_dropped.push(old_cur);
+                }
+                self.cover_blurred_fade_t = 1.0;
+            }
+        }
+        if self.cover_cur_url.is_empty() {
+            if !self.cover_blurred_url.is_empty() {
+                self.cover_blurred_gen = self.cover_blurred_gen.wrapping_add(1);
+                self.cover_blurred_url.clear();
+                if let Some(old_prev) = self.cover_prev_blurred.take() {
+                    self.cover_blurred_dropped.push(old_prev);
+                }
+                if let Some(old_cur) = self.cover_cur_blurred.take() {
+                    self.cover_blurred_dropped.push(old_cur);
+                }
+                self.cover_blurred_fade_t = 1.0;
+            }
+        } else if self.cover_cur_url != self.cover_blurred_url
+            && let Some(ref cur_img) = self.cover_cur_image
+        {
+            self.cover_blurred_gen = self.cover_blurred_gen.wrapping_add(1);
+            let gen_id = self.cover_blurred_gen;
+            let url = self.cover_cur_url.clone();
+            self.cover_blurred_url = url.clone();
+            let raw_bytes = cur_img.bytes().to_vec();
+            let is_mono = self
+                .images
+                .color_class_for_url(&url)
+                .is_some_and(|c| c.is_monochrome());
+            let tx = self.cover_blurred_tx.clone();
+            let wake = self.hub.island_wake_slot();
+            std::thread::Builder::new()
+                .name("nimbus-cover-blur".to_string())
+                .spawn(move || {
+                    let img = crate::wallpaper::build_blurred_cover_image(&raw_bytes, is_mono);
+                    let _ = tx.send((gen_id, url, img));
+                    rc_ui_core::wake_ui(&wake);
+                })
+                .ok();
+        }
+        if self.cover_blurred_fade_t < 1.0 {
+            if anim_on {
+                self.cover_blurred_fade_t = (self.cover_blurred_fade_t + dt_s / 0.58).min(1.0);
+                if self.cover_blurred_fade_t < 1.0 {
+                    cover_fading = true;
+                } else if let Some(old_prev) = self.cover_prev_blurred.take() {
+                    self.cover_blurred_dropped.push(old_prev);
+                }
+            } else {
+                self.cover_blurred_fade_t = 1.0;
+                if let Some(old_prev) = self.cover_prev_blurred.take() {
+                    self.cover_blurred_dropped.push(old_prev);
+                }
+            }
+        }
+        for old_img in self.cover_blurred_dropped.drain(..) {
+            window.drop_image(old_img).ok();
+        }
+
         // Smoothly lerp ALL ambient colors, hover mood RGB, startup fade, and playback state!
         // Hold the previous stable track cover class while the next cover is still loading (prevents
         // flashing through neutral gray or WaveMood between tracks).
@@ -5392,6 +5582,16 @@ impl gpui::Render for NimbusGpuiApp {
         } else {
             None
         };
+        let cur_cover_palette = if snap.current_track.is_some() {
+            self.images.palette_for_url(&self.cover_cur_url)
+        } else {
+            None
+        };
+        let cur_cover_grid = if snap.current_track.is_some() {
+            self.images.grid_for_url(&self.cover_cur_url)
+        } else {
+            None
+        };
         let mut snap_cover_palette = false;
         let effective_cover_class = if let Some(cls) = cur_cover_class {
             if !self.cover_palette_snapped {
@@ -5399,13 +5599,28 @@ impl gpui::Render for NimbusGpuiApp {
                 snap_cover_palette = true;
             }
             self.last_stable_cover_class = Some(cls);
+            self.last_stable_cover_palette = cur_cover_palette
+                .or_else(|| Some(rc_ui_core::theme::CoverPalette::neutral_for(cls)));
+            self.last_stable_cover_grid = cur_cover_grid;
             self.last_stable_accent = cls.chromatic_accent().map(|c| [c[0], c[1], c[2]]);
             Some(cls)
         } else if snap.current_track.is_some() && cover_in_flight {
             self.last_stable_cover_class
         } else {
             self.last_stable_cover_class = None;
+            self.last_stable_cover_palette = None;
+            self.last_stable_cover_grid = None;
             self.last_stable_accent = None;
+            None
+        };
+        let effective_cover_palette = if snap.current_track.is_some() {
+            self.last_stable_cover_palette
+        } else {
+            None
+        };
+        let effective_cover_grid = if snap.current_track.is_some() {
+            self.last_stable_cover_grid
+        } else {
             None
         };
         let target_acc = if let Some(cls) = effective_cover_class {
@@ -5413,6 +5628,12 @@ impl gpui::Render for NimbusGpuiApp {
         } else {
             neutral_fallback_acc
         };
+        let [target_p1, target_p2, target_p3] = effective_cover_palette
+            .map(|p| p.backdrop_colors(is_light_theme))
+            .unwrap_or_else(|| {
+                let b = [target_acc[0], target_acc[1], target_acc[2]];
+                [b, b, b]
+            });
         // Calm ~750ms exponential lerp on track switches; instant snap on first cover after launch.
         const BG_ACCENT_TAU_S: f32 = 0.75;
         let lerp_k = if anim_on && !snap_cover_palette {
@@ -5422,14 +5643,29 @@ impl gpui::Render for NimbusGpuiApp {
         };
         let mut accent_animating = false;
         for c in 0..3 {
-            let diff = target_acc[c] as f32 - self.animated_accent[c];
+            let diff = target_p1[c] as f32 - self.animated_accent[c];
             if diff.abs() > 0.5 && anim_on && !snap_cover_palette {
                 self.animated_accent[c] += diff * lerp_k;
                 accent_animating = true;
             } else {
-                self.animated_accent[c] = target_acc[c] as f32;
+                self.animated_accent[c] = target_p1[c] as f32;
+            }
+            let diff2 = target_p2[c] as f32 - self.animated_accent_2[c];
+            if diff2.abs() > 0.5 && anim_on && !snap_cover_palette {
+                self.animated_accent_2[c] += diff2 * lerp_k;
+                accent_animating = true;
+            } else {
+                self.animated_accent_2[c] = target_p2[c] as f32;
+            }
+            let diff3 = target_p3[c] as f32 - self.animated_accent_3[c];
+            if diff3.abs() > 0.5 && anim_on && !snap_cover_palette {
+                self.animated_accent_3[c] += diff3 * lerp_k;
+                accent_animating = true;
+            } else {
+                self.animated_accent_3[c] = target_p3[c] as f32;
             }
         }
+        let _ = effective_cover_grid;
         // Hover cover mood color: lerp RGB smoothly AND keep last hovered color while alpha fades out!
         let mut mood_animating = false;
         if let Some(hov) = self.hovered_cover_accent {
@@ -5606,6 +5842,7 @@ impl gpui::Render for NimbusGpuiApp {
             && crate::views::settings::is_settings_animating();
         let wave_upnext_anim_active = self.hub.page == NavPage::Home
             && crate::views::pages::home::is_wave_upnext_animating();
+        let jam_anim_active = crate::views::overlays::step_jam_anim(self, dt_s, anim_on);
         // Snow (`season_anim_active`) is always throttled to 30 FPS (15 FPS Lite) instead of
         // burning full 144-240 Hz VSync. Slow idle ambient/lava/stats/live-pulse animations also
         // throttle to ~30 FPS while paused, keeping full monitor refresh rate when playing/interacting.
@@ -5640,6 +5877,7 @@ impl gpui::Render for NimbusGpuiApp {
                 || friends_anim_active
                 || settings_anim_active
                 || wave_upnext_anim_active
+                || jam_anim_active
                 || (snap.wave_loading && self.hub.page == NavPage::Home && anim_on)
                 || snap.state == rc_audio::PlayState::Loading
                 || (like_pulse > 0.001 && anim_on)
@@ -5891,6 +6129,20 @@ impl gpui::Render for NimbusGpuiApp {
                 pal.accent_rgb[2] as f32 / 255.0,
                 self.animated_cover_alpha * self.animated_startup_alpha,
             ],
+            cover_tint_2: [
+                (self.animated_accent_2[0] / 255.0).clamp(0.0, 1.0),
+                (self.animated_accent_2[1] / 255.0).clamp(0.0, 1.0),
+                (self.animated_accent_2[2] / 255.0).clamp(0.0, 1.0),
+                self.animated_cover_alpha * self.animated_startup_alpha,
+            ],
+            cover_tint_3: [
+                (self.animated_accent_3[0] / 255.0).clamp(0.0, 1.0),
+                (self.animated_accent_3[1] / 255.0).clamp(0.0, 1.0),
+                (self.animated_accent_3[2] / 255.0).clamp(0.0, 1.0),
+                self.animated_cover_alpha * self.animated_startup_alpha,
+            ],
+            // Leave the mushy 4x4 grid off; the real creamy 128x128 blurred cover renders directly behind UI.
+            cover_grid: [[0.0f32; 4]; 16],
             wave_rect_uv,
             mouse_uv: [
                 self.mouse_pos[0] / cur_sz[0].max(1.0),
@@ -5913,6 +6165,7 @@ impl gpui::Render for NimbusGpuiApp {
             self.wave_filter.mood,
             self.wave_filter.character,
             effective_cover_class,
+            effective_cover_palette,
             anim_on && !gm_active && !win_minimized && win_focused,
             snap_cover_palette,
         );
@@ -6154,9 +6407,9 @@ impl gpui::Render for NimbusGpuiApp {
                 ThemeAsyncResult::Imported { code, mut config } => {
                     config.shared_key = Some(code.clone());
                     self.theme.mode = UiMode::CustomGlassStudio;
-                    self.theme.studio = config.clone();
+                    self.theme.studio = (*config).clone();
                     self.theme_last_exported_key = Some(code.clone());
-                    self.save_preset_to_my_themes(config);
+                    self.save_preset_to_my_themes(*config);
                     self.theme_key_input.clear();
                     self.hub.push_toast_with_kind(
                         rc_ui_core::hub::ToastKind::Success,
@@ -6238,6 +6491,76 @@ impl gpui::Render for NimbusGpuiApp {
                 None
             };
 
+        let blurred_cover_layer: Option<gpui::AnyElement> =
+            if custom_wp_layer.is_none()
+                && !pal.is_legacy
+                && !self.safe_mode
+                && !gm_active
+                && (self.cover_cur_blurred.is_some() || self.cover_prev_blurred.is_some())
+            {
+                let t = self.cover_blurred_fade_t.clamp(0.0, 1.0);
+                let eased = t * t * (3.0 - 2.0 * t);
+                let prev_el = (eased < 0.995)
+                    .then(|| self.cover_prev_blurred.clone())
+                    .flatten()
+                    .map(|img| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(1.0 - eased)
+                            .child(
+                                gpui::img(img)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            )
+                    });
+                let cur_el = self.cover_cur_blurred.clone().map(|img| {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(eased)
+                        .child(
+                            gpui::img(img)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                });
+                // Balanced frosted readability scrim: dark enough for crisp text & cards,
+                // transparent enough that the real cover art shines unmistakably behind everything.
+                let veil_bg = if pal.is_light {
+                    rgba_u8(244, 244, 246, 174)
+                } else {
+                    rgba_u8(10, 10, 12, 126)
+                };
+                let vig_edge = if pal.is_light {
+                    rgba_u8(236, 236, 240, 110)
+                } else {
+                    rgba_u8(6, 6, 8, 128)
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .children(prev_el)
+                        .children(cur_el)
+                        .child(div().absolute().inset_0().bg(veil_bg))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(gpui::linear_gradient(
+                                    180.0,
+                                    gpui::linear_color_stop(rgba_u8(0, 0, 0, 0), 0.0),
+                                    gpui::linear_color_stop(vig_edge, 1.0),
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
         let overlay_els = overlays::render_overlays(self, &snap, &pal, cx);
         // Only Windows D3D11 renders a custom HLSL backdrop shader behind a transparent root;
         // on Linux/WGPU keep the root surface painted with `pal.bg` so compositors never show
@@ -6262,6 +6585,7 @@ impl gpui::Render for NimbusGpuiApp {
             .bg(root_bg)
             .text_color(pal.text_primary)
             .children(custom_wp_layer)
+            .children(blurred_cover_layer)
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.scrub_dragging = false;
                 this.vol_dragging = false;

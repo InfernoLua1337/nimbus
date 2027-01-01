@@ -479,8 +479,8 @@ fn render_equalizer_section(
                             // Find nearest band handle horizontally
                             let mut best_i = 0usize;
                             let mut best_d = f32::MAX;
-                            for i in 0..10 {
-                                let bx = plot_x + hz_to_x_norm(cur_cfg.eq_centers[i]) * plot_w;
+                            for (i, center) in cur_cfg.eq_centers.iter().enumerate().take(10) {
+                                let bx = plot_x + hz_to_x_norm(*center) * plot_w;
                                 let d = (mx - bx).abs();
                                 if d < best_d {
                                     best_d = d;
@@ -1249,9 +1249,7 @@ fn toggle_switch(
         hov_t * 0.7,
     );
     let thumb_x = 3.0 + pos_t * 18.0;
-    let thumb_col = if pal.is_light && !checked {
-        rgba_u8(255, 255, 255, 255)
-    } else if pal.is_light {
+    let thumb_col = if pal.is_light {
         rgba_u8(255, 255, 255, 255)
     } else {
         crate::views::lerp_rgba(rgba_u8(218, 222, 232, 255), rgba_u8(255, 255, 255, 255), pos_t)
@@ -1498,6 +1496,10 @@ struct SettingsUiState {
     tab_anim: f32,
     adv_anim: f32,
     last_tick: std::time::Instant,
+    cache_breakdown: Option<rc_core::CacheBreakdown>,
+    cache_scan_in_flight: bool,
+    cache_last_scan: Option<std::time::Instant>,
+    cache_seen_gen: u64,
 }
 
 fn settings_ui_state() -> &'static parking_lot::Mutex<SettingsUiState> {
@@ -1509,8 +1511,58 @@ fn settings_ui_state() -> &'static parking_lot::Mutex<SettingsUiState> {
             tab_anim: 1.0,
             adv_anim: 0.0,
             last_tick: std::time::Instant::now(),
+            cache_breakdown: None,
+            cache_scan_in_flight: false,
+            cache_last_scan: None,
+            cache_seen_gen: 0,
         })
     })
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else if mb >= 10.0 {
+        format!("{:.0} MB", mb)
+    } else if mb >= 0.1 {
+        format!("{:.1} MB", mb)
+    } else {
+        format!("{} KB", (bytes / 1024).max(if bytes > 0 { 1 } else { 0 }))
+    }
+}
+
+fn refresh_cache_breakdown_async(app: &NimbusGpuiApp, force: bool) {
+    let cur_gen = app.hub.cache_generation;
+    {
+        let mut st = settings_ui_state().lock();
+        if st.cache_scan_in_flight {
+            return;
+        }
+        let gen_changed = st.cache_seen_gen != cur_gen;
+        if !force
+            && !gen_changed
+            && st
+                .cache_last_scan
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+        {
+            return;
+        }
+        st.cache_scan_in_flight = true;
+    }
+    let storage = app.hub.api.storage();
+    let wake = app.hub.island_wake_slot();
+    app.hub.rt.spawn_blocking(move || {
+        let breakdown = storage.cache_breakdown();
+        {
+            let mut st = settings_ui_state().lock();
+            st.cache_breakdown = Some(breakdown);
+            st.cache_scan_in_flight = false;
+            st.cache_seen_gen = cur_gen;
+            st.cache_last_scan = Some(std::time::Instant::now());
+        }
+        rc_ui_core::wake_ui(&wake);
+    });
 }
 
 pub fn focus_advanced_tab() {
@@ -2193,6 +2245,58 @@ pub fn render_settings(
             }))
             .child(loc("Clear cache", "Очистить кэш"));
 
+        refresh_cache_breakdown_async(app, false);
+        let cache_bd = settings_ui_state().lock().cache_breakdown;
+        let cache_desc: SharedString = if let Some(bd) = cache_bd {
+            if is_russian() {
+                format!(
+                    "Обложки: {} · Волноформы: {} · Обои: {} · Оффлайн: {} · БД: {}",
+                    format_bytes_short(bd.artwork_bytes),
+                    format_bytes_short(bd.waveform_bytes),
+                    format_bytes_short(bd.wallpapers_bytes),
+                    format_bytes_short(bd.offline_bytes),
+                    format_bytes_short(bd.db_bytes),
+                )
+                .into()
+            } else {
+                format!(
+                    "Artwork: {} · Waveforms: {} · Wallpapers: {} · Offline: {} · DB: {}",
+                    format_bytes_short(bd.artwork_bytes),
+                    format_bytes_short(bd.waveform_bytes),
+                    format_bytes_short(bd.wallpapers_bytes),
+                    format_bytes_short(bd.offline_bytes),
+                    format_bytes_short(bd.db_bytes),
+                )
+                .into()
+            }
+        } else {
+            loc(
+                "Frees disk space without removing your likes or settings",
+                "Освобождает место, не удаляя лайки и настройки",
+            )
+            .into()
+        };
+        let clean_wp_btn = action_pill(
+            "set_clean_wp",
+            loc("Clean wallpapers", "Очистить обои"),
+            pal.surface,
+            pal.text_secondary,
+            pal,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.hub.clear_unused_wallpapers_bg();
+            cx.notify();
+        }));
+        let cache_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .when(cache_bd.is_some_and(|b| b.wallpapers_bytes > 0), |d| {
+                d.child(clean_wp_btn)
+            })
+            .child(clear_cache_btn);
+
         let sys_group = studio_group_card(
             loc("Playback & System", "Воспроизведение и система"),
             None::<&str>,
@@ -2283,8 +2387,8 @@ pub fn render_settings(
         ))
         .child(setting_row(
             loc("Media & cover cache", "Кэш обложек и аудио"),
-            Some(loc("Frees disk space without removing your likes or settings", "Освобождает место, не удаляя лайки и настройки")),
-            clear_cache_btn.into_any_element(),
+            Some(cache_desc),
+            cache_controls.into_any_element(),
             pal,
             true,
         ));
@@ -2527,16 +2631,77 @@ pub fn render_settings(
                             .text_xs()
                             .text_color(pal.text_muted)
                             .child(format!(
-                                "{obs_widget_url}  •  {}: {obs_studio_url}  •  OBS (2× чётко): 920×300 (16:9) / 792×312 (9:16)",
-                                loc("Studio", "Конструктор")
+                                "{obs_widget_url}  •  {}: {obs_studio_url}  •  OBS ({}): 920×300 (16:9) / 792×312 (9:16)",
+                                loc("Studio", "Конструктор"),
+                                loc("2× crisp", "2× чётко"),
                             )),
                     ),
             );
         }
 
+        let shortcuts: [(&str, &'static str); 9] = [
+            ("Space", loc("Play / Pause", "Пауза / воспроизведение")),
+            ("Ctrl+K / /", loc("Command palette", "Командная палитра")),
+            ("Ctrl+F", loc("Search", "Поиск")),
+            ("F11", loc("Fullscreen", "Полный экран")),
+            ("Q / L", loc("Queue / Lyrics panel", "Очередь / текст трека")),
+            ("Alt+← / Alt+→", loc("Back / Forward", "Назад / вперёд")),
+            ("J / K (↓ / ↑)", loc("Reels prev / next", "Рилсы: пред. / след.")),
+            ("Ctrl+Alt+L", loc("Global like hotkey", "Глобальный лайк")),
+            ("Esc", loc("Close overlay / Back", "Закрыть окно / назад")),
+        ];
+        let mut hotkeys_grid = div().flex().flex_wrap().gap(px(8.0)).pt(px(2.0));
+        for (keys, desc) in shortcuts {
+            hotkeys_grid = hotkeys_grid.child(
+                div()
+                    .w(px(250.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .truncate()
+                            .child(desc),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(6.0))
+                            .bg(pal.glass)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .whitespace_nowrap()
+                            .child(keys),
+                    ),
+            );
+        }
+        let hotkeys_group = studio_group_card(
+            loc("Keyboard Shortcuts", "Горячие клавиши"),
+            Some(loc(
+                "Quick navigation and playback controls",
+                "Быстрое управление воспроизведением и навигацией",
+            )),
+            pal,
+        )
+        .child(hotkeys_grid);
+
         inner = inner
             .child(sound_group)
             .child(sys_group)
+            .child(hotkeys_group)
             .child(social_group)
             .child(obs_group);
     }
@@ -2941,7 +3106,7 @@ pub fn render_settings(
         let jam_status_lbl = match app.hub.jam_status {
             JamConnectionStatus::Connected => {
                 if let Some(ms) = app.hub.jam_ping_ms {
-                    format!("{} · {ms} мс", loc("Connected", "Подключено"))
+                    format!("{} · {ms} {}", loc("Connected", "Подключено"), loc("ms", "мс"))
                 } else {
                     loc("Connected", "Подключено").to_string()
                 }
@@ -3321,7 +3486,7 @@ pub fn render_settings(
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hub
-                                    .apply_net_draft(Some("Настройки сети сохранены"), false);
+                                    .apply_net_draft(Some(loc("Network settings saved", "Настройки сети сохранены")), false);
                                 cx.notify();
                             })),
                         )
@@ -3376,12 +3541,12 @@ pub fn render_settings(
                     let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
                     let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
                     if host_port.is_empty() {
-                        "Вкл".to_string()
+                        loc("On", "Вкл").to_string()
                     } else {
                         host_port.to_string()
                     }
                 })
-                .unwrap_or_else(|| "Выкл".to_string());
+                .unwrap_or_else(|| loc("Off", "Выкл").to_string());
             let badge = |label: String, ok: bool| {
                 div()
                     .px(px(8.0))
@@ -3418,9 +3583,9 @@ pub fn render_settings(
                         .flex()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .child(badge(format!("DoH · {} мс", rep.doh_latency_ms), rep.doh_ok))
-                        .child(badge(format!("API · {} мс", rep.api_latency_ms), rep.api_ok))
-                        .child(badge(format!("CDN · {} мс", rep.cdn_latency_ms), rep.audio_cdn_ok))
+                        .child(badge(format!("DoH · {} {}", rep.doh_latency_ms, loc("ms", "мс")), rep.doh_ok))
+                        .child(badge(format!("API · {} {}", rep.api_latency_ms, loc("ms", "мс")), rep.api_ok))
+                        .child(badge(format!("CDN · {} {}", rep.cdn_latency_ms, loc("ms", "мс")), rep.audio_cdn_ok))
                         .child(
                             div()
                                 .px(px(8.0))
@@ -3431,7 +3596,7 @@ pub fn render_settings(
                                 .border_color(pal.border)
                                 .text_size(px(10.5))
                                 .text_color(pal.text_secondary)
-                                .child(format!("Стратегия: {}", rep.active_strategy)),
+                                .child(format!("{}: {}", loc("Strategy", "Стратегия"), rep.active_strategy)),
                         )
                         .child(
                             div()
@@ -3443,7 +3608,7 @@ pub fn render_settings(
                                 .border_color(pal.border)
                                 .text_size(px(10.5))
                                 .text_color(pal.text_secondary)
-                                .child(format!("Прокси: {proxy_label}")),
+                                .child(format!("{}: {proxy_label}", loc("Proxy", "Прокси"))),
                         ),
                 )
                 .child(
@@ -3461,9 +3626,9 @@ pub fn render_settings(
                 for st in rep.steps.iter().take(12) {
                     let st_col = if st.ok { pal.ok_green } else { pal.err_red };
                     let suffix = if let Some(ref cat) = st.error_category {
-                        format!("{} мс · {cat}", st.latency_ms)
+                        format!("{} {} · {cat}", st.latency_ms, loc("ms", "мс"))
                     } else {
-                        format!("{} мс", st.latency_ms)
+                        format!("{} {}", st.latency_ms, loc("ms", "мс"))
                     };
                     steps_col = steps_col.child(
                         div()
@@ -3979,7 +4144,7 @@ pub fn render_diagnostics_section(
                                     rc_ui_core::hub::ToastKind::Save,
                                     loc("Report saved", "Отчёт диагностики сохранён"),
                                 ),
-                                Err(e) => this.hub.push_error_toast(format!("Ошибка сохранения: {e}")),
+                                Err(e) => this.hub.push_error_toast(format!("{}: {e}", loc("Save error", "Ошибка сохранения"))),
                             }
                         }
                         cx.notify();
@@ -4050,7 +4215,7 @@ pub fn render_diagnostics_section(
                         action_pill(
                             "gpui_diag_hud",
                             if app.hub.prefs.perf_hud_open {
-                                "Скрыть Perf HUD (Ctrl+Shift+P)"
+                                loc("Hide Perf HUD (Ctrl+Shift+P)", "Скрыть Perf HUD (Ctrl+Shift+P)")
                             } else {
                                 "Perf HUD (Ctrl+Shift+P)"
                             },
@@ -4112,41 +4277,58 @@ pub fn render_diagnostics_section(
     card.into_any_element()
 }
 
+fn open_url_background(url: String) {
+    let _ = std::thread::Builder::new()
+        .name("nimbus-open-url".into())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            {
+                use std::ffi::c_void;
+
+                #[link(name = "ole32")]
+                unsafe extern "system" {
+                    fn CoInitializeEx(pvreserved: *mut c_void, dwcoinit: u32) -> i32;
+                    fn CoUninitialize();
+                }
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn ShellExecuteW(
+                        hwnd: *mut c_void,
+                        lpoperation: *const u16,
+                        lpfile: *const u16,
+                        lpparameters: *const u16,
+                        lpdirectory: *const u16,
+                        nshowcmd: i32,
+                    ) -> isize;
+                }
+
+                let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) };
+                let need_uninit = hr == 0 || hr == 1;
+                let op: Vec<u16> = "open\0".encode_utf16().collect();
+                let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op.as_ptr(),
+                        file.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        5,
+                    );
+                }
+                if need_uninit {
+                    unsafe { CoUninitialize() };
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+        });
+}
+
 fn open_local_overlay_url(port: u16) {
-    let url = format!("http://127.0.0.1:{}/", port.max(1024));
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut c_void,
-                lpoperation: *const u16,
-                lpfile: *const u16,
-                lpparameters: *const u16,
-                lpdirectory: *const u16,
-                nshowcmd: i32,
-            ) -> isize;
-        }
-
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5,
-            );
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-    }
+    open_url_background(format!("http://127.0.0.1:{}/", port.max(1024)));
 }
 
 fn open_allowed_link(url: &str) {
@@ -4156,35 +4338,7 @@ fn open_allowed_link(url: &str) {
     ) {
         return;
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut c_void,
-                lpoperation: *const u16,
-                lpfile: *const u16,
-                lpparameters: *const u16,
-                lpdirectory: *const u16,
-                nshowcmd: i32,
-            ) -> isize;
-        }
-
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5,
-            );
-        }
-    }
+    open_url_background(url.to_string());
 }
 
 /// Customization & live wallpaper editor + server/offline theme key export/import.

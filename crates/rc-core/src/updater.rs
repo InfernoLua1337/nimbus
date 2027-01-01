@@ -86,12 +86,24 @@ pub fn valid_repo(repo: &str) -> bool {
 fn trusted_key() -> Result<Vec<u8>> {
     ensure!(
         valid_repo(REPO),
-        "Репозиторий обновлений не настроен в сборке"
+        "{}",
+        rc_net::loc(
+            "Update repository is not configured in this build",
+            "Репозиторий обновлений не настроен в сборке",
+        )
     );
-    let key = STANDARD
-        .decode(KEY)
-        .context("Некорректный публичный ключ обновлений")?;
-    ensure!(key.len() == 32, "Публичный ключ обновлений не настроен");
+    let key = STANDARD.decode(KEY).context(rc_net::loc(
+        "Invalid update public key",
+        "Некорректный публичный ключ обновлений",
+    ))?;
+    ensure!(
+        key.len() == 32,
+        "{}",
+        rc_net::loc(
+            "Update public key is not configured",
+            "Публичный ключ обновлений не настроен",
+        )
+    );
     Ok(key)
 }
 pub fn updates_configured() -> bool {
@@ -114,7 +126,11 @@ pub fn is_newer_version(current: &str, remote: &str) -> bool {
     }
 }
 pub fn asset_url(repo: &str, version: &str) -> Result<String> {
-    ensure!(valid_repo(repo), "Неверный GitHub owner/repo");
+    ensure!(
+        valid_repo(repo),
+        "{}",
+        rc_net::loc("Invalid GitHub owner/repo", "Неверный GitHub owner/repo")
+    );
     let v = semver::Version::parse(version)?;
     ensure!(
         v.build.is_empty(),
@@ -125,33 +141,56 @@ pub fn asset_url(repo: &str, version: &str) -> Result<String> {
     ))
 }
 fn verify_envelope(raw: &[u8], repo: &str, key: &[u8]) -> Result<UpdateManifest> {
-    ensure!(raw.len() <= MAX_MANIFEST, "Манифест слишком большой");
+    ensure!(
+        raw.len() <= MAX_MANIFEST,
+        "{}",
+        rc_net::loc("Update manifest is too large", "Манифест слишком большой")
+    );
     let env: SignedEnvelope = serde_json::from_slice(raw)?;
     let payload = STANDARD.decode(env.payload)?;
     let sig = STANDARD.decode(env.signature)?;
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(&payload, &sig)
-        .map_err(|_| anyhow::anyhow!("Подпись обновления недействительна"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                rc_net::loc(
+                    "Update signature is invalid",
+                    "Подпись обновления недействительна",
+                )
+            )
+        })?;
     let manifest: ManifestPayload = serde_json::from_slice(&payload)?;
     ensure!(
         manifest.format == 1 && manifest.target == "windows-x86_64",
-        "Несовместимый формат обновления"
+        "{}",
+        rc_net::loc(
+            "Incompatible update format",
+            "Несовместимый формат обновления",
+        )
     );
     ensure!(
         manifest.size > 0 && manifest.size <= MAX_SETUP,
-        "Недопустимый размер обновления"
+        "{}",
+        rc_net::loc("Invalid update file size", "Недопустимый размер обновления")
     );
     ensure!(
         manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Неверный SHA-256"
+        "{}",
+        rc_net::loc("Invalid SHA-256 checksum", "Неверный SHA-256")
     );
     ensure!(
         manifest.download_url == asset_url(repo, &manifest.version)?,
-        "Недоверенный адрес установщика"
+        "{}",
+        rc_net::loc("Untrusted installer URL", "Недоверенный адрес установщика")
     );
     ensure!(
         manifest.changelog.len() <= 50 && manifest.changelog.iter().all(|s| s.len() <= 2048),
-        "Слишком длинное описание обновления"
+        "{}",
+        rc_net::loc(
+            "Update changelog is too long",
+            "Слишком длинное описание обновления",
+        )
     );
     Ok(UpdateManifest(manifest))
 }
@@ -159,25 +198,45 @@ fn verify_envelope(raw: &[u8], repo: &str, key: &[u8]) -> Result<UpdateManifest>
 pub async fn check_for_update(net: &NetClient) -> Result<Option<UpdateManifest>> {
     ensure!(
         updates_configured(),
-        "Обновления не настроены в этой сборке"
+        "{}",
+        rc_net::loc(
+            "Updates are not configured in this build",
+            "Обновления не настроены в этой сборке",
+        )
     );
     let key = trusted_key()?;
-    let resp = net
-        .get_bytes(&release_manifest_url(), &[])
-        .await
-        .map_err(|_| anyhow::anyhow!("Не удалось подключиться к GitHub"))?;
+    let resp = net.get_bytes(&release_manifest_url(), &[]).await.map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            rc_net::loc(
+                "Could not connect to GitHub",
+                "Не удалось подключиться к GitHub",
+            )
+        )
+    })?;
     if !resp.status.is_success() {
-        bail!(
-            "GitHub HTTP {} (проверь наличие стабильного релиза)",
-            resp.status
-        );
+        if rc_net::is_russian() {
+            bail!(
+                "GitHub HTTP {} (проверь наличие стабильного релиза)",
+                resp.status
+            );
+        } else {
+            bail!(
+                "GitHub HTTP {} (check that a stable release exists)",
+                resp.status
+            );
+        }
     }
     let manifest = verify_envelope(&resp.body, REPO, &key)?;
     // latest is the stable channel; never automatically suggest a prerelease.
     let version = parse_version(manifest.version())?;
     ensure!(
         version.pre.is_empty(),
-        "Предварительный релиз не входит в стабильный канал"
+        "{}",
+        rc_net::loc(
+            "Pre-releases are excluded from the stable channel",
+            "Предварительный релиз не входит в стабильный канал",
+        )
     );
     Ok(is_newer_version(CURRENT_VERSION, manifest.version()).then_some(manifest))
 }
@@ -224,30 +283,49 @@ pub async fn download_and_launch_update(
     on_progress: impl FnMut(u64, u64) + Send,
 ) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
-    ensure!(updates_configured(), "Обновления отключены");
+    ensure!(
+        updates_configured(),
+        "{}",
+        rc_net::loc("Updates are disabled", "Обновления отключены")
+    );
     ensure!(
         is_newer_version(CURRENT_VERSION, update.version()),
-        "Обновление устарело"
+        "{}",
+        rc_net::loc("Update is outdated", "Обновление устарело")
     );
     let exe = std::env::current_exe()?;
     ensure!(
         exe.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("nimbus.exe")),
-        "Неизвестный исполняемый файл"
+        "{}",
+        rc_net::loc("Unknown executable name", "Неизвестный исполняемый файл")
     );
     let install_dir = exe
         .parent()
-        .context("Папка приложения не найдена")?
+        .context(rc_net::loc(
+            "Application directory not found",
+            "Папка приложения не найдена",
+        ))?
         .to_path_buf();
     ensure!(
         !install_dir.join("portable.flag").is_file(),
-        "Portable-версия обновляется заменой архива Nimbus-Portable.zip"
+        "{}",
+        rc_net::loc(
+            "Portable build updates by replacing Nimbus-Portable.zip",
+            "Portable-версия обновляется заменой архива Nimbus-Portable.zip",
+        )
     );
     let mut nonce = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("Не удалось получить случайные данные"))?;
+    SystemRandom::new().fill(&mut nonce).map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            rc_net::loc(
+                "Failed to generate random nonce",
+                "Не удалось получить случайные данные",
+            )
+        )
+    })?;
     let dir = std::env::temp_dir().join(format!("Nimbus-Update-{}", hex(&nonce)));
     std::fs::create_dir(&dir)?;
     let mut temp = TempUpdate { dir, keep: false };
@@ -255,7 +333,15 @@ pub async fn download_and_launch_update(
     let payload = update.0;
     net.download_to_file(&payload.download_url, &dest, on_progress)
         .await
-        .map_err(|_| anyhow::anyhow!("Скачивание установщика не завершено"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                rc_net::loc(
+                    "Installer download did not complete",
+                    "Скачивание установщика не завершено",
+                )
+            )
+        })?;
     tokio::task::spawn_blocking(move || -> Result<()> {
         // Deny writes/deletes while verifying and starting the exact file.
         let file = std::fs::OpenOptions::new()
@@ -264,11 +350,19 @@ pub async fn download_and_launch_update(
             .open(&dest)?;
         ensure!(
             file.metadata()?.len() == payload.size,
-            "Размер установщика не совпадает"
+            "{}",
+            rc_net::loc(
+                "Installer size does not match",
+                "Размер установщика не совпадает",
+            )
         );
         ensure!(
             file_hash(&file)?.eq_ignore_ascii_case(&payload.sha256),
-            "SHA-256 установщика не совпадает"
+            "{}",
+            rc_net::loc(
+                "Installer SHA-256 does not match",
+                "SHA-256 установщика не совпадает",
+            )
         );
         let dir_arg = format!("/DIR={}", install_dir.display());
         std::process::Command::new(&dest)
@@ -276,7 +370,10 @@ pub async fn download_and_launch_update(
             .arg("/CLOSEAPPLICATIONS")
             .arg(dir_arg)
             .spawn()
-            .context("Не удалось запустить проверенный Setup")?;
+            .context(rc_net::loc(
+                "Failed to launch verified Setup",
+                "Не удалось запустить проверенный Setup",
+            ))?;
         drop(file);
         temp.keep = true; // Windows locks the running Setup; TEMP may be cleaned later.
         drop(temp);
@@ -292,7 +389,13 @@ pub async fn download_and_launch_update(
     _: UpdateManifest,
     _: impl FnMut(u64, u64) + Send,
 ) -> Result<()> {
-    bail!("Обновление поддерживается только на Windows")
+    bail!(
+        "{}",
+        rc_net::loc(
+            "In-app updates are supported on Windows only",
+            "Обновление поддерживается только на Windows",
+        )
+    )
 }
 
 /// Validates that an informational release link is a clean `https://` URL on port 443

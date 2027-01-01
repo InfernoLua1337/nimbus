@@ -22,6 +22,9 @@ cbuffer NimbusParams: register(b2) {
     float4 nb_audio;             // x=bass, y=mid, z=like_pulse, w=is_playing
     float4 nb_optics;            // x=mouse_u, y=mouse_v, z=wave_intensity, w=glass_refraction
     float4 nb_blur;              // x=texel_u, y=texel_v, z=offset, w=glass_dispersion
+    float4 nb_cover_tint_2;      // secondary cover palette rgb + alpha
+    float4 nb_cover_tint_3;      // tertiary/glow cover palette rgb + alpha
+    float4 nb_cover_grid[16];    // 4x4 row-major cover RGB grid; nb_cover_grid[0].w = blend weight (0..1)
 };
 
 cbuffer LavaParams: register(b3) {
@@ -2227,6 +2230,20 @@ float nb_hash12(float2 p) {
     return frac((p3.x + p3.y) * p3.z);
 }
 
+float3 nb_sample_cover_grid(float2 uv) {
+    float2 g = clamp(uv, 0.0, 1.0) * 3.0;
+    int x0 = clamp((int)floor(g.x), 0, 2);
+    int y0 = clamp((int)floor(g.y), 0, 2);
+    float2 f = g - float2((float)x0, (float)y0);
+    // Smoothstep interpolation eliminates cell seams & yields a silky melted-artwork gradient.
+    f = f * f * (3.0 - 2.0 * f);
+    float3 c00 = nb_cover_grid[y0 * 4 + x0].rgb;
+    float3 c10 = nb_cover_grid[y0 * 4 + x0 + 1].rgb;
+    float3 c01 = nb_cover_grid[(y0 + 1) * 4 + x0].rgb;
+    float3 c11 = nb_cover_grid[(y0 + 1) * 4 + x0 + 1].rgb;
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+}
+
 float4 nimbus_backdrop_fragment(NimbusFullscreenInput input) : SV_Target {
     float2 uv = input.uv;
     bool is_light = nb_flags.y >= 0.5;
@@ -2280,30 +2297,88 @@ float4 nimbus_backdrop_fragment(NimbusFullscreenInput input) : SV_Target {
         color += float3(0.26, 0.31, 0.48) * (ptr_glow * 0.22);
     }
 
-    // Current playing track cover accent smoothly blended — single synchronized hue & chroma
-    // threshold matching `CoverColorClass`: true mono covers (R == G == B, chroma == 0) go pure
-    // neutral grey/graphite, while muted warm/beige chromatic covers keep their exact hue without
-    // being canceled out by the default blue studio lobes.
-    float cover_chroma = max(nb_cover_tint.r, max(nb_cover_tint.g, nb_cover_tint.b))
-                       - min(nb_cover_tint.r, min(nb_cover_tint.g, nb_cover_tint.b));
+    // Current playing track: REAL 4x4 melted-cover gradient (Apple Music style) when available,
+    // preserving exact top/bottom/left/right light beams, shadows, and color composition!
+    // Falls back seamlessly to the 3-color silk lobes when no cover grid is active.
+    float grid_w = saturate(nb_cover_grid[0].w);
+    float c1_chroma = max(nb_cover_tint.r, max(nb_cover_tint.g, nb_cover_tint.b))
+                    - min(nb_cover_tint.r, min(nb_cover_tint.g, nb_cover_tint.b));
+    float c2_chroma = nb_cover_tint_2.a > 0.005
+        ? max(nb_cover_tint_2.r, max(nb_cover_tint_2.g, nb_cover_tint_2.b))
+          - min(nb_cover_tint_2.r, min(nb_cover_tint_2.g, nb_cover_tint_2.b))
+        : 0.0;
+    float c3_chroma = nb_cover_tint_3.a > 0.005
+        ? max(nb_cover_tint_3.r, max(nb_cover_tint_3.g, nb_cover_tint_3.b))
+          - min(nb_cover_tint_3.r, min(nb_cover_tint_3.g, nb_cover_tint_3.b))
+        : 0.0;
+    float cover_chroma = max(c1_chroma, max(c2_chroma, c3_chroma));
     float tint_w = smoothstep(0.05, 0.35, nb_cover_tint.a);
     float mono_k = tint_w * (1.0 - smoothstep(0.015, 0.06, cover_chroma));
     if (nb_cover_tint.a > 0.005) {
-        float base_lum = dot(color, GRAYSCALE_FACTORS);
-        color = lerp(color, float3(base_lum, base_lum, base_lum), tint_w * (is_light ? 0.85 : 0.96));
-
         float ca = saturate(nb_cover_tint.a);
-        float luma_c = dot(nb_cover_tint.rgb, float3(0.299, 0.587, 0.114));
-        float3 rich = lerp(float3(luma_c, luma_c, luma_c), nb_cover_tint.rgb, 1.0 - mono_k);
-        float cover_bloom = lobe1 * 0.58 + lobe2 * 0.38 + silk * 0.22 + 0.28;
-        if (is_light) {
-            float3 pastel = lerp(float3(0.92, 0.92, 0.92), rich, lerp(0.86, 0.35, mono_k));
-            color = lerp(color, pastel, saturate(ca * cover_bloom * 0.72));
+        if (grid_w > 0.005) {
+            // Very gentle organic breathing warp so the melted cover feels alive without shifting
+            // its recognizable layout away from the real artwork.
+            float2 g_drift = float2(
+                sin(t * 0.16 + uv.y * 2.4) * 0.032 + cos(t * 0.11 - uv.x * 1.8) * 0.020,
+                cos(t * 0.14 + uv.x * 2.1) * 0.028 + sin(t * 0.10 + uv.y * 1.9) * 0.018
+            ) * lerp(0.75, 1.15, play);
+            float2 guv_a = clamp(uv * 0.90 + 0.05 + g_drift, 0.0, 1.0);
+            float2 guv_b = clamp(uv * 0.90 + 0.05 - g_drift * 0.65, 0.0, 1.0);
+            // Wide soft spatial blend of the 4x4 grid mimics a deep Gaussian blur at zero texture cost.
+            float3 g_col = nb_sample_cover_grid(guv_a) * 0.56
+                         + nb_sample_cover_grid(guv_b) * 0.24
+                         + nb_sample_cover_grid(clamp(guv_a + float2( 0.08, -0.05), 0.0, 1.0)) * 0.05
+                         + nb_sample_cover_grid(clamp(guv_a + float2(-0.08,  0.05), 0.0, 1.0)) * 0.05
+                         + nb_sample_cover_grid(clamp(guv_a + float2(-0.06, -0.08), 0.0, 1.0)) * 0.05
+                         + nb_sample_cover_grid(clamp(guv_a + float2( 0.06,  0.08), 0.0, 1.0)) * 0.05;
+            float g_lum = dot(g_col, GRAYSCALE_FACTORS);
+            float3 g_chroma = lerp(float3(g_lum, g_lum, g_lum), g_col, (1.0 - mono_k) * 1.24);
+            g_chroma = saturate(g_chroma);
+
+            float3 cover_bg;
+            if (is_light) {
+                float3 pastel = lerp(float3(0.945, 0.948, 0.956), g_chroma, lerp(0.42, 0.20, mono_k));
+                cover_bg = pastel + float3(1.0, 1.0, 1.0) * (silk * 0.08);
+            } else {
+                // Rich Apple-Music dark glass tone curve: keep dark cover shadows velvety dark
+                // while colored highlights (pink beam, warm sand, teal mist) glow crisply!
+                float target_lum = pow(max(g_lum, 0.0001), 1.32) * 0.34 + 0.036;
+                float scale = target_lum / max(g_lum, 0.035);
+                float3 dark_mapped = g_chroma * min(scale, 1.65);
+                // Soft upper edge luminance & gentle vignette so edges frame the glass UI.
+                float vig = saturate(1.0 - dot(p * float2(0.58, 0.72), p * float2(0.58, 0.72)) * 0.34);
+                cover_bg = saturate(dark_mapped * lerp(0.76, 1.12, vig) + dark_mapped * (silk * 0.20));
+            }
+            color = lerp(color, cover_bg, saturate(grid_w * ca * 1.15));
         } else {
-            float3 chroma_dir = rich / max(luma_c, 0.08);
-            float3 tinted_base = saturate(base_lum * lerp(float3(1.0, 1.0, 1.0), chroma_dir, 0.72 * (1.0 - mono_k)));
-            color = lerp(color, tinted_base, tint_w * 0.85);
-            color += rich * (ca * cover_bloom * lerp(0.28, 0.22, mono_k));
+            float base_lum = dot(color, GRAYSCALE_FACTORS);
+            color = lerp(color, float3(base_lum, base_lum, base_lum), tint_w * (is_light ? 0.85 : 0.96));
+            float3 use_2 = nb_cover_tint_2.a > 0.005 ? nb_cover_tint_2.rgb : nb_cover_tint.rgb;
+            float3 use_3 = nb_cover_tint_3.a > 0.005 ? nb_cover_tint_3.rgb : nb_cover_tint.rgb;
+            float luma_1 = dot(nb_cover_tint.rgb, float3(0.299, 0.587, 0.114));
+            float luma_2 = dot(use_2, float3(0.299, 0.587, 0.114));
+            float luma_3 = dot(use_3, float3(0.299, 0.587, 0.114));
+            float3 rich_1 = lerp(float3(luma_1, luma_1, luma_1), nb_cover_tint.rgb, 1.0 - mono_k);
+            float3 rich_2 = lerp(float3(luma_2, luma_2, luma_2), use_2, 1.0 - mono_k);
+            float3 rich_3 = lerp(float3(luma_3, luma_3, luma_3), use_3, 1.0 - mono_k);
+            float w_sum = max(lobe1 + lobe2 + lobe3, 0.001);
+            float3 grad_col = (rich_1 * lobe1 + rich_2 * lobe2 + rich_3 * lobe3) / w_sum;
+            float3 silk_col = lerp(rich_1, rich_3, 0.5 + 0.5 * sin(wp.x * 1.4 - t * 0.18));
+            float cover_bloom = lobe1 * 0.62 + lobe2 * 0.52 + lobe3 * 0.44 + silk * 0.28 + 0.14;
+            if (is_light) {
+                float3 pastel = lerp(float3(0.92, 0.92, 0.92), grad_col, lerp(0.84, 0.35, mono_k));
+                float3 pastel_silk = lerp(float3(0.95, 0.95, 0.95), silk_col, lerp(0.76, 0.30, mono_k));
+                color = lerp(color, pastel, saturate(ca * cover_bloom * 0.68));
+                color = lerp(color, pastel_silk, saturate(ca * silk * 0.28));
+            } else {
+                float3 deep_base = base_lum * lerp(float3(1.0, 1.0, 1.0), rich_1 / max(luma_1, 0.12), 0.34 * (1.0 - mono_k));
+                color = lerp(color, saturate(deep_base), tint_w * 0.80);
+                color += rich_1 * (ca * (lobe1 * 0.28 + 0.03) * lerp(1.0, 0.72, mono_k));
+                color += rich_2 * (ca * (lobe2 * 0.24) * lerp(1.0, 0.72, mono_k));
+                color += rich_3 * (ca * (lobe3 * 0.20) * lerp(1.0, 0.72, mono_k));
+                color += silk_col * (ca * silk * 0.13 * lerp(1.0, 0.75, mono_k));
+            }
         }
     }
     // Neutralize any residual tint when the active cover is white/grey/B&W (R == G == B).

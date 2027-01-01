@@ -179,11 +179,11 @@ pub fn render_library(
             let likes_arc = app.hub.filtered_likes_arc();
             let cur_sort = app.hub.likes_sort;
             let sort_opts = [
-                (TrackSortMode::Newest, "Новые"),
-                (TrackSortMode::Oldest, "Старые"),
-                (TrackSortMode::Title, "А-Я"),
-                (TrackSortMode::Artist, "Артист"),
-                (TrackSortMode::Duration, "Длительность"),
+                (TrackSortMode::Newest, loc("Newest", "Новые")),
+                (TrackSortMode::Oldest, loc("Oldest", "Старые")),
+                (TrackSortMode::Title, loc("A-Z", "А-Я")),
+                (TrackSortMode::Artist, loc("Artist", "Артист")),
+                (TrackSortMode::Duration, loc("Duration", "Длительность")),
             ];
             let sort_labels: Vec<SharedString> =
                 sort_opts.iter().map(|(_, l)| SharedString::from(*l)).collect();
@@ -208,7 +208,10 @@ pub fn render_library(
 
             let likes_count = likes_arc.len();
             let cards_mode = app.lib_cards_view;
-            let view_labels = [SharedString::from("Карточки"), SharedString::from("Список")];
+            let view_labels = [
+                SharedString::from(loc("Cards", "Карточки")),
+                SharedString::from(loc("List", "Список")),
+            ];
             let view_seg = sliding_pill_bar(
                 app,
                 "lib_view_seg",
@@ -295,7 +298,7 @@ pub fn render_library(
                                 .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(pal.text_secondary)
-                                .child(format!("{likes_count} тр.")),
+                                .child(format!("{likes_count} {}", loc("tracks", "тр."))),
                         ),
                 );
 
@@ -552,13 +555,17 @@ pub fn render_library(
                                 .text_xs()
                                 .text_color(pal.err_red)
                                 .child(format!(
-                                    "Локальные плейлисты повреждены (бэкап сохранён): {err}"
+                                    "{}: {err}",
+                                    loc(
+                                        "Local playlists are corrupted (backup saved)",
+                                        "Локальные плейлисты повреждены (бэкап сохранён)",
+                                    )
                                 )),
                         )
                         .child(
                             action_pill(
                                 "reset_corrupt_lp",
-                                "Сбросить повреждённый список",
+                                loc("Reset corrupted list", "Сбросить повреждённый список"),
                                 pal.err_red,
                                 crate::theme::rgba_u8(255, 255, 255, 255),
                                 pal,
@@ -602,7 +609,7 @@ pub fn render_library(
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(pal.text_primary)
-                        .child("Локальные плейлисты (офлайн)"),
+                        .child(loc("Local playlists (offline)", "Локальные плейлисты (офлайн)")),
                 );
                 for (i, lp) in local_pls.into_iter().enumerate() {
                     let tracks = lp.tracks.clone();
@@ -624,7 +631,7 @@ pub fn render_library(
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .truncate()
-                                    .child(format!("{} ({} треков)", lp.title, tracks.len())),
+                                    .child(format!("{} ({} {})", lp.title, tracks.len(), loc("tracks", "треков"))),
                             )
                             .child(
                                 div()
@@ -761,8 +768,10 @@ pub fn render_library(
                         .justify_between()
                         .gap(px(10.0))
                         .child(div().text_xs().text_color(pal.text_secondary).child(format!(
-                            "Оффлайн треков: {} · Занято {:.1} MB",
+                            "{}: {} · {} {:.1} MB",
+                            loc("Offline tracks", "Оффлайн треков"),
                             q.len(),
+                            loc("Used", "Занято"),
                             total_mb
                         )))
                         .child(

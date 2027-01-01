@@ -184,8 +184,9 @@ pub fn render_auth_screen(
                 } => {
                     retry_note = Some(reason.clone());
                     format!(
-                        "{} {retry_in_secs} с…",
-                        loc("Retrying confirmation in", "Повтор подтверждения через")
+                        "{} {retry_in_secs} {}…",
+                        loc("Retrying confirmation in", "Повтор подтверждения через"),
+                        loc("s", "с"),
                     )
                 }
             }
@@ -944,7 +945,7 @@ pub fn render_auth_screen(
         let bot = rc_ui_core::theme::adaptive_tint_rgb(
             if pal.is_light { 230 } else { 11 },
             acc,
-            if pal.is_light { 0.10 } else { 0.10 },
+            0.10,
             None,
         );
         let a = if cfg!(target_os = "windows") && !is_win11 {

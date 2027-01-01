@@ -455,16 +455,23 @@ pub enum WaveCharacter {
     #[default]
     Balanced,
     Discovery,
+    Freshmen,
 }
 
 impl WaveCharacter {
-    pub const ALL: [Self; 3] = [Self::Favorite, Self::Balanced, Self::Discovery];
+    pub const ALL: [Self; 4] = [
+        Self::Favorite,
+        Self::Balanced,
+        Self::Discovery,
+        Self::Freshmen,
+    ];
 
     pub const fn label_ru(self) -> &'static str {
         match self {
             Self::Favorite => "Любимое",
             Self::Balanced => "Смешанное",
             Self::Discovery => "Незнакомое",
+            Self::Freshmen => "Фрешмены",
         }
     }
 
@@ -473,6 +480,7 @@ impl WaveCharacter {
             Self::Favorite => "Favorite",
             Self::Balanced => "Mixed",
             Self::Discovery => "Discovery",
+            Self::Freshmen => "Freshmen",
         }
     }
 }
@@ -579,14 +587,29 @@ impl WaveMood {
             Self::Sad => &[
                 "party", "happy", "summer", "disco", "tropical", "rave", "gym", "workout",
                 "hardstyle", "jumpstyle", "rage", "drill", "phonk", "metal", "deathcore",
-                "hardcore", "aggressive", "mosh", "весел", "весё", "туса", "праздник", "дрилл",
-                "рейдж", "фонк", "агресс", "мясо", "слэм",
+                "hardcore", "aggressive", "mosh", "moshpit", "freestyle", "cypher", "banger",
+                "turn up", "pop out", "twerk", "detroit", "hoodtrap", "весел", "весё", "туса",
+                "праздник", "дрилл", "рейдж", "фонк", "агресс", "мясо", "слэм", "фристайл",
+                "сайфер", "бэнгер", "тверк", "детройт",
             ],
             Self::Happy => &[
                 "depress", "doomer", "sad", "cry", "deathcore", "black metal", "funeral",
                 "грустн", "депресс", "тоск", "боль",
             ],
             Self::Any => &[],
+        }
+    }
+
+    /// Short natural-language search term for targeted artist catalog mood search.
+    pub const fn search_hint(self, lang: WaveLanguage) -> Option<&'static str> {
+        let ru = matches!(lang, WaveLanguage::Russian);
+        match self {
+            Self::Any => None,
+            Self::Sad => Some(if ru { "грустный" } else { "sad" }),
+            Self::Calm => Some(if ru { "спокойный" } else { "chill" }),
+            Self::Happy => Some(if ru { "веселый" } else { "happy" }),
+            Self::Energetic => Some(if ru { "энергичный" } else { "energy" }),
+            Self::Aggressive => Some(if ru { "агрессивный" } else { "rage" }),
         }
     }
 }

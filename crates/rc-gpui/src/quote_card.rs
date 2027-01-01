@@ -286,6 +286,7 @@ fn fill_background_gradient(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rounded_rect(
     buf: &mut [u8],
     stride: usize,
@@ -318,6 +319,7 @@ fn fill_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_rounded_rect(
     buf: &mut [u8],
     stride: usize,
@@ -690,7 +692,7 @@ mod win_impl {
                         bytes.as_ptr() as *const core::ffi::c_void,
                         bytes.len() as u32,
                         std::ptr::null(),
-                        &mut count,
+                        core::ptr::addr_of_mut!(count),
                     )
                 };
                 if !h.is_null() {

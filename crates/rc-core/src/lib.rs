@@ -31,7 +31,8 @@ pub use import::{
 pub use lyrics::{
     LYRICS_PARSER_VERSION, LyricCandidate, LyricCursor, LyricLine, LyricSectionHeader,
     LyricSectionKind, LyricWord, NEGATIVE_CACHE_TTL_SECS, ParsedTrackQuery, TrackIdentification,
-    TrackLyrics, TrackVariant, clean_track_query, fetch_track_lyrics,
+    TrackLyrics, TrackVariant, clean_track_query, estimate_lyrics_offset_from_pcm,
+    fetch_track_lyrics,
     fetch_track_lyrics_with_override, identify_track, normalize_plain_lyrics_lines,
     parse_and_clean_track, parse_lrc, parse_section_header, save_lyrics_offset,
 };
@@ -65,9 +66,10 @@ pub use stats::{
     StatsSummary, SyncPlayRecord, compute_stats, mark_monthly_recap_seen, pending_monthly_recap_key,
 };
 pub use storage::{
-    AppPaths, CachedTrackEmbedding, ContentBlocklist, FileOperationReport, HiddenChannel,
-    MoodScores, PRESET_BLOCK_TAGS, SocialKind, Storage, StorageError, TrackAudioProfile,
-    TrackLoudness, mood_storage_tag, normalize_block_tag,
+    AllowedTrack, AppPaths, CacheBreakdown, CachedTrackEmbedding, ContentBlocklist,
+    FileOperationReport, HiddenChannel, MoodScores, PRESET_BLOCK_TAGS, SocialKind, Storage,
+    StorageError, TrackAudioProfile, TrackGrowthSnapshot, TrackLoudness, mood_storage_tag,
+    normalize_block_tag,
 };
 pub use tagging::{encode_ringtone_wav, inject_ogg_opus_tags};
 pub use updater::{

@@ -230,11 +230,11 @@ fn valid_discord_image_url(url: &str) -> bool {
 
 /// Public HTTPS bridge that opens the track in Nimbus via `nimbus://open?url=...`
 /// (Discord Rich Presence buttons reject custom URI schemes directly).
-pub const NIMBUS_OPEN_BRIDGE_URL: &str = "https://allah-agency.lol/open";
+pub const NIMBUS_OPEN_BRIDGE_URL: &str = "https://nimbusmusic.online/open";
 
 /// Square 512x512 Nimbus icon used in Jam Discord RPC invites so Discord's chat embed
 /// never displays a stale cover from a previous track while `party.id` stays active.
-pub const NIMBUS_ICON_URL: &str = "https://allah-agency.lol/brand/nimbus-icon.png";
+pub const NIMBUS_ICON_URL: &str = "https://nimbusmusic.online/brand/nimbus-icon.png";
 
 fn valid_soundcloud_button_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
@@ -300,17 +300,26 @@ fn idle_activity(
 ) -> Option<Value> {
     let details = if let Some(jam) = jam {
         clamp_discord_field(
-            &format!("В комнате Jam {} ({})", jam.code, jam.member_count.max(1)),
+            &format!(
+                "{} {} ({})",
+                rc_net::loc("In Jam room", "В комнате Jam"),
+                jam.code,
+                jam.member_count.max(1)
+            ),
             128,
             "Nimbus Jam",
         )
     } else {
-        clamp_discord_field(activity_label.unwrap_or("В приложении"), 128, "Nimbus")
+        clamp_discord_field(
+            activity_label.unwrap_or_else(|| rc_net::loc("In app", "В приложении")),
+            128,
+            "Nimbus",
+        )
     };
     let state = if jam.is_some() {
-        "Ожидает трек"
+        rc_net::loc("Waiting for track", "Ожидает трек")
     } else {
-        "Ничего не играет"
+        rc_net::loc("Nothing playing", "Ничего не играет")
     };
     Some(json!({
         "type": 2,
@@ -347,19 +356,24 @@ fn track_activity(
     } else {
         clamp_discord_field(&track.title, 128, "Nimbus")
     };
+    let paused_lbl = rc_net::loc("Paused", "На паузе");
     let state_line = if !playing {
         if let Some(jam) = jam {
-            format!("На паузе · Jam {}", jam.code)
+            format!("{paused_lbl} · Jam {}", jam.code)
         } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
-            format!("{raw_artist} · На паузе · {act}")
+            format!("{raw_artist} · {paused_lbl} · {act}")
         } else {
-            format!("{raw_artist} · На паузе")
+            format!("{raw_artist} · {paused_lbl}")
         }
     } else if let Some(jam) = jam {
         if config.status_display_type == DiscordStatusDisplay::Artist {
             format!("{raw_artist} · Jam {}", jam.code)
         } else {
-            format!("Jam {} · Слушают вместе", jam.code)
+            format!(
+                "Jam {} · {}",
+                jam.code,
+                rc_net::loc("Listening together", "Слушают вместе")
+            )
         }
     } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
         format!("{raw_artist} · {act}")
@@ -389,11 +403,11 @@ fn track_activity(
 
     if !playing {
         let paused_small = if let Some(jam) = jam {
-            clamp_discord_field(&format!("На паузе · Jam {}", jam.code), 128, "На паузе")
+            clamp_discord_field(&format!("{paused_lbl} · Jam {}", jam.code), 128, paused_lbl)
         } else if let Some(act) = activity_label.filter(|s| !s.trim().is_empty()) {
-            clamp_discord_field(&format!("На паузе · {act}"), 128, "На паузе")
+            clamp_discord_field(&format!("{paused_lbl} · {act}"), 128, paused_lbl)
         } else {
-            "На паузе".to_string()
+            paused_lbl.to_string()
         };
         if jam.is_none() {
             assets["small_image"] = json!(NIMBUS_ICON_URL);
@@ -460,7 +474,7 @@ fn track_activity(
         && let Some(nimbus_url) = nimbus_listen_button_url(permalink)
     {
         activity["buttons"] = json!([{
-            "label": "Слушать в Nimbus",
+            "label": rc_net::loc("Listen on Nimbus", "Слушать в Nimbus"),
             "url": nimbus_url,
         }]);
     }
@@ -982,10 +996,10 @@ mod tests {
             json!({ "start": now_ms - 60_000, "end": now_ms + 150_000 })
         );
         assert_eq!(act["buttons"].as_array().unwrap().len(), 1);
-        assert_eq!(act["buttons"][0]["label"], "Слушать в Nimbus");
+        assert_eq!(act["buttons"][0]["label"], rc_net::loc("Listen on Nimbus", "Слушать в Nimbus"));
         assert_eq!(
             act["buttons"][0]["url"],
-            "https://allah-agency.lol/open?url=https%3A%2F%2Fsoundcloud.com%2Fm83%2Fmidnight-city"
+            "https://nimbusmusic.online/open?url=https%3A%2F%2Fsoundcloud.com%2Fm83%2Fmidnight-city"
         );
 
         // 1.25x speed at 60s -> elapsed scaled = 48_000, remaining scaled = 120_000
@@ -1053,9 +1067,10 @@ mod tests {
         )
         .expect("paused activity when hide_on_pause is false");
         assert!(shown.get("timestamps").is_none());
-        assert_eq!(shown["state"], "Artist · На паузе · Листает Рилсы");
+        let paused = rc_net::loc("Paused", "На паузе");
+        assert_eq!(shown["state"], format!("Artist · {paused} · Листает Рилсы"));
         assert_eq!(shown["assets"]["large_text"], "Листает Рилсы");
-        assert_eq!(shown["assets"]["small_text"], "На паузе · Листает Рилсы");
+        assert_eq!(shown["assets"]["small_text"], format!("{paused} · Листает Рилсы"));
     }
 
     #[test]
@@ -1085,7 +1100,10 @@ mod tests {
         .expect("jam playing activity");
         assert_eq!(act["type"], 0, "Jam invites use type 0 so Discord enables the chat invite button");
         assert!(act["details"].as_str().unwrap().contains(" - A"));
-        assert_eq!(act["state"], "Jam NMB-4K9 · Слушают вместе");
+        assert_eq!(
+            act["state"],
+            format!("Jam NMB-4K9 · {}", rc_net::loc("Listening together", "Слушают вместе"))
+        );
 
         let artist_jam = track_activity(
             &track,

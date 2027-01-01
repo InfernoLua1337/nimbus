@@ -51,6 +51,7 @@ pub fn render_active_page(
 
 /// Shared virtualized track list with proper bottom dock clearance (`+122px`) so the last rows
 /// scroll completely above the floating centered bottom player dock.
+#[allow(clippy::too_many_arguments)]
 pub fn render_virtualized_track_list(
     app: &mut NimbusGpuiApp,
     id: &'static str,

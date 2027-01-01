@@ -8,7 +8,7 @@
     () => `<b>126 МБ RAM</b> · без лагов`,
     () => `Караоке · Jam · <b>Волна</b>`,
     () => `Плеер для <b>Windows</b>`,
-    () => `<b>Nimbus</b> · allah-agency.lol`,
+    () => `<b>Nimbus</b> · nimbusmusic.online`,
   ];
 
   const PEEK_HINTS = {

@@ -1,7 +1,7 @@
 use gpui::{App, Image, ImageFormat, Window};
 use rc_core::Storage;
 use rc_net::NetClient;
-use rc_ui_core::theme::CoverColorClass;
+use rc_ui_core::theme::{CoverColorClass, CoverGrid, CoverPalette};
 use rc_ui_core::{UiWakeSlot, wake_ui};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -28,6 +28,8 @@ struct CachedImageEntry {
     image: Arc<Image>,
     dominant_accent: Option<[u8; 4]>,
     color_class: Option<CoverColorClass>,
+    cover_palette: Option<CoverPalette>,
+    cover_grid: Option<CoverGrid>,
     last_used: u64,
 }
 
@@ -40,6 +42,8 @@ enum DecodedMsg {
         format: ImageFormat,
         accent: Option<[u8; 4]>,
         color_class: Option<CoverColorClass>,
+        cover_palette: Option<CoverPalette>,
+        cover_grid: Option<CoverGrid>,
     },
     Failed {
         url: String,
@@ -53,6 +57,23 @@ enum DecodedMsg {
 /// - Validates and decodes image bytes before persisting to `Storage::paths().artwork_cache`
 /// - Falls back `-t500x500.` -> `-t300x300.` -> `-large.` when higher-res variants return 404
 /// - Releases GPUI `App::loading_assets` entries on eviction via `drain_evictions(cx)` (prevents RAM/VRAM leak)
+type LastCurrentCover = (
+    String,
+    Arc<Image>,
+    Option<[u8; 4]>,
+    Option<CoverColorClass>,
+    Option<CoverPalette>,
+    Option<CoverGrid>,
+);
+type ExtractedCoverData = (
+    Vec<u8>,
+    ImageFormat,
+    Option<[u8; 4]>,
+    Option<CoverColorClass>,
+    Option<CoverPalette>,
+    Option<CoverGrid>,
+);
+
 pub struct GpuiImageStore {
     rt: Handle,
     net: Arc<NetClient>,
@@ -73,7 +94,7 @@ pub struct GpuiImageStore {
     current_cover_url: String,
     hits: u64,
     evictions: u64,
-    last_current_cover: Option<(String, Arc<Image>, Option<[u8; 4]>, Option<CoverColorClass>)>,
+    last_current_cover: Option<LastCurrentCover>,
     pinned_covers: [Option<Arc<Image>>; 2],
     semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -128,7 +149,7 @@ impl GpuiImageStore {
     fn is_pinned(&self, img: &Arc<Image>) -> bool {
         self.last_current_cover
             .as_ref()
-            .is_some_and(|(_, p, _, _)| Arc::ptr_eq(p, img))
+            .is_some_and(|(_, p, _, _, _, _)| Arc::ptr_eq(p, img))
             || self
                 .pinned_covers
                 .iter()
@@ -152,7 +173,7 @@ impl GpuiImageStore {
 
     pub fn clear_cache(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some((_, old_img, _, _)) = self.last_current_cover.take() {
+        if let Some((_, old_img, _, _, _, _)) = self.last_current_cover.take() {
             self.pending_evictions.push(old_img);
         }
         for pinned in self.pinned_covers.iter_mut() {
@@ -174,7 +195,7 @@ impl GpuiImageStore {
         if self.pending_evictions.is_empty() {
             return;
         }
-        let drained: Vec<Arc<Image>> = self.pending_evictions.drain(..).collect();
+        let drained: Vec<Arc<Image>> = std::mem::take(&mut self.pending_evictions);
         for evicted in drained {
             if self.is_pinned(&evicted)
                 || self.cache.values().any(|e| Arc::ptr_eq(&e.image, &evicted))
@@ -210,7 +231,7 @@ impl GpuiImageStore {
             self.current_cover_url = url.to_string();
             let next_req = self.current_cover_req_id.fetch_add(1, Ordering::AcqRel) + 1;
             let matches_existing = !url.is_empty()
-                && self.last_current_cover.as_ref().is_some_and(|(u, _, _, _)| {
+                && self.last_current_cover.as_ref().is_some_and(|(u, _, _, _, _, _)| {
                     u == url || alt_size_url(url).as_deref() == Some(u.as_str())
                 });
             if !matches_existing {
@@ -224,7 +245,7 @@ impl GpuiImageStore {
 
     #[cfg(test)]
     pub fn current_track_accent(&self) -> Option<[u8; 4]> {
-        self.last_current_cover.as_ref().and_then(|(_, _, acc, _)| *acc)
+        self.last_current_cover.as_ref().and_then(|(_, _, acc, _, _, _)| *acc)
     }
 
     pub fn color_class_for_url(&self, url: &str) -> Option<CoverColorClass> {
@@ -237,9 +258,49 @@ impl GpuiImageStore {
             .or_else(|| alt.as_deref().and_then(|a| self.cache.get(a)))
             .and_then(|e| e.color_class)
             .or_else(|| {
-                self.last_current_cover.as_ref().and_then(|(u, _, _, cls)| {
+                self.last_current_cover.as_ref().and_then(|(u, _, _, cls, _, _)| {
                     if u == url || alt.as_deref() == Some(u.as_str()) {
                         *cls
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    pub fn palette_for_url(&self, url: &str) -> Option<CoverPalette> {
+        if url.is_empty() {
+            return None;
+        }
+        let alt = alt_size_url(url);
+        self.cache
+            .get(url)
+            .or_else(|| alt.as_deref().and_then(|a| self.cache.get(a)))
+            .and_then(|e| e.cover_palette)
+            .or_else(|| {
+                self.last_current_cover.as_ref().and_then(|(u, _, _, _, pal, _)| {
+                    if u == url || alt.as_deref() == Some(u.as_str()) {
+                        *pal
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    pub fn grid_for_url(&self, url: &str) -> Option<CoverGrid> {
+        if url.is_empty() {
+            return None;
+        }
+        let alt = alt_size_url(url);
+        self.cache
+            .get(url)
+            .or_else(|| alt.as_deref().and_then(|a| self.cache.get(a)))
+            .and_then(|e| e.cover_grid)
+            .or_else(|| {
+                self.last_current_cover.as_ref().and_then(|(u, _, _, _, _, grid)| {
+                    if u == url || alt.as_deref() == Some(u.as_str()) {
+                        *grid
                     } else {
                         None
                     }
@@ -257,7 +318,7 @@ impl GpuiImageStore {
             .or_else(|| alt.as_deref().and_then(|a| self.cache.get(a)))
             .and_then(|e| e.dominant_accent)
             .or_else(|| {
-                self.last_current_cover.as_ref().and_then(|(u, _, acc, _)| {
+                self.last_current_cover.as_ref().and_then(|(u, _, acc, _, _, _)| {
                     if u == url || alt.as_deref() == Some(u.as_str()) {
                         *acc
                     } else {
@@ -287,6 +348,8 @@ impl GpuiImageStore {
                     format,
                     accent,
                     color_class,
+                    cover_palette,
+                    cover_grid,
                 } => {
                     self.in_flight.remove(&url);
                     let is_stale_cover = cover_req_id.is_some_and(|rid| rid != cur_cover_req);
@@ -305,15 +368,13 @@ impl GpuiImageStore {
                         && (url == self.current_cover_url
                             || alt_size_url(&self.current_cover_url).as_deref()
                                 == Some(url.as_str()))
-                    {
-                        if let Some((_, old_img, _, _)) = self
+                        && let Some((_, old_img, _, _, _, _)) = self
                             .last_current_cover
-                            .replace((url.clone(), Arc::clone(&img), accent, color_class))
-                            && !Arc::ptr_eq(&old_img, &img)
-                            && !self.cache.values().any(|e| Arc::ptr_eq(&e.image, &old_img))
-                        {
-                            self.pending_evictions.push(old_img);
-                        }
+                            .replace((url.clone(), Arc::clone(&img), accent, color_class, cover_palette, cover_grid))
+                        && !Arc::ptr_eq(&old_img, &img)
+                        && !self.cache.values().any(|e| Arc::ptr_eq(&e.image, &old_img))
+                    {
+                        self.pending_evictions.push(old_img);
                     }
                     if let Some(old) = self.cache.insert(
                         url,
@@ -321,6 +382,8 @@ impl GpuiImageStore {
                             image: img,
                             dominant_accent: accent,
                             color_class,
+                            cover_palette,
+                            cover_grid,
                             last_used: self.tick,
                         },
                     ) {
@@ -356,15 +419,15 @@ impl GpuiImageStore {
             _ => 600,
         };
         self.failed.retain(|_, (exp, _)| *exp > now);
-        if self.failed.len() >= MAX_FAILED_COVERS && !self.failed.contains_key(url) {
-            if let Some(oldest) = self
+        if self.failed.len() >= MAX_FAILED_COVERS
+            && !self.failed.contains_key(url)
+            && let Some(oldest) = self
                 .failed
                 .iter()
                 .min_by_key(|(_, (exp, _))| *exp)
                 .map(|(k, _)| k.clone())
-            {
-                self.failed.remove(&oldest);
-            }
+        {
+            self.failed.remove(&oldest);
         }
         self.failed
             .insert(url.to_string(), (now + Duration::from_secs(backoff_secs), tries));
@@ -590,7 +653,7 @@ impl GpuiImageStore {
             .ok()
             .flatten();
 
-            let Some((final_bytes, format, accent, color_class)) = validated else {
+            let Some((final_bytes, format, accent, color_class, cover_palette, cover_grid)) = validated else {
                 let _ = tx.send(DecodedMsg::Failed {
                     url: url_owned,
                     generation,
@@ -617,6 +680,8 @@ impl GpuiImageStore {
                 format,
                 accent,
                 color_class,
+                cover_palette,
+                cover_grid,
             });
             wake_ui(&wake);
         });
@@ -624,7 +689,7 @@ impl GpuiImageStore {
     }
 
     fn clear_last_current_cover(&mut self) {
-        if let Some((_, old_img, _, _)) = self.last_current_cover.take()
+        if let Some((_, old_img, _, _, _, _)) = self.last_current_cover.take()
             && !self.cache.values().any(|e| Arc::ptr_eq(&e.image, &old_img))
         {
             self.pending_evictions.push(old_img);
@@ -642,9 +707,11 @@ impl GpuiImageStore {
         if let Some(img) = self.get_or_load_inner(u, true, Some(req_id)) {
             let acc = self.accent_for_url(u);
             let cls = self.color_class_for_url(u);
-            if let Some((_, old_img, _, _)) = self
+            let pal = self.palette_for_url(u);
+            let grid = self.grid_for_url(u);
+            if let Some((_, old_img, _, _, _, _)) = self
                 .last_current_cover
-                .replace((u.to_string(), Arc::clone(&img), acc, cls))
+                .replace((u.to_string(), Arc::clone(&img), acc, cls, pal, grid))
                 && !Arc::ptr_eq(&old_img, &img)
                 && !self.cache.values().any(|e| Arc::ptr_eq(&e.image, &old_img))
             {
@@ -653,7 +720,7 @@ impl GpuiImageStore {
             return Some(img);
         }
         if self.in_flight.contains(u) {
-            return self.last_current_cover.as_ref().map(|(_, i, _, _)| Arc::clone(i));
+            return self.last_current_cover.as_ref().map(|(_, i, _, _, _, _)| Arc::clone(i));
         }
         self.clear_last_current_cover();
         None
@@ -669,7 +736,7 @@ fn validate_and_extract(
     save_to_disk: bool,
     cache_path: &std::path::Path,
     max_cover_px: u32,
-) -> Option<(Vec<u8>, ImageFormat, Option<[u8; 4]>, Option<CoverColorClass>)> {
+) -> Option<ExtractedCoverData> {
     let mut reader = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
@@ -681,7 +748,16 @@ fn validate_and_extract(
 
     let img = reader.decode().ok()?;
     let thumb = img.thumbnail(48, 48).to_rgba8();
-    let color_class = rc_ui_core::theme::classify_cover_colors(thumb.as_raw());
+    let analyzed = rc_ui_core::theme::analyze_cover_colors(thumb.as_raw());
+    let (color_class, cover_palette) = match analyzed {
+        Some((cls, pal)) => (Some(cls), Some(pal)),
+        None => (None, None),
+    };
+    let raw_grid = rc_ui_core::theme::extract_cover_grid(thumb.as_raw(), thumb.width(), thumb.height());
+    let cover_grid = match (color_class, raw_grid) {
+        (Some(cls), Some(g)) if cls.is_monochrome() => Some(g.to_grayscale()),
+        (_, g) => g,
+    };
     let accent = color_class.and_then(|c| c.chromatic_accent());
 
     // Persist the validated source bytes to disk cache before in-memory downscaling so
@@ -712,7 +788,7 @@ fn validate_and_extract(
         encode_for_gpui(&img)?
     };
 
-    Some((final_bytes, format, accent, color_class))
+    Some((final_bytes, format, accent, color_class, cover_palette, cover_grid))
 }
 
 fn encode_for_gpui(img: &image::DynamicImage) -> Option<(Vec<u8>, ImageFormat)> {
@@ -848,7 +924,7 @@ mod tests {
         big.write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
             .unwrap();
         let tmp_path = std::env::temp_dir().join("nimbus_downscale_test.img");
-        let (encoded, fmt, _, _) =
+        let (encoded, fmt, _, _, _, _) =
             validate_and_extract(raw_png, false, &tmp_path, 336).expect("valid image");
         assert_eq!(fmt, ImageFormat::Jpeg);
         let decoded = image::load_from_memory(&encoded).unwrap();
@@ -871,6 +947,8 @@ mod tests {
                     image: dummy_image(i as u8),
                     dominant_accent: None,
                     color_class: None,
+                    cover_palette: None,
+                    cover_grid: None,
                     last_used: 10,
                 },
             );
@@ -894,6 +972,8 @@ mod tests {
                     image: dummy_image(i as u8),
                     dominant_accent: None,
                     color_class: None,
+                    cover_palette: None,
+                    cover_grid: None,
                     last_used: 10,
                 },
             );
@@ -915,6 +995,8 @@ mod tests {
                 image: Arc::clone(&old_img),
                 dominant_accent: Some([10, 20, 30, 255]),
                 color_class: Some(CoverColorClass::Chromatic([10, 20, 30])),
+                cover_palette: None,
+                cover_grid: None,
                 last_used: 1,
             },
         );
@@ -979,6 +1061,8 @@ mod tests {
                 format: ImageFormat::Png,
                 accent: Some([250, 20, 20, 255]),
                 color_class: Some(CoverColorClass::Chromatic([250, 20, 20])),
+                cover_palette: None,
+                cover_grid: None,
             })
             .unwrap();
         let _ = store.poll_decoded();
@@ -999,6 +1083,8 @@ mod tests {
                 format: ImageFormat::Png,
                 accent: Some([40, 140, 240, 255]),
                 color_class: Some(CoverColorClass::Chromatic([40, 140, 240])),
+                cover_palette: None,
+                cover_grid: None,
             })
             .unwrap();
         let _ = store.poll_decoded();

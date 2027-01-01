@@ -559,6 +559,9 @@ impl D3D11Renderer {
                 nb.glass_refraction,
             ],
             blur: [0.0, 0.0, 1.0, nb.glass_dispersion],
+            cover_tint_2: nb.cover_tint_2,
+            cover_tint_3: nb.cover_tint_3,
+            cover_grid: nb.cover_grid,
         };
         if let (Some(devices), Some(buf)) = (
             self.devices.as_ref(),
@@ -1590,6 +1593,9 @@ struct NimbusParams {
     audio: [f32; 4],
     optics: [f32; 4],
     blur: [f32; 4],
+    cover_tint_2: [f32; 4],
+    cover_tint_3: [f32; 4],
+    cover_grid: [[f32; 4]; 16],
 }
 
 #[derive(Clone, Copy, Debug, Default)]

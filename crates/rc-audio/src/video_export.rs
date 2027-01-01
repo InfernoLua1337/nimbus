@@ -169,13 +169,13 @@ pub async fn download_ffmpeg_to_dir(
     ];
 
     let on_prog = Arc::new(on_progress);
-    on_prog(0.02, "Скачивание FFmpeg…");
+    on_prog(0.02, rc_net::loc("Downloading FFmpeg…", "Скачивание FFmpeg…"));
 
     let mut downloaded = false;
     let mut last_err = None;
     for url in URLS {
         if cancel.load(Ordering::Acquire) {
-            bail!("Загрузка отменена");
+            bail!("{}", rc_net::loc("Download canceled", "Загрузка отменена"));
         }
         let prog_cb = on_prog.clone();
         let cancel_cb = cancel.clone();
@@ -189,7 +189,10 @@ pub async fn download_ffmpeg_to_dir(
                 } else {
                     0.25
                 };
-                prog_cb(0.04 + frac * 0.78, "Скачивание FFmpeg…");
+                prog_cb(
+                    0.04 + frac * 0.78,
+                    rc_net::loc("Downloading FFmpeg…", "Скачивание FFmpeg…"),
+                );
             })
             .await;
         match res {
@@ -203,19 +206,23 @@ pub async fn download_ffmpeg_to_dir(
         }
     }
     if !downloaded {
-        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Не удалось скачать FFmpeg")));
+        return Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("{}", rc_net::loc("Failed to download FFmpeg", "Не удалось скачать FFmpeg"))
+        }));
     }
     if cancel.load(Ordering::Acquire) {
-        bail!("Загрузка отменена");
+        bail!("{}", rc_net::loc("Download canceled", "Загрузка отменена"));
     }
 
-    on_prog(0.86, "Распаковка FFmpeg…");
+    on_prog(0.86, rc_net::loc("Extracting FFmpeg…", "Распаковка FFmpeg…"));
     let final_path = target_dir.join("ffmpeg.exe");
     let _ = std::fs::remove_file(&final_path);
-    extract_single_file_from_zip(&zip_path, "ffmpeg.exe", &final_path)
-        .context("Не удалось распаковать ffmpeg.exe из архива")?;
+    extract_single_file_from_zip(&zip_path, "ffmpeg.exe", &final_path).context(rc_net::loc(
+        "Failed to extract ffmpeg.exe from archive",
+        "Не удалось распаковать ffmpeg.exe из архива",
+    ))?;
 
-    on_prog(1.0, "FFmpeg готов");
+    on_prog(1.0, rc_net::loc("FFmpeg ready", "FFmpeg готов"));
     Ok(final_path)
 }
 
@@ -719,10 +726,14 @@ pub fn export_video_snippet(
     on_progress: impl Fn(ExportProgress),
 ) -> Result<PathBuf> {
     if !req.ffmpeg_path.is_file() {
-        bail!("FFmpeg не найден по пути {:?}", req.ffmpeg_path);
+        bail!(
+            "{}: {:?}",
+            rc_net::loc("FFmpeg not found at", "FFmpeg не найден по пути"),
+            req.ffmpeg_path
+        );
     }
     if cancel.load(Ordering::Acquire) {
-        bail!("Экспорт отменён");
+        bail!("{}", rc_net::loc("Export canceled", "Экспорт отменён"));
     }
 
     on_progress(ExportProgress::AudioProcessing);
@@ -732,7 +743,7 @@ pub fn export_video_snippet(
     let total_frames = ((duration_secs * VIDEO_FPS as f64).round().max(1.0)) as u32;
 
     if cancel.load(Ordering::Acquire) {
-        bail!("Экспорт отменён");
+        bail!("{}", rc_net::loc("Export canceled", "Экспорт отменён"));
     }
 
     let stamp = std::time::SystemTime::now()
@@ -978,7 +989,7 @@ fn run_ffmpeg_encode_pass(
             let _ = h.join();
         }
         let _ = std::fs::remove_file(&req.output_path);
-        bail!("Экспорт отменён");
+        bail!("{}", rc_net::loc("Export canceled", "Экспорт отменён"));
     }
 
     on_progress(ExportProgress::Finalizing);
@@ -991,9 +1002,15 @@ fn run_ffmpeg_encode_pass(
     if let Err(e) = writer_res {
         let _ = std::fs::remove_file(&req.output_path);
         let detail = if e.kind() == std::io::ErrorKind::BrokenPipe {
-            "FFmpeg закрыл входной поток (BrokenPipe)"
+            rc_net::loc(
+                "FFmpeg closed input pipe (BrokenPipe)",
+                "FFmpeg закрыл входной поток (BrokenPipe)",
+            )
         } else {
-            "Ошибка записи кадра в FFmpeg"
+            rc_net::loc(
+                "Failed to write frame to FFmpeg",
+                "Ошибка записи кадра в FFmpeg",
+            )
         };
         if !stderr.is_empty() {
             bail!("{detail}: {e}: {stderr}");
@@ -1002,17 +1019,19 @@ fn run_ffmpeg_encode_pass(
     }
     if pipe_broken && !status.success() {
         let _ = std::fs::remove_file(&req.output_path);
+        let msg = rc_net::loc("FFmpeg aborted the stream", "FFmpeg прервал поток");
         if !stderr.is_empty() {
-            bail!("FFmpeg прервал поток ({status}): {stderr}");
+            bail!("{msg} ({status}): {stderr}");
         }
-        bail!("FFmpeg прервал поток ({status})");
+        bail!("{msg} ({status})");
     }
     if !status.success() {
         let _ = std::fs::remove_file(&req.output_path);
+        let msg = rc_net::loc("FFmpeg exited with error", "FFmpeg завершился с ошибкой");
         if stderr.is_empty() {
-            bail!("FFmpeg завершился с ошибкой ({status})");
+            bail!("{msg} ({status})");
         }
-        bail!("FFmpeg завершился с ошибкой ({status}): {stderr}");
+        bail!("{msg} ({status}): {stderr}");
     }
 
     Ok(())
@@ -1089,6 +1108,7 @@ impl DigitAtlas {
         total
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn blit_mmss(
         &self,
         dst: &mut [u8],
@@ -1376,7 +1396,7 @@ impl PreRenderedScene {
             (cov_x, cov_y)
         };
 
-        let cover_mask: Vec<u8> = cover_sprite.rgba.chunks_exact(4).map(|c| c[3]).collect();
+        let cover_mask: Vec<u8> = cover_sprite.rgba.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
         let cover_src_rgba = req.cover_rgba.as_ref().and_then(|(cw, ch, buf)| {
             (*cw > 0 && *ch > 0 && buf.len() >= (*cw as usize) * (*ch as usize) * 4)
                 .then(|| (*cw, *ch, Arc::clone(buf)))
@@ -1441,7 +1461,7 @@ fn compute_snippet_frame_energy(pcm: &[f32], sample_rate: u32, num_frames: usize
     let mut lp = 0.0_f32;
     let lp_alpha = 0.032_f32; // gentle ~160 Hz low-pass weighting for kick/sub-bass punch
     let mut max_e = 0.001_f32;
-    for f in 0..num_frames {
+    for (f, raw_slot) in raw.iter_mut().enumerate().take(num_frames) {
         let s0 = ((f as f64) * spf).floor() as usize;
         let s1 = (((f + 1) as f64) * spf).ceil().min(total_samples as f64) as usize;
         if s0 >= s1 || s0 >= total_samples {
@@ -1457,7 +1477,7 @@ fn compute_snippet_frame_energy(pcm: &[f32], sample_rate: u32, num_frames: usize
             n += 1;
         }
         let rms = (sum_sq / (n.max(1) as f32)).sqrt();
-        raw[f] = rms;
+        *raw_slot = rms;
         if rms > max_e {
             max_e = rms;
         }
@@ -2651,7 +2671,7 @@ mod gdi_text {
                         b.as_ptr().cast(),
                         b.len() as u32,
                         core::ptr::null(),
-                        &mut count,
+                        core::ptr::addr_of_mut!(count),
                     )
                 };
                 if !h.is_null() {
@@ -3047,11 +3067,11 @@ mod gdi_text {
             let mut digits = DigitAtlas::empty();
             let (_, time_h_ss) = surf.font_metrics(f_time);
             let mut max_dig_w = 0.0_f32;
-            for d in 0..10usize {
+            for (d, glyph_slot) in digits.glyphs.iter_mut().enumerate().take(10) {
                 let s_ch = char::from(b'0' + d as u8).to_string();
                 if let Some((sp, adv)) = surf.render_word_alpha(f_time, &s_ch, 64, time_h_ss) {
                     max_dig_w = max_dig_w.max(adv);
-                    digits.glyphs[d] = Some(sp);
+                    *glyph_slot = Some(sp);
                 }
             }
             if let Some((sp, adv)) = surf.render_word_alpha(f_time, ":", 64, time_h_ss) {
@@ -3235,9 +3255,11 @@ mod tests {
         assert!(pcm_dry[0].abs() < 0.01 && pcm_dry[pcm_dry.len() - 1].abs() < 0.01);
 
         // DSP path (with FX)
-        let mut cfg = DspConfig::default();
-        cfg.muffled_amount = 0.7;
-        cfg.vinyl_amount = 0.4;
+        let cfg = DspConfig {
+            muffled_amount: 0.7,
+            vinyl_amount: 0.4,
+            ..Default::default()
+        };
         let (out_sr, out_pcm, env_fx) = render_snippet_audio(&pcm, sr, true, &cfg).unwrap();
         assert_eq!(out_sr, sr);
         assert_eq!(out_pcm.len(), frames * 2);

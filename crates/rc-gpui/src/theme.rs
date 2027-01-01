@@ -450,20 +450,21 @@ pub fn palette_from_theme(
             btn_rounding: btn_r,
         }
     } else {
-        // Pure neutral graphite (`R == G == B`) + smooth cover-accent tint (5–10% base, 10–16% active/hover, 8–14% borders)
-        let base_bg = adaptive_tint_rgb(14, acc_rgb, 0.10, cover_class);
-        let player_rgb = adaptive_tint_rgb(18, acc_rgb, 0.07, cover_class);
-        let glass_rgb = adaptive_tint_rgb(26, acc_rgb, 0.08, cover_class);
-        let glass_elev_rgb = adaptive_tint_rgb(50, acc_rgb, 0.14, cover_class);
-        let card_rgb = adaptive_tint_rgb(26, acc_rgb, 0.07, cover_class);
-        let card_hov_rgb = adaptive_tint_rgb(40, acc_rgb, 0.12, cover_class);
-        let surface_rgb = adaptive_tint_rgb(78, acc_rgb, 0.10, cover_class);
-        let surface_hov_rgb = adaptive_tint_rgb(104, acc_rgb, 0.14, cover_class);
-        let border_rgb = adaptive_tint_rgb(230, acc_rgb, 0.12, cover_class);
-        let rim_rgb = adaptive_tint_rgb(240, acc_rgb, 0.10, cover_class);
-        let text_sec_rgb = adaptive_tint_rgb(178, acc_rgb, 0.06, cover_class);
-        let text_mut_rgb = adaptive_tint_rgb(130, acc_rgb, 0.05, cover_class);
-        let pill_act_rgb = adaptive_tint_rgb(244, acc_rgb, 0.08, cover_class);
+        // Clean deep graphite + subtle cover-accent tint (so the 3-color backdrop gradient shines through
+        // frosted glass instead of washing every card, border, and label in one flat muddy hue).
+        let base_bg = adaptive_tint_rgb(14, acc_rgb, 0.05, cover_class);
+        let player_rgb = adaptive_tint_rgb(18, acc_rgb, 0.04, cover_class);
+        let glass_rgb = adaptive_tint_rgb(26, acc_rgb, 0.04, cover_class);
+        let glass_elev_rgb = adaptive_tint_rgb(50, acc_rgb, 0.09, cover_class);
+        let card_rgb = adaptive_tint_rgb(26, acc_rgb, 0.035, cover_class);
+        let card_hov_rgb = adaptive_tint_rgb(40, acc_rgb, 0.08, cover_class);
+        let surface_rgb = adaptive_tint_rgb(78, acc_rgb, 0.06, cover_class);
+        let surface_hov_rgb = adaptive_tint_rgb(104, acc_rgb, 0.09, cover_class);
+        let border_rgb = adaptive_tint_rgb(230, acc_rgb, 0.08, cover_class);
+        let rim_rgb = adaptive_tint_rgb(240, acc_rgb, 0.07, cover_class);
+        let text_sec_rgb = adaptive_tint_rgb(178, acc_rgb, 0.03, cover_class);
+        let text_mut_rgb = adaptive_tint_rgb(130, acc_rgb, 0.025, cover_class);
+        let pill_act_rgb = adaptive_tint_rgb(244, acc_rgb, 0.06, cover_class);
         let bg_a = if allow_transp { 222 } else { 255 };
         GpuiPalette {
             is_light: false,
@@ -518,9 +519,11 @@ mod tests {
 
     #[test]
     fn adaptive_palette_is_warm_on_warm_cover_and_neutral_on_monochrome() {
-        let mut theme = UiThemeState::default();
-        theme.mode = UiMode::CustomGlassStudio;
-        theme.classic_variant = ClassicVariant::Dark;
+        let mut theme = UiThemeState {
+            mode: UiMode::CustomGlassStudio,
+            classic_variant: ClassicVariant::Dark,
+            ..Default::default()
+        };
 
         // Warm beige-gold cover: surfaces MUST be warm (R > B), never cold-blue (B > R).
         let warm = [214, 178, 128, 255];

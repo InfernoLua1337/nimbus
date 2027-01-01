@@ -670,12 +670,17 @@ pub fn render_reels(
     } else {
         card = card
             .child(icon_svg("icons/nimbus.svg").w(px(64.0)).h(px(44.0)).text_color(pal.text_muted))
-            .child(div().text_sm().text_color(pal.text_secondary).child("Загрузка музыкальных рекомендаций…"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(pal.text_secondary)
+                    .child(loc("Loading music recommendations…", "Загрузка музыкальных рекомендаций…")),
+            )
             .child(
                 action_pill_smooth(
                     "reel_load",
                     "reel_load",
-                    "Загрузить Рилсы",
+                    loc("Load Reels", "Загрузить Рилсы"),
                     pal.glass_elevated,
                     pal.surface_hover,
                     pal.text_primary,

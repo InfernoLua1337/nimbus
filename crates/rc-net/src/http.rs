@@ -1954,8 +1954,8 @@ impl NetClient {
                     let now = tokio::time::Instant::now();
                     let remaining = deadline.saturating_duration_since(now);
                     let attempt_deadline = if has_relay && proxy_route.is_none() {
-                        // Fail over to the chunked relay quickly (5s) so playback starts snappy!
-                        now + remaining.min(Duration::from_secs(5))
+                        // Allow both auto-probe waves (plus fast-path failure) to complete before failing over.
+                        now + remaining.min(Duration::from_secs(10))
                     } else if retry_available && remaining > Duration::from_secs(8) {
                         // A route that stalls should leave time for a fresh connection.
                         now + remaining.mul_f32(0.65)

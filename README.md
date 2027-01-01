@@ -63,7 +63,7 @@ SoundCloud в браузере спокойно съедает под гигаб
 - **Друзья и Jam.** Видно, кто онлайн и что слушает, плюс можно слушать треки синхронно в одной комнате (адрес своего WebSocket-сервера задаётся через `NIMBUS_JAM_SERVER_URL`).
 - **Караоке (`F11`).** Полноэкранный режим с синхронными текстами и поддержкой эдлибов.
 - **Цитаты и видео-сниппеты.** Из текста прямо в плеере можно собрать PNG-карточку (`1080px`) в буфер обмена для Telegram или Discord, либо отрендерить короткий ролик в MP4 `60 fps` (`9:16` или `1:1`, нужен установленный `ffmpeg`).
-- **Звук и сеть.** Эквалайзер на 10, 15 или 31 полосу, DSP-пресеты, кнопки Windows (SMTC), статус в Discord и встроенный обход блокировок (DoH, TLS SNI Desync, CloudFront Edge) без сторонних утилит. Локальный HTTP-бэкенд оверлея для стримов (`obs_overlay.rs`) оставлен в коде под будущий виджет.
+- **Звук и сеть.** Эквалайзер на 10, 15 или 31 полосу, DSP-пресеты, кнопки Windows (SMTC), статус в Discord, встроенный обход блокировок (DoH, TLS SNI Desync, CloudFront Edge) без сторонних утилит и локальный оверлей «Сейчас играет» для OBS / TikTok LIVE (включается в Настройках).
 - **Dynamic Island.** Маленькая пилюля поверх окон с текущим треком и уведомлениями - клики не уводят фокус из игры или редактора.
 - **Portable-режим.** Положите пустой файл `portable.flag` рядом с `nimbus.exe`, и настройки с кэшем будут лежать в той же папке.
 
@@ -174,7 +174,7 @@ Grab the latest Windows 10/11 x64 build from the [website](https://nimbusmusic.o
 - **Friends & Jam rooms.** Live listening status and synchronized listening rooms over WebSocket (custom server via `NIMBUS_JAM_SERVER_URL`).
 - **Karaoke (`F11`).** Fullscreen synced lyrics with ad-lib support.
 - **Quote cards & video snippets.** Export `1080px` PNG quote cards to clipboard for Telegram/Discord, or render `60 fps` MP4 clips (`9:16` / `1:1`, requires `ffmpeg`).
-- **Audio & networking.** 10/15/31-band EQ, DSP presets, Windows media controls (SMTC), Discord RPC, and built-in anti-block networking (DoH, TLS SNI Desync, CloudFront Edge). A local stream overlay HTTP backend (`obs_overlay.rs`) is kept in the codebase for a future widget UI.
+- **Audio & networking.** 10/15/31-band EQ, DSP presets, Windows media controls (SMTC), Discord RPC, built-in anti-block networking (DoH, TLS SNI Desync, CloudFront Edge), and an optional local «Now Playing» overlay for OBS / TikTok LIVE (toggle in Settings).
 - **Dynamic Island.** Non-focus-stealing pill above games and editors showing the current track and notifications.
 - **Portable mode.** Place an empty `portable.flag` next to `nimbus.exe` to keep all data alongside the executable.
 

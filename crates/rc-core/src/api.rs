@@ -76,6 +76,38 @@ impl MutationError {
             },
         }
     }
+
+    pub fn display_en(&self, action: &str) -> String {
+        match self.kind {
+            MutationErrorKind::Captcha => {
+                format!("SoundCloud requested a security check (CAPTCHA) for: {action}")
+            }
+            MutationErrorKind::Unauthorized => {
+                format!("Session expired (HTTP 401) during: {action}. Please sign in again.")
+            }
+            MutationErrorKind::Forbidden => {
+                format!("SoundCloud rejected the request (HTTP 403 Forbidden, no CAPTCHA) for: {action}")
+            }
+            MutationErrorKind::RateLimited => {
+                format!("Too many requests (HTTP 429) during: {action}. Wait a moment and retry.")
+            }
+            MutationErrorKind::Network => {
+                format!("Network error during: {action}. Check your connection.")
+            }
+            MutationErrorKind::Other => match self.status {
+                Some(code) => format!("SoundCloud API error (HTTP {code}) during: {action}"),
+                None => format!("Failed ({action}): {}", self.message),
+            },
+        }
+    }
+
+    pub fn display(&self, action: &str) -> String {
+        if rc_net::is_russian() {
+            self.display_ru(action)
+        } else {
+            self.display_en(action)
+        }
+    }
 }
 
 pub fn classify_mutation_error(err: &anyhow::Error) -> MutationError {
@@ -1549,7 +1581,7 @@ impl SoundCloudApi {
             )
             .await;
             for (idx, ((_, label), rel_res)) in
-                seed_ids.iter().zip(related_batches.into_iter()).enumerate()
+                seed_ids.iter().zip(related_batches).enumerate()
             {
                 if let Ok(rel) = rel_res {
                     if idx == 0 && !rel.is_empty() && !label.is_empty() {
@@ -2002,6 +2034,53 @@ impl SoundCloudApi {
             .filter_map(|item| serde_json::from_value::<Track>(item.clone()).ok())
             .filter(|track| track.id != 0 && !track.title.is_empty())
             .collect())
+    }
+
+    /// Time-filtered SoundCloud track search (`filter.created_at`: `last_week`, `last_month`, `last_year`).
+    /// Falls back cleanly to standard search if the filter yields nothing or errors.
+    pub async fn search_tracks_recent(
+        &self,
+        query: &str,
+        created_at_filter: &str,
+        limit: usize,
+    ) -> Result<Vec<Track>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded: String = form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let ep = format!(
+            "/search/tracks?q={encoded}&filter.created_at={created_at_filter}&limit={limit}"
+        );
+        let res = self.get_public_api_value(&ep).await;
+        if let Ok(value) = res {
+            let tracks: Vec<Track> = value
+                .get("collection")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|item| !is_ad_or_promoted(item))
+                .filter_map(|item| serde_json::from_value::<Track>(item.clone()).ok())
+                .filter(|track| track.id != 0 && !track.title.is_empty())
+                .collect();
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        self.search_tracks(q, limit).await
+    }
+
+    /// Lightweight user profile fetch used to hydrate partial `Track.user` stubs in Freshmen mode.
+    async fn fetch_user_profile_light(&self, user_id: u64) -> Option<UserProfile> {
+        if user_id == 0 {
+            return None;
+        }
+        let val = self
+            .get_public_api_value(&format!("/users/{user_id}"))
+            .await
+            .ok()?;
+        let prof = serde_json::from_value::<UserProfile>(val).ok()?;
+        (prof.id != 0).then_some(prof)
     }
 
     /// Полнотекстовый поиск по трекам, плейлистам и артистам SoundCloud (с вырезкой рекламы).
@@ -3311,6 +3390,7 @@ impl SoundCloudApi {
     ///   injects library favorites in `Favorite` / `Balanced` modes
     /// - Global MMR ranking with co-occurrence boosting, quality/anti-junk filtering, phonetic artist
     ///   clustering, and skip penalties across both uploader IDs and artist clusters.
+    ///
     /// Generates an infinite personal radio stream ("My Wave") from seed/likes/playlists.
     /// producer (`prod.`) overlap, tag/genre similarity, language match, cached LUFS proximity,
     /// strict anti-junk filtering, reupload deduplication, and artist diversity caps.
@@ -3401,6 +3481,322 @@ impl SoundCloudApi {
         ))
     }
 
+    /// Recommends tracks tailored to a playlist's collective vibe, mood, and the user's taste.
+    ///
+    /// Combines:
+    /// - Multi-seed SoundCloud `/related` graph + 2nd-hop co-occurrence
+    /// - CLAP+E5 playlist vibe centroids (`playlist_modes`) and 5-axis mood alignment
+    /// - User's personal taste centroids from liked tracks (`user_taste_modes`)
+    /// - Producer (`prod.`), genre/style tag, language consistency, duration, and LUFS proximity
+    /// - Strict deduplication against existing playlist tracks, `exclude_ids`, and artist diversity caps.
+    pub async fn get_playlist_recommendations(
+        &self,
+        playlist_tracks: &[Track],
+        exclude_ids: &HashSet<u64>,
+        limit: usize,
+    ) -> Result<Vec<Track>> {
+        let target = limit.clamp(1, 20);
+        let blocklist = self.storage.load_blocklist();
+        let hidden: HashSet<u64> = self
+            .storage
+            .get_json("wave_hidden_tracks")
+            .unwrap_or_default();
+
+        // If the playlist is empty, fall back to the user's recent history / likes as soft seeds.
+        let fallback_seeds: Vec<Track>;
+        let effective_playlist: &[Track] = if playlist_tracks.is_empty() {
+            let mut seed_ids: Vec<u64> = self
+                .storage
+                .list_play_history_recent(20)
+                .into_iter()
+                .map(|r| r.track_id)
+                .filter(|&id| id != 0)
+                .collect();
+            for id in self.account_social_ids(SocialKind::Like).into_iter().take(12) {
+                if id != 0 && !seed_ids.contains(&id) {
+                    seed_ids.push(id);
+                }
+                if seed_ids.len() >= 12 {
+                    break;
+                }
+            }
+            seed_ids.truncate(12);
+            if seed_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            fallback_seeds = self
+                .fetch_tracks_by_ids(&seed_ids)
+                .await
+                .into_iter()
+                .filter(|t| t.id != 0 && !blocklist.is_track_blocked(t))
+                .collect();
+            if fallback_seeds.is_empty() {
+                return Ok(Vec::new());
+            }
+            &fallback_seeds
+        } else {
+            playlist_tracks
+        };
+
+        let mut banned_ids: HashSet<u64> = exclude_ids.clone();
+        for t in playlist_tracks {
+            if t.id != 0 {
+                banned_ids.insert(t.id);
+            }
+        }
+        banned_ids.extend(hidden.iter().copied());
+
+        let seeds = pick_playlist_rec_seeds(effective_playlist, 6);
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let clean_track = |t: &Track| -> bool {
+            t.id != 0
+                && !banned_ids.contains(&t.id)
+                && !t.is_geo_blocked()
+                && !t.is_snip()
+                && !blocklist.is_track_blocked(t)
+                && !is_wave_junk_track(t, false)
+        };
+
+        // Hop-1: fetch related tracks for up to 6 diverse playlist seeds in parallel.
+        let hop1_raw = futures_util::future::join_all(
+            seeds.iter().map(|s| self.get_related_tracks(s.id, 20)),
+        )
+        .await;
+
+        let mut hop1_buckets: Vec<Vec<Track>> = Vec::with_capacity(hop1_raw.len());
+        let mut hop1_flat: Vec<Track> = Vec::new();
+        let mut hop1_hits: HashMap<u64, usize> = HashMap::new();
+        let mut seen_hop1: HashSet<u64> = HashSet::new();
+        for list in hop1_raw.into_iter().flatten() {
+            let clean: Vec<Track> = list.into_iter().filter(|t| clean_track(t)).collect();
+            let mut seen_b: HashSet<u64> = HashSet::new();
+            for t in &clean {
+                if seen_b.insert(t.id) {
+                    *hop1_hits.entry(t.id).or_insert(0) += 1;
+                }
+                if seen_hop1.insert(t.id) {
+                    hop1_flat.push(t.clone());
+                }
+            }
+            if !clean.is_empty() {
+                hop1_buckets.push(clean);
+            }
+        }
+
+        if hop1_buckets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Precompute lightweight playlist genre/tag/language signals so hop-2 seeds and
+        // crowd-intel lookups prioritize vibe-aligned, cross-seed candidates over raw API order.
+        let mut seed_genres: HashMap<String, usize> = HashMap::new();
+        let mut seed_tags: HashSet<String> = HashSet::new();
+        let mut seed_ru = 0usize;
+        for t in effective_playlist {
+            let g = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+            if !g.is_empty() {
+                *seed_genres.entry(g).or_insert(0) += 1;
+            }
+            seed_tags.extend(extract_track_style_tokens(t));
+            if has_direct_ru_signal(t) {
+                seed_ru += 1;
+            }
+        }
+        let seed_dom_genre = seed_genres
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(g, _)| g)
+            .unwrap_or_default();
+        let seed_ru_share = seed_ru as f32 / effective_playlist.len().max(1) as f32;
+        let prelim_score = |t: &Track| -> i32 {
+            let mut ps = (hop1_hits.get(&t.id).copied().unwrap_or(0) as i32) * 14;
+            let tg = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+            if !seed_dom_genre.is_empty() && tg == seed_dom_genre {
+                ps += 8;
+            }
+            let shared_tags = extract_track_style_tokens(t)
+                .into_iter()
+                .filter(|tok| seed_tags.contains(tok))
+                .count() as i32;
+            ps += (shared_tags * 3).min(12);
+            let t_ru = has_direct_ru_signal(t);
+            if seed_ru_share >= 0.65 {
+                ps += if t_ru { 8 } else { -10 };
+            } else if seed_ru_share <= 0.20 {
+                ps += if !t_ru { 6 } else { -8 };
+            }
+            ps
+        };
+
+        // Hop-2: pull co-occurrence neighbors from top 2 vibe-aligned distinct non-playlist-artist candidates.
+        let pl_artists: HashSet<String> = effective_playlist
+            .iter()
+            .map(canonical_primary_artist)
+            .filter(|a| !a.is_empty())
+            .collect();
+        let mut hop1_ranked_idx: Vec<(i32, usize)> = hop1_flat
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (prelim_score(t), idx))
+            .collect();
+        hop1_ranked_idx.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut hop2_seeds: Vec<u64> = Vec::new();
+        let mut seen_h2_art: HashSet<String> = HashSet::new();
+        for (_, idx) in &hop1_ranked_idx {
+            let t = &hop1_flat[*idx];
+            let art = canonical_primary_artist(t);
+            if !pl_artists.contains(&art) && (art.is_empty() || seen_h2_art.insert(art)) {
+                hop2_seeds.push(t.id);
+                if hop2_seeds.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        let mut hop2_buckets: Vec<Vec<Track>> = Vec::new();
+        if !hop2_seeds.is_empty() {
+            let batches = futures_util::future::join_all(
+                hop2_seeds.iter().map(|&sid| self.get_related_tracks(sid, 15)),
+            )
+            .await;
+            for b in batches.into_iter().flatten() {
+                let clean: Vec<Track> = b.into_iter().filter(|t| clean_track(t)).collect();
+                if !clean.is_empty() {
+                    hop2_buckets.push(clean);
+                }
+            }
+        }
+
+        // Gather unique playlist (sampled evenly across whole playlist) + top candidate IDs
+        // up to the batch-lookup server cap (100) for CLAP+E5 vibe/mood scoring.
+        let mut all_ids: Vec<u64> = Vec::with_capacity(100);
+        let mut seen_ids: HashSet<u64> = HashSet::new();
+        let pl_sample_cap = 28usize.min(effective_playlist.len());
+        if pl_sample_cap > 0 {
+            let stride = (effective_playlist.len() as f32 / pl_sample_cap as f32).max(1.0);
+            for i in 0..pl_sample_cap {
+                let idx = ((i as f32) * stride).floor() as usize;
+                let t = &effective_playlist[idx.min(effective_playlist.len() - 1)];
+                if t.id != 0 && seen_ids.insert(t.id) {
+                    all_ids.push(t.id);
+                }
+            }
+        }
+        for (_, idx) in &hop1_ranked_idx {
+            if all_ids.len() >= 100 {
+                break;
+            }
+            let tid = hop1_flat[*idx].id;
+            if tid != 0 && seen_ids.insert(tid) {
+                all_ids.push(tid);
+            }
+        }
+        for t in hop2_buckets.iter().flatten() {
+            if all_ids.len() >= 100 {
+                break;
+            }
+            if t.id != 0 && seen_ids.insert(t.id) {
+                all_ids.push(t.id);
+            }
+        }
+
+        let mut local_embs = self.storage.get_track_embeddings_batch(&all_ids);
+        local_embs.retain(|_, emb| emb.qvec.len() >= 256);
+
+        // Optional fast crowd intel fetch (bounded 2.5s so playlist view never stalls).
+        if let Some(base_url) = crate::api_base_url_from_ws_url(&crate::default_jam_ws_url()) {
+            let client = crate::CloudSyncClient::new(self.net.clone());
+            if let Ok(Ok(fetched)) = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                client.batch_fetch_track_intel_opts(&base_url, &all_ids, true),
+            )
+            .await
+            {
+                for (&tid, intel) in &fetched {
+                    if let (Some(ms), Some(qvec)) = (intel.mood_scores, intel.decode_embedding_i8())
+                        && qvec.len() >= 256
+                    {
+                        let model = intel
+                            .emb_model
+                            .as_deref()
+                            .unwrap_or("Xenova/clap-htsat-unfused");
+                        let _ = self.storage.upsert_track_embedding(tid, model, ms, &qvec);
+                        local_embs.insert(
+                            tid,
+                            crate::CachedTrackEmbedding {
+                                model: model.to_string(),
+                                mood_scores: ms,
+                                qvec,
+                                updated_at: chrono::Utc::now().timestamp(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Build playlist vibe centroids + average mood profile from high-dim CLAP+E5 embeddings.
+        let pl_embs: Vec<&crate::CachedTrackEmbedding> = effective_playlist
+            .iter()
+            .filter_map(|t| local_embs.get(&t.id))
+            .filter(|e| e.qvec.len() >= 256)
+            .collect();
+        let pl_vecs: Vec<&[i8]> = pl_embs.iter().map(|e| e.qvec.as_slice()).collect();
+        let playlist_modes = build_taste_modes(&pl_vecs, 3);
+        let pl_mood_list: Vec<crate::MoodScores> = pl_embs.iter().map(|e| e.mood_scores).collect();
+        let playlist_mood = average_mood_scores(&pl_mood_list);
+
+        // User's personal taste centroids from local SQLite liked tracks (zero network load).
+        let liked_ids: Vec<u64> = self
+            .account_social_ids(SocialKind::Like)
+            .into_iter()
+            .take(120)
+            .collect();
+        let liked_embs = if liked_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.storage.get_track_embeddings_batch(&liked_ids)
+        };
+        let liked_vecs: Vec<&[i8]> = liked_embs
+            .values()
+            .filter(|e| e.qvec.len() >= 256)
+            .map(|e| e.qvec.as_slice())
+            .collect();
+        let user_taste_modes = build_taste_modes(&liked_vecs, 4);
+
+        let pl_lufs_vals: Vec<f32> = effective_playlist
+            .iter()
+            .filter_map(|t| self.storage.get_track_loudness(t.id).map(|l| l.integrated_lufs))
+            .collect();
+        let playlist_lufs = if pl_lufs_vals.is_empty() {
+            None
+        } else {
+            Some(pl_lufs_vals.iter().sum::<f32>() / pl_lufs_vals.len() as f32)
+        };
+        let loudness = |tid: u64| {
+            self.storage
+                .get_track_loudness(tid)
+                .map(|l| l.integrated_lufs)
+        };
+
+        Ok(rank_playlist_recommendations(
+            effective_playlist,
+            playlist_tracks,
+            &hop1_buckets,
+            &hop2_buckets,
+            &banned_ids,
+            &local_embs,
+            &playlist_modes,
+            playlist_mood,
+            &user_taste_modes,
+            playlist_lufs,
+            &loudness,
+            target,
+        ))
+    }
+
     pub async fn get_personal_wave_with_filter(
         &self,
         seed: Option<u64>,
@@ -3423,7 +3819,10 @@ impl SoundCloudApi {
 
         let history = self.storage.list_play_history_recent(200);
         let likes = self.account_social_ids(SocialKind::Like);
-        if filter.character == crate::WaveCharacter::Discovery {
+        if matches!(
+            filter.character,
+            crate::WaveCharacter::Discovery | crate::WaveCharacter::Freshmen
+        ) {
             excluded.extend(likes.iter().copied());
         }
 
@@ -3460,8 +3859,22 @@ impl SoundCloudApi {
         let likes_fut = async {
             if explicit_seed.is_some() || my_id == 0 {
                 Vec::new()
+            } else if filter.mood != crate::WaveMood::Any {
+                // When filtering by mood, scan up to 2 pages (~200 likes) so we actually find
+                // mood-matching tracks already sitting inside the user's likes library.
+                let mut all = Vec::new();
+                if let Ok(p1) = self.get_user_likes_page(my_id, 100, None).await {
+                    let next = p1.next_href;
+                    all.extend(p1.items);
+                    if let Some(ref cursor) = next
+                        && let Ok(p2) = self.get_user_likes_page(my_id, 100, Some(cursor)).await
+                    {
+                        all.extend(p2.items);
+                    }
+                }
+                all
             } else {
-                self.get_user_likes(my_id, 60).await.unwrap_or_default()
+                self.get_user_likes(my_id, 80).await.unwrap_or_default()
             }
         };
         let mixes_fut = async {
@@ -3540,7 +3953,7 @@ impl SoundCloudApi {
                         (s, t)
                     })
                     .collect();
-                hop1_ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                hop1_ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
                 for (_, t) in hop1_ranked {
                     let art = canonical_primary_artist(t);
                     if !used_seeds.contains(&t.id)
@@ -3643,7 +4056,7 @@ impl SoundCloudApi {
                     (s + jitter, t)
                 })
                 .collect();
-            scored_lib_seeds.sort_by(|a, b| b.0.cmp(&a.0));
+            scored_lib_seeds.sort_by_key(|a| std::cmp::Reverse(a.0));
 
             // 1. Sample 5 diverse seeds across the top-25 pool (not always the exact same #1..#5!).
             let pool_len = scored_lib_seeds.len().min(25);
@@ -3713,6 +4126,7 @@ impl SoundCloudApi {
                 used_seeds.iter().map(|&sid| self.get_related_tracks(sid, 20)),
             )
             .await;
+            let mut related_artist_counts: HashMap<String, (usize, String)> = HashMap::new();
             for batch in seed_batches.into_iter().filter_map(Result::ok) {
                 let clean: Vec<Track> = batch
                     .into_iter()
@@ -3723,12 +4137,326 @@ impl SoundCloudApi {
                             && !blocklist.is_track_blocked(t)
                     })
                     .collect();
+                for t in &clean {
+                    let raw_name = t.user.display_name().trim();
+                    let norm = canonical_primary_artist(t);
+                    if norm.len() >= 3
+                        && !raw_name.is_empty()
+                        && profile.skipped_artist_clusters.get(&norm).copied().unwrap_or(0) == 0
+                    {
+                        let entry = related_artist_counts
+                            .entry(norm)
+                            .or_insert_with(|| (0, raw_name.to_string()));
+                        entry.0 += 1;
+                    }
+                }
                 if !clean.is_empty() {
                     buckets.push(WaveBucket {
                         tracks: clean,
                         from_library: false,
                         weight: 0,
                     });
+                }
+            }
+
+            // When a specific mood is active, actively scan catalogs & mood-targeted searches
+            // for the user's favorite artists (from likes/playlists) AND top co-occurring similar
+            // artists from `/related`, instead of relying only on generic hype `/related` hits!
+            if filter.mood != crate::WaveMood::Any {
+                let mut fav_artist_stats: HashMap<String, (i32, Option<u64>, String)> =
+                    HashMap::new();
+                for t in &library_tracks {
+                    let norm = canonical_primary_artist(t);
+                    if norm.len() < 3
+                        || profile.skipped_artist_clusters.get(&norm).copied().unwrap_or(0) > 0
+                    {
+                        continue;
+                    }
+                    let raw_name = t.user.display_name().trim().to_string();
+                    let is_direct_uploader = !raw_name.is_empty()
+                        && !t.title.contains(" - ")
+                        && !t.title.contains(" – ")
+                        && !t.title.contains(" — ");
+                    let entry = fav_artist_stats
+                        .entry(norm)
+                        .or_insert_with(|| (0, None, raw_name.clone()));
+                    entry.0 += 1 + i32::from(t.user.verified) * 2 + i32::from(is_direct_uploader);
+                    if entry.1.is_none() && (t.user.verified || is_direct_uploader) && t.user.id != 0
+                    {
+                        entry.1 = Some(t.user.id);
+                        entry.2 = raw_name;
+                    }
+                }
+                let mut ranked_fav_artists: Vec<(i32, String, Option<u64>, String)> =
+                    fav_artist_stats
+                        .into_iter()
+                        .map(|(norm, (score, uid, name))| (score, norm, uid, name))
+                        .collect();
+                ranked_fav_artists.sort_by(|a, b| {
+                    let ja = ((a.1.len() + session_salt) % 3) as i32;
+                    let jb = ((b.1.len() + session_salt) % 3) as i32;
+                    (b.0 + jb).cmp(&(a.0 + ja))
+                });
+
+                // Rotate across top favorite artists so consecutive waves stay fresh.
+                let catalog_pool = ranked_fav_artists.len().min(10);
+                let mut catalog_uids: Vec<u64> = Vec::new();
+                let mut search_names: Vec<String> = Vec::new();
+                if catalog_pool > 0 {
+                    let off = session_salt % catalog_pool;
+                    for i in 0..catalog_pool {
+                        let (_, _, uid_opt, ref name) = ranked_fav_artists[(off + i) % catalog_pool];
+                        if let Some(uid) = uid_opt
+                            && catalog_uids.len() < 4
+                            && !catalog_uids.contains(&uid)
+                        {
+                            catalog_uids.push(uid);
+                        }
+                        if !name.trim().is_empty()
+                            && search_names.len() < 3
+                            && !search_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+                        {
+                            search_names.push(name.clone());
+                        }
+                    }
+                }
+                // Add 1–2 top co-occurring similar artists from `/related` for mood-targeted search.
+                let mut sim_artists: Vec<(usize, String, String)> = related_artist_counts
+                    .into_iter()
+                    .filter(|(norm, _)| !ranked_fav_artists.iter().take(6).any(|(_, fn_, _, _)| fn_ == norm))
+                    .map(|(norm, (cnt, name))| (cnt, norm, name))
+                    .collect();
+                sim_artists.sort_by_key(|a| std::cmp::Reverse(a.0));
+                for (_, _, name) in sim_artists.into_iter().take(2) {
+                    if search_names.len() < 4
+                        && !search_names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+                    {
+                        search_names.push(name);
+                    }
+                }
+
+                let catalog_fut = futures_util::future::join_all(
+                    catalog_uids.into_iter().map(|uid| async move {
+                        let ep = format!("/users/{uid}/tracks?limit=25");
+                        let val = self.get_public_api_value(&ep).await.ok()?;
+                        let tracks: Vec<Track> = val
+                            .get("collection")
+                            .and_then(|c| c.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| !is_ad_or_promoted(item))
+                            .filter_map(|item| serde_json::from_value::<Track>(item.clone()).ok())
+                            .filter(|t| t.id != 0 && !t.title.is_empty())
+                            .collect();
+                        Some(tracks)
+                    }),
+                );
+                let mood_hint = filter.mood.search_hint(filter.language);
+                let search_fut = async {
+                    let Some(hint) = mood_hint else {
+                        return Vec::new();
+                    };
+                    futures_util::future::join_all(
+                        search_names
+                            .into_iter()
+                            .map(|name| async move {
+                                let q = format!("{name} {hint}");
+                                self.search_tracks(&q, 12).await.unwrap_or_default()
+                            }),
+                    )
+                    .await
+                };
+                let (catalog_batches, search_batches) = tokio::join!(catalog_fut, search_fut);
+                for batch in catalog_batches.into_iter().flatten() {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| {
+                            t.id != 0
+                                && !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && !blocklist.is_track_blocked(t)
+                        })
+                        .collect();
+                    if !clean.is_empty() {
+                        buckets.push(WaveBucket {
+                            tracks: clean,
+                            from_library: false,
+                            weight: 6,
+                        });
+                    }
+                }
+                for batch in search_batches {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| {
+                            t.id != 0
+                                && !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && !blocklist.is_track_blocked(t)
+                        })
+                        .collect();
+                    if !clean.is_empty() {
+                        buckets.push(WaveBucket {
+                            tracks: clean,
+                            from_library: false,
+                            weight: 8,
+                        });
+                    }
+                }
+            }
+
+            // Dedicated "Freshmen" retrieval: crawl 2nd-hop niche/rising artists from hop1 AND run
+            // time-filtered searches on SoundCloud (`last_month` / `last_year`) tailored to the user's
+            // micro-genre tags, mood, and language so genuinely fresh rising artists enter the pool.
+            if filter.character == crate::WaveCharacter::Freshmen {
+                let mut niche_candidates: Vec<(i32, &Track)> = buckets
+                    .iter()
+                    .filter(|b| !b.from_library)
+                    .flat_map(|b| b.tracks.iter())
+                    .filter(|t| {
+                        t.id != 0
+                            && !used_seeds.contains(&t.id)
+                            && !hidden.contains(&t.id)
+                            && !likes.contains(&t.id)
+                            && !is_wave_junk_track(t, false)
+                            && is_freshmen_candidate_allowed(t, false)
+                            && !t.user.verified
+                            && t.user.followers_count < 35_000
+                            && parse_track_age_days(t).is_some_and(|age| age <= 450.0)
+                    })
+                    .filter(|t| {
+                        filter.language == crate::WaveLanguage::All
+                            || track_matches_language_with_context(
+                                t,
+                                filter.language,
+                                &profile.known_ru_artists,
+                            )
+                    })
+                    .map(|t| {
+                        let art = canonical_primary_artist(t);
+                        let in_lib = profile.artist_affinity.get(&art).copied().unwrap_or(0.0) > 1.0;
+                        let s = freshmen_breakout_score(t, false, in_lib, 0.0)
+                            + track_mood_score(t, filter.mood) * 5;
+                        (s, t)
+                    })
+                    .collect();
+                niche_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+                let mut fresh_seeds: Vec<u64> = Vec::new();
+                let mut fresh_seed_artists: HashSet<String> = HashSet::new();
+                for (_, t) in niche_candidates {
+                    let art = canonical_primary_artist(t);
+                    if !fresh_seeds.contains(&t.id)
+                        && (art.is_empty() || fresh_seed_artists.insert(art))
+                    {
+                        fresh_seeds.push(t.id);
+                        if fresh_seeds.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+
+                let fresh_queries = build_freshmen_search_queries(&profile, filter, session_salt);
+                let niche_fut = futures_util::future::join_all(
+                    fresh_seeds.iter().map(|&sid| self.get_related_tracks(sid, 20)),
+                );
+                let search_fut = futures_util::future::join_all(
+                    fresh_queries.into_iter().map(|(time_win, q)| async move {
+                        self.search_tracks_recent(&q, time_win, 25)
+                            .await
+                            .unwrap_or_default()
+                    }),
+                );
+                let (niche_batches, search_batches) = tokio::join!(niche_fut, search_fut);
+                for batch in niche_batches.into_iter().filter_map(Result::ok) {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| {
+                            t.id != 0
+                                && !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && !blocklist.is_track_blocked(t)
+                                && !likes.contains(&t.id)
+                                && is_freshmen_candidate_allowed(t, false)
+                        })
+                        .collect();
+                    if !clean.is_empty() {
+                        buckets.push(WaveBucket {
+                            tracks: clean,
+                            from_library: false,
+                            weight: 5,
+                        });
+                    }
+                }
+                for batch in search_batches {
+                    let clean: Vec<Track> = batch
+                        .into_iter()
+                        .filter(|t| {
+                            t.id != 0
+                                && !t.is_geo_blocked()
+                                && !t.is_snip()
+                                && !blocklist.is_track_blocked(t)
+                                && !likes.contains(&t.id)
+                                && is_freshmen_candidate_allowed(t, false)
+                        })
+                        .collect();
+                    if !clean.is_empty() {
+                        buckets.push(WaveBucket {
+                            tracks: clean,
+                            from_library: false,
+                            weight: 6,
+                        });
+                    }
+                }
+
+                // Hydrate stripped user stubs (missing stats or avatar) on up to 24 fresh candidates
+                // so mega-stars and no-avatar burner reuploads can't slip past metadata checks.
+                let mut stub_uids: Vec<u64> = Vec::new();
+                for b in &buckets {
+                    for t in &b.tracks {
+                        let missing_stats = t.user.followers_count == 0 && t.user.track_count == 0;
+                        let missing_avatar_on_popular =
+                            !has_real_user_avatar(&t.user) && t.playback_count.unwrap_or(0) >= 1_000;
+                        if t.user.id != 0
+                            && (missing_stats || missing_avatar_on_popular)
+                            && !t.user.verified
+                            && !stub_uids.contains(&t.user.id)
+                        {
+                            stub_uids.push(t.user.id);
+                            if stub_uids.len() >= 24 {
+                                break;
+                            }
+                        }
+                    }
+                    if stub_uids.len() >= 24 {
+                        break;
+                    }
+                }
+                if !stub_uids.is_empty() {
+                    let hydrate_fut = futures_util::future::join_all(
+                        stub_uids.into_iter().map(|uid| self.fetch_user_profile_light(uid)),
+                    );
+                    if let Ok(profiles) =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), hydrate_fut).await
+                    {
+                        let prof_map: HashMap<u64, UserProfile> = profiles
+                            .into_iter()
+                            .flatten()
+                            .map(|p| (p.id, p))
+                            .collect();
+                        if !prof_map.is_empty() {
+                            for b in &mut buckets {
+                                for t in &mut b.tracks {
+                                    if let Some(full_u) = prof_map.get(&t.user.id) {
+                                        t.user = full_u.clone();
+                                    }
+                                }
+                                b.tracks.retain(|t| {
+                                    b.from_library || is_freshmen_candidate_allowed(t, likes.contains(&t.id))
+                                });
+                            }
+                            buckets.retain(|b| !b.tracks.is_empty());
+                        }
+                    }
                 }
             }
 
@@ -3740,6 +4468,8 @@ impl SoundCloudApi {
                         && !t.is_geo_blocked()
                         && !t.is_snip()
                         && !blocklist.is_track_blocked(t)
+                        && (filter.character != crate::WaveCharacter::Freshmen
+                            || is_freshmen_candidate_allowed(t, likes.contains(&t.id)))
                 })
                 .collect();
             if !clean_mix.is_empty() {
@@ -3766,7 +4496,7 @@ impl SoundCloudApi {
                     let rot = session_salt % lib_bucket.len();
                     lib_bucket.rotate_left(rot);
                     let cap = if filter.character == crate::WaveCharacter::Favorite {
-                        36
+                        60
                     } else {
                         16
                     };
@@ -3858,13 +4588,33 @@ impl SoundCloudApi {
         }
 
         // Fetch crowd audio profiles, mood votes, CLAP mood scores & INT8 embeddings in one fast call (optional).
+        // Prioritize tracks with explicit mood evidence and the user's own library tracks first
+        // so they never get pushed past the 100-track cap by unrelated `/related` tracks.
         let base_url_opt = crate::api_base_url_from_ws_url(&crate::default_jam_ws_url());
-        let mut uniq_ids: Vec<u64> = Vec::with_capacity(100);
+        let mut uniq_ids: Vec<u64> = Vec::with_capacity(120);
         let mut track_meta_for_jobs: HashMap<u64, crate::EmbeddingJobRequest> = HashMap::new();
+        let mut track_mood_hint_score: HashMap<u64, i32> = HashMap::new();
         let mut seen_c = HashSet::new();
-        for b in &buckets {
-            for t in &b.tracks {
-                if t.id != 0 && seen_c.insert(t.id) {
+        for pass in 0..3 {
+            for b in &buckets {
+                for t in &b.tracks {
+                    if t.id == 0 {
+                        continue;
+                    }
+                    let m_score = if filter.mood != crate::WaveMood::Any {
+                        track_mood_score(t, filter.mood)
+                    } else {
+                        0
+                    };
+                    let matches_pass = match pass {
+                        0 => filter.mood != crate::WaveMood::Any && m_score > 0,
+                        1 => b.from_library,
+                        _ => true,
+                    };
+                    if !matches_pass || !seen_c.insert(t.id) {
+                        continue;
+                    }
+                    track_mood_hint_score.insert(t.id, m_score);
                     uniq_ids.push(t.id);
                     if let Some(ref url) = t.permalink_url
                         && url.starts_with("https://soundcloud.com/")
@@ -3879,12 +4629,15 @@ impl SoundCloudApi {
                             },
                         );
                     }
-                    if uniq_ids.len() >= 100 {
+                    if uniq_ids.len() >= 120 {
                         break;
                     }
                 }
+                if uniq_ids.len() >= 120 {
+                    break;
+                }
             }
-            if uniq_ids.len() >= 100 {
+            if uniq_ids.len() >= 120 {
                 break;
             }
         }
@@ -3945,11 +4698,28 @@ impl SoundCloudApi {
                     .take(30)
                     .collect();
                 if !missing_jobs.is_empty() {
-                    let scored_count = uniq_ids
-                        .iter()
-                        .filter(|tid| local_embs.get(tid).is_some_and(|e| e.qvec.len() >= 256))
-                        .count();
-                    let need_live_wait = filter.mood != crate::WaveMood::Any && scored_count < 8;
+                    let verified_mood_count = if filter.mood != crate::WaveMood::Any {
+                        let min_ok = if filter.mood == crate::WaveMood::Sad {
+                            0.12
+                        } else {
+                            0.0
+                        };
+                        uniq_ids
+                            .iter()
+                            .filter(|tid| {
+                                local_embs
+                                    .get(tid)
+                                    .filter(|e| e.qvec.len() >= 256)
+                                    .is_some_and(|e| {
+                                        effective_mood_score(e.mood_scores, filter.mood) >= min_ok
+                                    })
+                            })
+                            .count()
+                    } else {
+                        usize::MAX
+                    };
+                    let need_live_wait =
+                        filter.mood != crate::WaveMood::Any && verified_mood_count < 4;
                     if need_live_wait {
                         let _ = client
                             .request_track_embeddings(base_url, &sc_token, &missing_jobs)
@@ -3991,13 +4761,24 @@ impl SoundCloudApi {
                                         }
                                     }
                                 }
-                                let now_scored = uniq_ids
+                                let min_ok = if filter.mood == crate::WaveMood::Sad {
+                                    0.12
+                                } else {
+                                    0.0
+                                };
+                                let now_verified = uniq_ids
                                     .iter()
                                     .filter(|tid| {
-                                        local_embs.get(tid).is_some_and(|e| e.qvec.len() >= 256)
+                                        local_embs
+                                            .get(tid)
+                                            .filter(|e| e.qvec.len() >= 256)
+                                            .is_some_and(|e| {
+                                                effective_mood_score(e.mood_scores, filter.mood)
+                                                    >= min_ok
+                                            })
                                     })
                                     .count();
-                                if now_scored >= 8 || (attempt > 0 && got_new == 0) {
+                                if now_verified >= 4 || (attempt > 0 && got_new == 0) {
                                     break;
                                 }
                             }
@@ -4025,11 +4806,20 @@ impl SoundCloudApi {
             .collect();
         let taste_modes = build_taste_modes(&liked_vecs, 6);
 
-        // Track IDs and primary artist clusters from the user's own SC graph (already fetched in memory;
-        // zero extra API calls). Ensures any user gets mood-matched tracks from *their* corner of
-        // SoundCloud before unrelated global `/by-mood` pool tracks.
+        // Track IDs and primary artist clusters separately for the user's OWN library vs broader SC graph.
+        // Ensures every user's wave stays anchored to *their* music before unrelated global `/by-mood` pool tracks.
+        let mut library_artist_keys: HashSet<String> = HashSet::new();
         let mut user_graph_ids: HashSet<u64> = likes.iter().copied().collect();
         let mut user_artist_keys: HashSet<String> = HashSet::new();
+        for row in history.iter().take(120) {
+            if row.listened_ms >= 30_000 {
+                let skel = translit_skeleton(&normalize_artist_token(&row.artist));
+                if skel.len() >= 3 {
+                    library_artist_keys.insert(skel.clone());
+                    user_artist_keys.insert(skel);
+                }
+            }
+        }
         for b in &buckets {
             for t in &b.tracks {
                 if t.id != 0 {
@@ -4038,6 +4828,9 @@ impl SoundCloudApi {
                 let primary = canonical_primary_artist(t);
                 let skel = translit_skeleton(&primary);
                 if skel.len() >= 3 {
+                    if b.from_library || likes.contains(&t.id) {
+                        library_artist_keys.insert(skel.clone());
+                    }
                     user_artist_keys.insert(skel);
                 }
             }
@@ -4108,6 +4901,87 @@ impl SoundCloudApi {
         } else {
             TARGET_LEN
         };
+        // In Freshmen mode, also strip out:
+        //  1) artists already sitting in the user's own likes/history (`library_artist_keys`)
+        //  2) small accounts whose title/description mentions a known verified/major artist (`known_big_artists`)
+        if filter.character == crate::WaveCharacter::Freshmen {
+            let mut known_big_artists: HashSet<String> = HashSet::new();
+            for b in &buckets {
+                for t in &b.tracks {
+                    if t.user.verified || t.user.followers_count >= 25_000 {
+                        let norm = normalize_artist_token(t.user.display_name());
+                        if norm.len() >= 4 {
+                            known_big_artists.insert(norm);
+                        }
+                    }
+                }
+            }
+            for b in &mut buckets {
+                if b.from_library {
+                    continue;
+                }
+                b.tracks.retain(|t| {
+                    let artist_skel = translit_skeleton(&canonical_primary_artist(t));
+                    if artist_skel.len() >= 3 && library_artist_keys.contains(&artist_skel) {
+                        return false;
+                    }
+                    if !known_big_artists.is_empty() && t.user.followers_count < 15_000 {
+                        let haystack = format!(
+                            "{} {}",
+                            t.title.to_lowercase(),
+                            t.description.as_deref().unwrap_or("").to_lowercase()
+                        );
+                        let self_norm = normalize_artist_token(t.user.display_name());
+                        if known_big_artists.iter().any(|big| {
+                            big != &self_norm
+                                && big.len() >= 5
+                                && contains_junk_token(&haystack, big.as_str(), true)
+                        }) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            buckets.retain(|b| !b.tracks.is_empty());
+        }
+
+        // Load previously recorded engagement baselines BEFORE recording new samples so Freshmen
+        // scores real observed growth deltas across wave runs instead of comparing against itself.
+        let growth_now_ts = chrono::Utc::now().timestamp();
+        let growth_snapshots: HashMap<u64, crate::TrackGrowthSnapshot> =
+            if filter.character == crate::WaveCharacter::Freshmen {
+                let mut seen_ids = HashSet::new();
+                let mut ids = Vec::new();
+                let mut samples = Vec::new();
+                for b in &buckets {
+                    for t in &b.tracks {
+                        if t.id != 0 && seen_ids.insert(t.id) {
+                            ids.push(t.id);
+                            if !b.from_library {
+                                samples.push(crate::TrackGrowthSnapshot {
+                                    track_id: t.id,
+                                    user_id: t.user.id,
+                                    plays: t.playback_count.unwrap_or(0),
+                                    followers: t.user.followers_count,
+                                    likes: t.likes_count.unwrap_or(0),
+                                    captured_at: growth_now_ts,
+                                });
+                            }
+                        }
+                    }
+                }
+                let prev = self.storage.get_track_growth_snapshots_batch(&ids);
+                if !samples.is_empty() {
+                    let _ = self
+                        .storage
+                        .record_track_growth_snapshots_batch(&samples, growth_now_ts);
+                }
+                prev
+            } else {
+                HashMap::new()
+            };
+
         let mut picked = rank_and_interleave_wave_with_profile(
             &buckets,
             &excluded,
@@ -4119,6 +4993,8 @@ impl SoundCloudApi {
             preselect_len,
             &loudness,
             &lyrics_text,
+            &growth_snapshots,
+            growth_now_ts,
         );
         // Remember fallback non-negative unindexed candidates only as a last resort if
         // live batch + hop2 + server/local verified mood pool all return 0 verified tracks.
@@ -4174,6 +5050,25 @@ impl SoundCloudApi {
                 } else if any_positive_clap {
                     // Gently prefer verified positive CLAP tracks over unindexed mystery tracks.
                     adj -= 18;
+                }
+                // Preserve Freshmen breakout ranking when a mood filter triggers this re-sort.
+                if filter.character == crate::WaveCharacter::Freshmen {
+                    let artist_skel = translit_skeleton(&canonical_primary_artist(t));
+                    let in_lib_artist =
+                        artist_skel.len() >= 3 && library_artist_keys.contains(&artist_skel);
+                    let aff = track_artist_clusters(t)
+                        .iter()
+                        .filter_map(|c| profile.artist_affinity.get(c))
+                        .copied()
+                        .fold(0.0f32, f32::max);
+                    adj += freshmen_breakout_score_with_growth(
+                        t,
+                        likes.contains(&t.id),
+                        in_lib_artist,
+                        aff,
+                        growth_snapshots.get(&t.id),
+                        growth_now_ts,
+                    );
                 }
                 // 2) TinyML multi-centroid `taste_modes` similarity in CLAP's tight cone (~0.65..0.95 -> 0..+32)
                 if !taste_modes.is_empty()
@@ -4276,7 +5171,7 @@ impl SoundCloudApi {
                     verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
                 };
                 let min_strong = if filter.mood == crate::WaveMood::Sad {
-                    0.28
+                    0.20
                 } else {
                     0.05
                 };
@@ -4289,7 +5184,7 @@ impl SoundCloudApi {
                     .iter()
                     .filter(|t| {
                         let min_soft = if filter.mood == crate::WaveMood::Sad {
-                            0.18
+                            0.12
                         } else {
                             0.0
                         };
@@ -4297,18 +5192,35 @@ impl SoundCloudApi {
                     })
                     .cloned()
                     .collect();
+                let pre_tier_picked = picked.clone();
                 if strong_verified.len() >= 3 {
                     picked = strong_verified;
                 } else if !verified.is_empty() {
                     picked = verified;
                 } else {
-                    unverified_mood_fallback = picked
-                        .iter()
-                        .filter(|t| score_of(t).is_none_or(|s| s >= -0.05))
-                        .cloned()
-                        .collect();
                     picked.clear();
                 }
+                // Populate fallback ONLY with unindexed tracks that actually show positive mood
+                // evidence (metadata/lyrics/soft waveform) and NEVER hype/freestyle/anti-mood tracks!
+                let _ = track_mood_hint_score;
+                unverified_mood_fallback = pre_tier_picked
+                    .into_iter()
+                    .filter(|t| {
+                        if score_of(t).is_some() {
+                            // Already scored by CLAP+E5 and rejected — never sneak back in!
+                            return false;
+                        }
+                        let lyr_score = lyrics_text(t.id)
+                            .map(|txt| lyrics_mood_score(&txt, filter.mood))
+                            .unwrap_or(0);
+                        is_unverified_mood_candidate_safe(
+                            t,
+                            filter.mood,
+                            lyr_score,
+                            wf_metrics.get(&t.id).copied(),
+                        )
+                    })
+                    .collect();
             }
             // Re-enforce artist cluster diversity AFTER CLAP re-sorting so one artist
             // (e.g. fan reuploads like "Kuznetsky Squad" / "Кузнецкий сквад") never floods the top!
@@ -4478,6 +5390,8 @@ impl SoundCloudApi {
                         refill_limit,
                         &loudness,
                         &lyrics_text,
+                        &growth_snapshots,
+                        growth_now_ts,
                     );
                     if active_mood_filter {
                         let score_of = |tid: u64| -> Option<f32> {
@@ -4529,7 +5443,10 @@ impl SoundCloudApi {
             if let Some(sid) = explicit_seed {
                 relaxed_excluded.insert(sid);
             }
-            if filter.character == crate::WaveCharacter::Discovery {
+            if matches!(
+                filter.character,
+                crate::WaveCharacter::Discovery | crate::WaveCharacter::Freshmen
+            ) {
                 relaxed_excluded.extend(likes.iter().copied());
             }
             for t in &picked {
@@ -4551,6 +5468,8 @@ impl SoundCloudApi {
                 refill_limit,
                 &loudness,
                 &lyrics_text,
+                &growth_snapshots,
+                growth_now_ts,
             );
             if active_mood_filter {
                 let score_of = |tid: u64| -> Option<f32> {
@@ -4598,22 +5517,24 @@ impl SoundCloudApi {
             picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
         }
 
-        // Verified CLAP+E5 mood pool fallback (server `by-mood` + local SQLite cache):
-        // when a specific mood is active and random `/related` didn't have enough already-indexed
-        // tracks yet, fill directly from verified CLAP+E5 tracks (shuffled with `taste_modes` +
-        // `session_salt` so variety stays rich!) instead of playing unindexed tracks like `Кид Кади`.
-        let strong_sad_count = if filter.mood == crate::WaveMood::Sad {
-            picked
-                .iter()
-                .filter(|t| {
-                    verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
-                        .is_some_and(|s| s >= 0.35)
-                })
-                .count()
-        } else {
-            usize::MAX
-        };
-        if active_mood_filter && (picked.len() < 12 || strong_sad_count < 6) {
+        // Verified CLAP+E5 mood pool fallback (local SQLite cache + optional remote `by-mood`):
+        // Keep "My Wave" truly personal:
+        // - In `Favorite` mode ("Любимое"), NEVER overwrite the user's wave with random strangers from
+        //   the remote global pool — prefer their own library/graph (`unverified_mood_fallback`) or local cache.
+        // - In `Balanced`/`Discovery`, only pull remote `by-mood` when the user's own graph genuinely
+        //   yielded fewer than 8 verified tracks (never force global pool just for `strong_sad_count`).
+        let is_favorite_mode = filter.character == crate::WaveCharacter::Favorite;
+        let is_freshmen_mode = filter.character == crate::WaveCharacter::Freshmen;
+        let need_local_pool = active_mood_filter && picked.len() < 12;
+        let allow_remote_pool = active_mood_filter
+            && !is_favorite_mode
+            && !is_freshmen_mode
+            && picked.len() < 8;
+        let need_pool_for_empty_fav = is_favorite_mode
+            && active_mood_filter
+            && picked.len() < 3
+            && unverified_mood_fallback.len() < 5;
+        if need_local_pool || need_pool_for_empty_fav {
             let mut pool_scores: HashMap<u64, crate::MoodScores> = HashMap::new();
             let mut pool_ids: Vec<u64> = Vec::new();
             let mut already_picked: HashSet<u64> = picked.iter().map(|t| t.id).collect();
@@ -4621,14 +5542,17 @@ impl SoundCloudApi {
                 if tid == 0
                     || hidden.contains(&tid)
                     || already_picked.contains(&tid)
-                    || (filter.character == crate::WaveCharacter::Discovery && likes.contains(&tid))
+                    || (matches!(
+                        filter.character,
+                        crate::WaveCharacter::Discovery | crate::WaveCharacter::Freshmen
+                    ) && likes.contains(&tid))
                     || explicit_seed == Some(tid)
                 {
                     return;
                 }
                 let eff = effective_mood_score(ms, filter.mood);
                 let min_pool_eff = if filter.mood == crate::WaveMood::Sad {
-                    0.25
+                    0.18
                 } else {
                     0.05
                 };
@@ -4640,7 +5564,9 @@ impl SoundCloudApi {
                 }
             };
 
-            if let (Some(base_url), Some(mood_tag)) = (base_url_opt.as_ref(), active_mood_tag) {
+            if (allow_remote_pool || need_pool_for_empty_fav)
+                && let (Some(base_url), Some(mood_tag)) = (base_url_opt.as_ref(), active_mood_tag)
+            {
                 let client = crate::CloudSyncClient::new(self.net.clone());
                 if let Ok(items) = client.fetch_verified_mood_pool(base_url, mood_tag, 120).await {
                     for item in items {
@@ -4670,6 +5596,11 @@ impl SoundCloudApi {
                 if emb.qvec.len() < 256 {
                     continue;
                 }
+                // In Favorite mode, only draw from the local cache if the track belongs to the user's
+                // library/graph or closely matches their artists/likes.
+                if is_favorite_mode && !likes.contains(&tid) && !user_graph_ids.contains(&tid) {
+                    continue;
+                }
                 local_embs.entry(tid).or_insert_with(|| emb.clone());
                 push_pool(tid, emb.mood_scores);
             }
@@ -4695,6 +5626,12 @@ impl SoundCloudApi {
                             && !t.is_snip()
                             && !blocklist.is_track_blocked(t)
                             && !is_wave_junk_track(t, likes.contains(&t.id))
+                            && (!is_freshmen_mode
+                                || (is_freshmen_candidate_allowed(t, likes.contains(&t.id))
+                                    && {
+                                        let skel = translit_skeleton(&canonical_primary_artist(t));
+                                        !(skel.len() >= 3 && library_artist_keys.contains(&skel))
+                                    }))
                             && (filter.language == crate::WaveLanguage::All
                                 || track_matches_language_with_context(
                                     t,
@@ -4705,26 +5642,37 @@ impl SoundCloudApi {
                     .collect();
 
                 // Prefer unseen tracks first, then recycle seen verified tracks if still short.
-                // Filter out unrelated global pool tracks far from the user's CLAP taste cone when
-                // we already have a few verified matches from the user's own graph.
-                let min_pool_taste_sim = if !taste_modes.is_empty() && picked.len() >= 4 {
-                    0.74f32
+                // Filter out unrelated global pool tracks far from the user's CLAP taste cone.
+                let min_pool_taste_sim = if !taste_modes.is_empty() && picked.len() >= 3 {
+                    0.75f32
                 } else {
                     0.0f32
                 };
                 hydrated.sort_by_cached_key(|t| {
                     let sig = track_sig(t);
-                    let is_recent = !likes.contains(&t.id)
+                    let is_liked = likes.contains(&t.id);
+                    let is_recent = !is_liked
                         && ((sig.len() > 2 && recent_sig_set.contains(&sig))
                             || seen.contains(&t.id));
                     let eff = pool_scores
                         .get(&t.id)
                         .map(|&ms| effective_mood_score(ms, filter.mood))
                         .unwrap_or(0.0);
-                    let in_graph = user_graph_ids.contains(&t.id);
                     let artist_skel = translit_skeleton(&canonical_primary_artist(t));
-                    let in_user_artist = artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
-                    let graph_pts = if in_graph { 75 } else { 0 } + if in_user_artist { 45 } else { 0 };
+                    let in_lib_artist =
+                        artist_skel.len() >= 3 && library_artist_keys.contains(&artist_skel);
+                    let in_graph = user_graph_ids.contains(&t.id);
+                    let in_user_artist =
+                        artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
+                    let personal_pts = wave_final_personal_bonus(
+                        t,
+                        filter.character,
+                        is_liked,
+                        in_lib_artist,
+                        in_graph,
+                        in_user_artist,
+                        &profile,
+                    );
                     let taste_sim = if !taste_modes.is_empty() {
                         local_embs
                             .get(&t.id)
@@ -4733,22 +5681,40 @@ impl SoundCloudApi {
                         None
                     };
                     let taste_bonus = taste_sim
-                        .map(|sim| ((sim - 0.72).max(0.0) / 0.23 * 36.0).round().clamp(0.0, 36.0) as i32)
+                        .map(|sim| ((sim - 0.72).max(0.0) / 0.23 * 40.0).round().clamp(0.0, 40.0) as i32)
                         .unwrap_or(0);
                     let off_vibe_penalty = if !in_graph
                         && !in_user_artist
+                        && !is_liked
                         && taste_sim.is_some_and(|sim| sim < min_pool_taste_sim)
                     {
-                        220
+                        240
                     } else {
                         0
                     };
-                    let qual_pts = wave_track_quality_score(t, filter.mood, likes.contains(&t.id));
+                    let qual_pts = if is_freshmen_mode {
+                        let aff = track_artist_clusters(t)
+                            .iter()
+                            .filter_map(|c| profile.artist_affinity.get(c))
+                            .copied()
+                            .fold(0.0f32, f32::max);
+                        freshmen_breakout_score_with_growth(
+                            t,
+                            is_liked,
+                            in_lib_artist,
+                            aff,
+                            growth_snapshots.get(&t.id),
+                            growth_now_ts,
+                        )
+                    } else {
+                        wave_track_quality_score(t, filter.mood, is_liked)
+                    };
+                    // Keep probe tie-break modest so globally-probed hits never displace personal tracks.
                     let probe_bonus = if local_embs
                         .get(&t.id)
                         .is_some_and(|e| is_probe_embedding_model(&e.model))
                     {
-                        24
+                        8
                     } else {
                         0
                     };
@@ -4756,7 +5722,7 @@ impl SoundCloudApi {
                     let penalty = if is_recent { 500 } else { 0 };
                     penalty + off_vibe_penalty
                         - (eff.min(0.55) * 60.0).round() as i32
-                        - graph_pts
+                        - personal_pts
                         - taste_bonus
                         - qual_pts
                         - probe_bonus
@@ -4767,40 +5733,33 @@ impl SoundCloudApi {
                     if picked.len() >= TARGET_LEN {
                         break;
                     }
+                    let is_liked = likes.contains(&t.id);
                     let in_graph = user_graph_ids.contains(&t.id);
                     let artist_skel = translit_skeleton(&canonical_primary_artist(&t));
                     let in_user_artist =
                         artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
-                    let off_taste = !in_graph
+                    let off_taste = !is_liked
+                        && !in_graph
                         && !in_user_artist
                         && min_pool_taste_sim > 0.0
                         && local_embs
                             .get(&t.id)
                             .is_some_and(|e| max_taste_similarity(&e.qvec, &taste_modes) < min_pool_taste_sim);
-                    if off_taste && picked.len() >= 8 {
+                    if off_taste && picked.len() >= 6 {
                         continue;
                     }
                     if already_picked.insert(t.id) {
                         picked.push(t);
                     }
                 }
-                let graph_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
-                    48
-                } else {
-                    78
-                };
-                let artist_bonus_val = if filter.character == crate::WaveCharacter::Discovery {
-                    28
-                } else {
-                    48
-                };
                 // Re-sort the ENTIRE merged queue so:
                 // 1) borderline mood tracks never beat verified mood tracks, AND
-                // 2) every user's own SC graph / artist neighborhood & CLAP taste cone strongly
-                //    outrank unrelated global `/by-mood` pool tracks (multi-user, zero genre hardcoding).
+                // 2) every user's own likes, WaveCharacter ("Любимое"!), library artists,
+                //    artist/tag affinity, SC graph & CLAP taste cone strongly outrank unrelated global tracks.
                 picked.sort_by_cached_key(|t| {
                     let sig = track_sig(t);
-                    let is_recent = !likes.contains(&t.id)
+                    let is_liked = likes.contains(&t.id);
+                    let is_recent = !is_liked
                         && ((sig.len() > 2 && recent_sig_set.contains(&sig))
                             || seen.contains(&t.id));
                     let eff = verified_clap_mood_score(&local_embs, &crowd_intel, t.id, filter.mood)
@@ -4815,41 +5774,87 @@ impl SoundCloudApi {
                     } else {
                         (eff.min(0.65) * 65.0).round() as i32
                     };
-                    let in_graph = user_graph_ids.contains(&t.id);
                     let artist_skel = translit_skeleton(&canonical_primary_artist(t));
-                    let in_user_artist = artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
-                    let graph_pts = if in_graph { graph_bonus_val } else { 0 }
-                        + if in_user_artist { artist_bonus_val } else { 0 };
+                    let in_lib_artist =
+                        artist_skel.len() >= 3 && library_artist_keys.contains(&artist_skel);
+                    let in_graph = user_graph_ids.contains(&t.id);
+                    let in_user_artist =
+                        artist_skel.len() >= 3 && user_artist_keys.contains(&artist_skel);
+                    let personal_pts = wave_final_personal_bonus(
+                        t,
+                        filter.character,
+                        is_liked,
+                        in_lib_artist,
+                        in_graph,
+                        in_user_artist,
+                        &profile,
+                    );
                     let taste_bonus = if !taste_modes.is_empty() {
                         local_embs
                             .get(&t.id)
                             .map(|e| {
                                 let sim = max_taste_similarity(&e.qvec, &taste_modes);
-                                ((sim - 0.72).max(0.0) / 0.23 * 36.0).round().clamp(0.0, 36.0) as i32
+                                ((sim - 0.72).max(0.0) / 0.23 * 40.0).round().clamp(0.0, 40.0) as i32
                             })
                             .unwrap_or(0)
                     } else {
                         0
                     };
-                    let qual_pts = wave_track_quality_score(t, filter.mood, likes.contains(&t.id));
+                    let qual_pts = if is_freshmen_mode {
+                        let aff = track_artist_clusters(t)
+                            .iter()
+                            .filter_map(|c| profile.artist_affinity.get(c))
+                            .copied()
+                            .fold(0.0f32, f32::max);
+                        freshmen_breakout_score_with_growth(
+                            t,
+                            is_liked,
+                            in_lib_artist,
+                            aff,
+                            growth_snapshots.get(&t.id),
+                            growth_now_ts,
+                        )
+                    } else {
+                        wave_track_quality_score(t, filter.mood, is_liked)
+                    };
                     let probe_bonus = if local_embs
                         .get(&t.id)
                         .is_some_and(|e| is_probe_embedding_model(&e.model))
                     {
-                        24
+                        8
                     } else {
                         0
                     };
                     let jitter = ((t.id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (session_salt as u64)) % 15) as i32;
                     let penalty = if is_recent { 500 } else { 0 };
-                    penalty - mood_pts - graph_pts - taste_bonus - qual_pts - probe_bonus - jitter
+                    penalty - mood_pts - personal_pts - taste_bonus - qual_pts - probe_bonus - jitter
                 });
-                picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
+                picked = enforce_post_sort_artist_spacing_cap(
+                    picked,
+                    TARGET_LEN,
+                    if is_freshmen_mode { 1 } else { 2 },
+                );
             }
         }
 
-        // Last-resort safety net ONLY if zero verified tracks exist anywhere (live + hop2 + server + local).
-        if picked.is_empty() && !unverified_mood_fallback.is_empty() {
+        // When a mood filter is active, keep unverified fallback strictly limited to tracks with
+        // positive mood evidence (already filtered by `is_unverified_mood_candidate_safe` above).
+        // Never dump neutral/hype unindexed tracks like `Zombieland` or `VE FREESTYLE` into `Sad`!
+        if is_favorite_mode && picked.len() < 6 && !unverified_mood_fallback.is_empty() {
+            let mut seen_ids: HashSet<u64> = picked.iter().map(|t| t.id).collect();
+            for t in unverified_mood_fallback {
+                if picked.len() >= TARGET_LEN {
+                    break;
+                }
+                let artist_skel = translit_skeleton(&canonical_primary_artist(&t));
+                let is_personal = likes.contains(&t.id)
+                    || (artist_skel.len() >= 3 && library_artist_keys.contains(&artist_skel));
+                if is_personal && seen_ids.insert(t.id) {
+                    picked.push(t);
+                }
+            }
+            picked = enforce_post_sort_artist_spacing(picked, TARGET_LEN);
+        } else if picked.is_empty() && !unverified_mood_fallback.is_empty() {
             picked = enforce_post_sort_artist_spacing(unverified_mood_fallback, TARGET_LEN);
         }
 
@@ -5391,14 +6396,11 @@ pub fn is_spam_or_junk_comment(body: &str) -> bool {
         }
         i = j;
     }
-    if has_long_run && (outside_meaningful_count < 4 || outside_meaningful_distinct.len() < 3) {
-        return true;
-    }
-
-    false
+    has_long_run && (outside_meaningful_count < 4 || outside_meaningful_distinct.len() < 3)
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -6038,6 +7040,8 @@ mod tests {
             5,
             &|_| None,
             &lyrics_fn,
+            &HashMap::new(),
+            0,
         );
         assert_eq!(out[0].id, 1, "track with sad lyrics must rank #1 in Sad mood");
         assert_eq!(out.last().map(|t| t.id), Some(2), "genre-opposite party track must sink");
@@ -6407,6 +7411,667 @@ mod tests {
             build_related_search_query(&track).as_deref(),
             Some("OG Buda Hip-hop & Rap")
         );
+    }
+
+    #[test]
+    fn rank_playlist_recs_prefers_cooccurrence_mood_and_excludes_existing() {
+        let make_track = |id: u64, title: &str, artist: &str, genre: &str, tags: &str| Track {
+            id,
+            title: title.into(),
+            duration: 150_000,
+            genre: Some(genre.into()),
+            tag_list: Some(tags.into()),
+            user: crate::UserProfile {
+                id: id + 1000,
+                username: artist.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let p1 = make_track(1, "Ночной дождь", "Артист Один", "Hip-hop & Rap", "cloud chill");
+        let p2 = make_track(2, "Туман", "Артист Два", "Hip-hop & Rap", "cloud night");
+        let pl = vec![p1.clone(), p2.clone()];
+
+        // Candidate 10: co-occurs in BOTH seeds, matches calm/sad mood & language.
+        let c_best = make_track(10, "Пустой город", "Артист Три", "Hip-hop & Rap", "cloud chill");
+        // Candidate 11: duplicate title of playlist track p1 (must be excluded).
+        let c_dup = make_track(11, "Ночной дождь (slowed)", "Кто-то", "Hip-hop & Rap", "cloud");
+        // Candidate 12: only 1 hop, clashing aggressive mood, English.
+        let c_clash = make_track(12, "Destroy Everything", "MetalDude", "Metal", "screamo");
+        // Candidate 13: explicitly excluded (e.g. dismissed/refreshed).
+        let c_excl = make_track(13, "Тихий ветер", "Артист Четыре", "Hip-hop & Rap", "chill");
+
+        let mut embs: HashMap<u64, crate::CachedTrackEmbedding> = HashMap::new();
+        let make_emb = |mood: crate::MoodScores, val: i8| crate::CachedTrackEmbedding {
+            model: "Xenova/clap-htsat-unfused:probe-v1".into(),
+            mood_scores: mood,
+            qvec: vec![val; 256],
+            updated_at: 0,
+        };
+        let calm_mood = crate::MoodScores {
+            calm: 0.7,
+            sad: 0.3,
+            happy: 0.0,
+            energetic: -0.4,
+            aggressive: -0.8,
+        };
+        let agg_mood = crate::MoodScores {
+            calm: -0.8,
+            sad: -0.2,
+            happy: -0.5,
+            energetic: 0.9,
+            aggressive: 0.95,
+        };
+        embs.insert(1, make_emb(calm_mood, 60));
+        embs.insert(2, make_emb(calm_mood, 62));
+        embs.insert(10, make_emb(calm_mood, 61));
+        embs.insert(12, make_emb(agg_mood, 10));
+
+        let pl_modes = vec![vec![1.0 / (256.0f32).sqrt(); 256]];
+        let pl_mood = average_mood_scores(&[calm_mood, calm_mood]);
+        let mut excluded = HashSet::new();
+        excluded.insert(1);
+        excluded.insert(2);
+        excluded.insert(13);
+
+        let hop1 = vec![
+            vec![p1.clone(), c_best.clone(), c_dup.clone(), c_clash.clone()],
+            vec![c_best.clone(), c_excl.clone()],
+        ];
+        let out = rank_playlist_recommendations(
+            &pl,
+            &pl,
+            &hop1,
+            &[],
+            &excluded,
+            &embs,
+            &pl_modes,
+            pl_mood,
+            &[],
+            None,
+            &|_| None,
+            10,
+        );
+        let ids: Vec<u64> = out.iter().map(|t| t.id).collect();
+        assert!(!ids.contains(&1), "playlist track must be excluded");
+        assert!(!ids.contains(&11), "near-duplicate title must be excluded");
+        assert!(!ids.contains(&13), "excluded track must be skipped");
+        assert_eq!(ids.first().copied(), Some(10), "best vibe+co-occurrence match must rank first");
+    }
+
+    #[test]
+    fn wave_favorite_with_mood_keeps_liked_tracks_ahead_of_popular_strangers() {
+        let mk = |id: u64, artist: &str, title: &str, plays: u64| Track {
+            id,
+            title: title.into(),
+            genre: Some("Hip-hop & Rap".into()),
+            tag_list: Some("sad melanchol грустн".into()),
+            duration: 150_000,
+            playback_count: Some(plays),
+            likes_count: Some(plays / 20),
+            user: crate::UserProfile {
+                id,
+                username: artist.into(),
+                verified: plays >= 200_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let liked_track = mk(1, "elyaplugg!", "дождь и боль", 12_000);
+        let stranger_hit = mk(2, "Нервы", "Батареи грустно", 500_000);
+        let mut likes = HashSet::new();
+        likes.insert(1);
+        let filter = crate::WaveFilter {
+            character: crate::WaveCharacter::Favorite,
+            mood: crate::WaveMood::Sad,
+            language: crate::WaveLanguage::Russian,
+        };
+        let out = rank_and_interleave_wave(
+            vec![vec![stranger_hit.clone()], vec![liked_track.clone()]],
+            &HashSet::new(),
+            &likes,
+            filter,
+            &HashMap::new(),
+            4,
+        );
+        assert_eq!(
+            out.first().map(|t| t.id),
+            Some(1),
+            "Favorite + Sad must keep the user's liked track ahead of a popular stranger"
+        );
+    }
+
+    #[test]
+    fn wave_final_personal_bonus_respects_character_and_negative_affinity() {
+        let mk = |id: u64, artist: &str, title: &str| Track {
+            id,
+            title: title.into(),
+            user: crate::UserProfile {
+                id,
+                username: artist.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut profile = WaveTasteProfile::default();
+        profile
+            .artist_affinity
+            .insert(normalize_artist_token("LIL KRYSTALLL"), 4.0);
+        profile
+            .artist_affinity
+            .insert(normalize_artist_token("SkippedArtist"), -4.0);
+
+        let fav_track = mk(1, "LIL KRYSTALLL", "витон");
+        let stranger = mk(2, "Нервы", "Батареи");
+        let skipped = mk(3, "SkippedArtist", "Старый хит");
+
+        let fav_pts = wave_final_personal_bonus(
+            &fav_track,
+            crate::WaveCharacter::Favorite,
+            true,
+            true,
+            true,
+            true,
+            &profile,
+        );
+        let stranger_pts = wave_final_personal_bonus(
+            &stranger,
+            crate::WaveCharacter::Favorite,
+            false,
+            false,
+            false,
+            false,
+            &profile,
+        );
+        let disc_liked_pts = wave_final_personal_bonus(
+            &fav_track,
+            crate::WaveCharacter::Discovery,
+            true,
+            true,
+            false,
+            false,
+            &profile,
+        );
+        let skipped_pts = wave_final_personal_bonus(
+            &skipped,
+            crate::WaveCharacter::Favorite,
+            false,
+            false,
+            false,
+            false,
+            &profile,
+        );
+
+        assert!(fav_pts > stranger_pts + 100);
+        assert!(disc_liked_pts < -100, "Discovery must strongly demote liked tracks");
+        assert!(skipped_pts < 0, "negative artist affinity must remain negative");
+    }
+
+    #[test]
+    fn wave_track_recency_score_prefers_fresh_and_protects_liked_classics() {
+        let now = chrono::Utc::now();
+        let fresh_ts = (now - chrono::Duration::days(60)).to_rfc3339();
+        let mid_ts = (now - chrono::Duration::days(400)).to_rfc3339();
+        let old_sc_ts = (now - chrono::Duration::days(3_200))
+            .format("%Y/%m/%d %H:%M:%S +0000")
+            .to_string();
+
+        let mk = |created_at: String| Track {
+            created_at: Some(created_at),
+            ..Default::default()
+        };
+        assert_eq!(wave_track_recency_score(&mk(fresh_ts), false), 6);
+        assert_eq!(wave_track_recency_score(&mk(mid_ts), false), 4);
+        assert_eq!(wave_track_recency_score(&mk(old_sc_ts.clone()), false), -7);
+        assert_eq!(wave_track_recency_score(&mk(old_sc_ts), true), 0);
+    }
+
+    #[test]
+    fn freshmen_reupload_filter_catches_leaks_without_false_positives() {
+        let mk = |artist: &str, title: &str| Track {
+            id: 1,
+            title: title.into(),
+            user: crate::UserProfile {
+                id: 10,
+                username: artist.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(is_freshmen_excluded_reupload(&mk("carti leaks", "pop out")));
+        assert!(is_freshmen_excluded_reupload(&mk("archivecore", "OG Buda - unreleased")));
+        assert!(is_freshmen_excluded_reupload(&mk("youngx", "Track (snippet)")));
+        assert!(is_freshmen_excluded_reupload(&mk("killa", "Слив демка 2026")));
+        assert!(is_freshmen_excluded_reupload(&mk("prodby", "free type beat rage")));
+        assert!(is_freshmen_excluded_reupload(&mk("opium fan", "new track")));
+        // Real-world cases caught from live Freshmen wave screenshot:
+        assert!(is_freshmen_excluded_reupload(&mk("undersssky", "I Miss The Rage (bass + slow)")));
+        assert!(is_freshmen_excluded_reupload(&mk("starboylonelygeek", "На другой стороне закона (без блюра)")));
+        assert!(is_wave_junk_track(&mk("undersssky", "I Miss The Rage (bass + slow)"), false));
+        assert!(is_wave_junk_track(&mk("starboylonelygeek", "На другой стороне закона (без блюра)"), false));
+
+        // Publisher metadata mismatch = third-party reupload.
+        let mut pm_mismatch = mk("random_reup", "4 слона");
+        pm_mismatch.publisher_metadata = Some(crate::PublisherMetadata {
+            artist: Some("DooMee".into()),
+            ..Default::default()
+        });
+        assert!(is_freshmen_excluded_reupload(&pm_mismatch));
+
+        // Bio/description TG leak bait blocked, plain artist TG link allowed.
+        let mut tg_leak = mk("plugguy", "new track");
+        tg_leak.description = Some("Фулл в тг t.me/leaks_channel".into());
+        assert!(is_freshmen_excluded_reupload(&tg_leak));
+        let mut tg_clean = mk("realartist", "new track");
+        tg_clean.user.description = Some("booking / news: t.me/realartist_music".into());
+        assert!(!is_freshmen_excluded_reupload(&tg_clean));
+
+        // Normal artist/title words containing substrings must NOT be flagged.
+        assert!(!is_freshmen_excluded_reupload(&mk("fantasyboy", "bleak demon")));
+        assert!(!is_freshmen_excluded_reupload(&mk("vampkid", "ночной дрифт")));
+        assert!(!is_freshmen_excluded_reupload(&mk("fantom", "demons run")));
+    }
+
+    #[test]
+    fn freshmen_blocks_burner_reuploads_and_verified_ru_stars() {
+        let now = chrono::Utc::now();
+        let fresh_ts = (now - chrono::Duration::days(15)).to_rfc3339();
+
+        // Burner no-avatar account reuploading a famous track (like `PAKETA` -> `4 слона`).
+        let no_avatar_burner = Track {
+            id: 201,
+            title: "4 слона".into(),
+            created_at: Some(fresh_ts.clone()),
+            duration: 104_000,
+            playback_count: Some(45_000),
+            likes_count: Some(2_400),
+            user: crate::UserProfile {
+                id: 2001,
+                username: "PAKETA".into(),
+                avatar_url: None,
+                followers_count: 180,
+                track_count: 1,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!is_freshmen_candidate_allowed(&no_avatar_burner, false));
+
+        // Account WITH avatar, but inhuman plays/followers (100x) and terrible followers/likes (0.14).
+        let stealth_reuploader = Track {
+            id: 202,
+            title: "Бритни Спирс".into(),
+            created_at: Some(fresh_ts.clone()),
+            duration: 130_000,
+            playback_count: Some(25_000),
+            likes_count: Some(1_800),
+            user: crate::UserProfile {
+                id: 2002,
+                username: "stealthup".into(),
+                avatar_url: Some("https://i1.sndcdn.com/avatars-001-large.jpg".into()),
+                followers_count: 250,
+                track_count: 4,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!is_freshmen_candidate_allowed(&stealth_reuploader, false));
+
+        // Verified RU artist with only 12k followers on SoundCloud is still NOT a freshman.
+        let verified_star = Track {
+            id: 203,
+            title: "Нитки".into(),
+            created_at: Some(fresh_ts),
+            duration: 140_000,
+            playback_count: Some(60_000),
+            likes_count: Some(2_500),
+            user: crate::UserProfile {
+                id: 2003,
+                username: "BigRUStar".into(),
+                avatar_url: Some("https://i1.sndcdn.com/avatars-002-large.jpg".into()),
+                followers_count: 12_000,
+                track_count: 40,
+                verified: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!is_freshmen_candidate_allowed(&verified_star, false));
+    }
+
+    #[test]
+    fn freshmen_scoring_rewards_fresh_rising_artist_over_megastar_and_dead_upload() {
+        let now = chrono::Utc::now();
+        let fresh_20d = (now - chrono::Duration::days(20)).to_rfc3339();
+        let old_900d = (now - chrono::Duration::days(900)).to_rfc3339();
+
+        // Rising underground freshman: 1.2k followers, 18k plays in 20 days (900/day, 15x reach!), 6% likes, 1% reposts.
+        let rising = Track {
+            id: 101,
+            title: "CHROME HEARTZ".into(),
+            created_at: Some(fresh_20d.clone()),
+            duration: 145_000,
+            playback_count: Some(18_000),
+            likes_count: Some(1_080),
+            reposts_count: Some(180),
+            comment_count: Some(42),
+            user: crate::UserProfile {
+                id: 1001,
+                username: "nexxy".into(),
+                avatar_url: Some("https://i1.sndcdn.com/avatars-nexxy-large.jpg".into()),
+                followers_count: 1_200,
+                track_count: 14,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Established mega-star: 250k followers, verified, 1M plays.
+        let megastar = Track {
+            id: 102,
+            title: "MAIN HIT".into(),
+            created_at: Some(fresh_20d.clone()),
+            duration: 165_000,
+            playback_count: Some(1_000_000),
+            likes_count: Some(45_000),
+            reposts_count: Some(4_000),
+            comment_count: Some(900),
+            user: crate::UserProfile {
+                id: 1002,
+                username: "BigStar".into(),
+                followers_count: 250_000,
+                track_count: 120,
+                verified: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Stalled bedroom upload: 80 followers, 40 plays in 20 days, 2 likes.
+        let dead = Track {
+            id: 103,
+            title: "track 1".into(),
+            created_at: Some(fresh_20d),
+            duration: 150_000,
+            playback_count: Some(40),
+            likes_count: Some(2),
+            reposts_count: Some(0),
+            comment_count: Some(0),
+            user: crate::UserProfile {
+                id: 1003,
+                username: "randomguy".into(),
+                followers_count: 80,
+                track_count: 3,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Old sleeper from 2.5 years ago.
+        let old = Track {
+            created_at: Some(old_900d),
+            id: 104,
+            ..rising.clone()
+        };
+
+        assert!(is_freshmen_candidate_allowed(&rising, false));
+        assert!(!is_freshmen_candidate_allowed(&megastar, false));
+        assert!(!is_freshmen_candidate_allowed(&rising, true));
+
+        let s_rising = freshmen_breakout_score(&rising, false, false, 0.0);
+        let s_mega = freshmen_breakout_score(&megastar, false, false, 0.0);
+        let s_dead = freshmen_breakout_score(&dead, false, false, 0.0);
+        let s_old = freshmen_breakout_score(&old, false, false, 0.0);
+
+        assert!(s_rising > 100, "rising freshman should score strongly positive, got {s_rising}");
+        assert!(s_rising > s_mega + 150, "rising ({s_rising}) must crush megastar ({s_mega})");
+        assert!(s_rising > s_dead + 100, "rising ({s_rising}) must crush dead demo ({s_dead})");
+        assert!(s_rising > s_old + 60, "fresh rising ({s_rising}) must outrank old track ({s_old})");
+    }
+
+    #[test]
+    fn freshmen_ranker_enforces_one_track_per_artist_and_filters_stars_and_likes() {
+        let now = chrono::Utc::now();
+        let fresh_ts = (now - chrono::Duration::days(15)).to_rfc3339();
+        let mk_fresh = |id: u64, uid: u64, artist: &str, title: &str, followers: u64, plays: u64, likes_c: u64| Track {
+            id,
+            title: title.into(),
+            created_at: Some(fresh_ts.clone()),
+            duration: 140_000,
+            playback_count: Some(plays),
+            likes_count: Some(likes_c),
+            reposts_count: Some(plays / 100),
+            comment_count: Some((plays / 400).max(3)),
+            user: crate::UserProfile {
+                id: uid,
+                username: artist.into(),
+                avatar_url: Some(format!("https://i1.sndcdn.com/avatars-{uid}-large.jpg")),
+                followers_count: followers,
+                track_count: 10,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let pool = vec![
+            mk_fresh(1, 10, "risingone", "Track A", 1_000, 12_000, 700),
+            mk_fresh(2, 10, "risingone", "Track B", 1_000, 10_000, 600), // duplicate artist
+            mk_fresh(3, 11, "megastar", "Viral", 300_000, 900_000, 40_000), // too big
+            mk_fresh(4, 12, "leaks hub", "snippet", 900, 15_000, 800), // leak reupload
+            mk_fresh(5, 13, "likedguy", "Already Liked", 1_200, 9_000, 500), // already liked
+            mk_fresh(6, 14, "risingtwo", "Fresh Drop", 600, 5_000, 320),
+        ];
+
+        let likes: HashSet<u64> = [5].into_iter().collect();
+        let filter = crate::WaveFilter {
+            character: crate::WaveCharacter::Freshmen,
+            mood: crate::WaveMood::Any,
+            language: crate::WaveLanguage::All,
+        };
+        let ranked = rank_and_interleave_wave(
+            vec![pool],
+            &HashSet::new(),
+            &likes,
+            filter,
+            &HashMap::new(),
+            10,
+        );
+        let ids: Vec<u64> = ranked.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 6], "expected 1 track per unique rising artist, got {ids:?}");
+    }
+
+    #[test]
+    fn freshmen_search_queries_use_user_tags_mood_and_language() {
+        let mut profile = WaveTasteProfile::default();
+        profile.tag_affinity.insert("rap".into(), 12.0); // generic -> skipped
+        profile.tag_affinity.insert("pluggnb".into(), 8.0);
+        profile.tag_affinity.insert("supertrap".into(), 6.0);
+        profile.known_ru_artists.insert("artist1".into());
+        profile.known_ru_artists.insert("artist2".into());
+        profile.known_ru_artists.insert("artist3".into());
+
+        let filter = crate::WaveFilter {
+            character: crate::WaveCharacter::Freshmen,
+            mood: crate::WaveMood::Aggressive,
+            language: crate::WaveLanguage::Russian,
+        };
+        let qs = build_freshmen_search_queries(&profile, filter, 0);
+        assert!(!qs.is_empty() && qs.len() <= 3);
+        assert!(qs.iter().any(|(win, _)| *win == "last_month"));
+        assert!(qs.iter().any(|(_, q)| q.contains("pluggnb") || q.contains("supertrap")));
+    }
+
+    #[test]
+    fn freshmen_growth_delta_rewards_real_momentum_and_flags_bots_and_stalls() {
+        let now_ts = 1_800_000_000i64;
+        let fresh_ts = (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339();
+        let mk_track = |id: u64, plays: u64, followers: u64, likes: u64| Track {
+            id,
+            title: "Drop".into(),
+            created_at: Some(fresh_ts.clone()),
+            duration: 145_000,
+            playback_count: Some(plays),
+            likes_count: Some(likes),
+            reposts_count: Some(plays / 100),
+            comment_count: Some(12),
+            user: crate::UserProfile {
+                id: 500 + id,
+                username: format!("artist{id}"),
+                avatar_url: Some(format!("https://i1.sndcdn.com/avatars-{id}-large.jpg")),
+                followers_count: followers,
+                track_count: 10,
+                verified: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Too-recent baseline (< 6h) yields 0 to prevent intra-session noise.
+        let t_fast = mk_track(1, 5_000, 1_000, 300);
+        let too_fresh = crate::TrackGrowthSnapshot {
+            track_id: 1,
+            user_id: 501,
+            plays: 2_000,
+            followers: 800,
+            likes: 120,
+            captured_at: now_ts - 3 * 3_600,
+        };
+        assert_eq!(freshmen_growth_delta_bonus(&t_fast, &too_fresh, now_ts), 0);
+
+        // 2. Over 3 days: +1,800 plays (+600/day), +120 followers (+15% in 3d = +35%/wk), +90 likes (5% of delta).
+        let growing = crate::TrackGrowthSnapshot {
+            track_id: 1,
+            user_id: 501,
+            plays: 3_200,
+            followers: 880,
+            likes: 210,
+            captured_at: now_ts - 3 * 86_400,
+        };
+        let grow_bonus = freshmen_growth_delta_bonus(&t_fast, &growing, now_ts);
+        assert_eq!(grow_bonus, 48, "exploding organic growth should hit cap +48, got {grow_bonus}");
+
+        // 3. Stalled over 5 days: only +5 plays (1/day), 0 follower growth -> negative bonus.
+        let stalled_track = mk_track(2, 5_005, 1_000, 300);
+        let stalled_snap = crate::TrackGrowthSnapshot {
+            track_id: 2,
+            user_id: 502,
+            plays: 5_000,
+            followers: 1_000,
+            likes: 300,
+            captured_at: now_ts - 5 * 86_400,
+        };
+        assert!(freshmen_growth_delta_bonus(&stalled_track, &stalled_snap, now_ts) < 0);
+
+        // 4. Suspected bot spike: +1,000 plays in 2 days with 0 new likes -> penalized relative to organic.
+        let bot_track = mk_track(3, 6_000, 1_000, 300);
+        let bot_snap = crate::TrackGrowthSnapshot {
+            track_id: 3,
+            user_id: 503,
+            plays: 5_000,
+            followers: 1_000,
+            likes: 300,
+            captured_at: now_ts - 2 * 86_400,
+        };
+        let org_track = mk_track(4, 6_000, 1_000, 350);
+        let org_snap = crate::TrackGrowthSnapshot {
+            track_id: 4,
+            user_id: 504,
+            plays: 5_000,
+            followers: 1_000,
+            likes: 300,
+            captured_at: now_ts - 2 * 86_400,
+        };
+        assert!(
+            freshmen_growth_delta_bonus(&org_track, &org_snap, now_ts)
+                > freshmen_growth_delta_bonus(&bot_track, &bot_snap, now_ts) + 10
+        );
+
+        // 5. Ranker breaks ties strongly in favor of the track with verified observed growth.
+        let t_no_hist = mk_track(10, 5_000, 1_000, 300);
+        let t_with_growth = mk_track(11, 5_000, 1_000, 300);
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            11,
+            crate::TrackGrowthSnapshot {
+                track_id: 11,
+                user_id: 511,
+                plays: 3_000,
+                followers: 800,
+                likes: 180,
+                captured_at: now_ts - 3 * 86_400,
+            },
+        );
+        let buckets = vec![WaveBucket {
+            tracks: vec![t_no_hist, t_with_growth],
+            from_library: false,
+            weight: 0,
+        }];
+        let ranked = rank_and_interleave_wave_with_profile(
+            &buckets,
+            &HashSet::new(),
+            &HashSet::new(),
+            crate::WaveFilter {
+                character: crate::WaveCharacter::Freshmen,
+                mood: crate::WaveMood::Any,
+                language: crate::WaveLanguage::All,
+            },
+            &HashMap::new(),
+            &WaveTasteProfile::default(),
+            0,
+            5,
+            &|_| None,
+            &|_| None,
+            &snaps,
+            now_ts,
+        );
+        assert_eq!(ranked.first().map(|t| t.id), Some(11));
+    }
+
+    #[test]
+    fn unverified_mood_fallback_rejects_hype_freestyle_and_neutral_tracks_from_sad() {
+        let mk = |id: u64, artist: &str, title: &str, genre: &str| Track {
+            id,
+            title: title.into(),
+            genre: Some(genre.into()),
+            user: crate::UserProfile {
+                id,
+                username: artist.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let zombieland = mk(1, "FENDIGLOCK", "Zombieland", "Hip-hop & Rap");
+        let ve_freestyle = mk(2, "hellhurt", "tewiq - VE FREESTYLE", "Hip-hop & Rap");
+        let pop_out = mk(3, "Arigameh", "Pop out feat. Pittkiid", "Trap");
+        let sad_artist_track = mk(4, "FENDIGLOCK", "Дождь и грусть", "Hip-hop & Rap");
+
+        let hype_wf = Some(WaveformMoodMetrics {
+            quiet_ratio: 0.08,
+            jump_density: 0.26,
+            energy_shape: 0.78,
+        });
+        let soft_wf = Some(WaveformMoodMetrics {
+            quiet_ratio: 0.36,
+            jump_density: 0.10,
+            energy_shape: 0.41,
+        });
+
+        assert!(!is_unverified_mood_candidate_safe(&zombieland, crate::WaveMood::Sad, 0, None));
+        assert!(!is_unverified_mood_candidate_safe(&zombieland, crate::WaveMood::Sad, 0, hype_wf));
+        assert!(!is_unverified_mood_candidate_safe(&ve_freestyle, crate::WaveMood::Sad, 0, soft_wf));
+        assert!(!is_unverified_mood_candidate_safe(&pop_out, crate::WaveMood::Sad, 0, soft_wf));
+        assert!(is_unverified_mood_candidate_safe(&sad_artist_track, crate::WaveMood::Sad, 0, soft_wf));
+        assert!(is_unverified_mood_candidate_safe(&zombieland, crate::WaveMood::Sad, 0, soft_wf));
+        assert_eq!(crate::WaveMood::Sad.search_hint(crate::WaveLanguage::Russian), Some("грустный"));
+        assert_eq!(crate::WaveMood::Sad.search_hint(crate::WaveLanguage::English), Some("sad"));
+        assert_eq!(crate::WaveMood::Any.search_hint(crate::WaveLanguage::Russian), None);
     }
 }
 
@@ -6992,6 +8657,19 @@ fn is_wave_junk_track(track: &Track, is_liked: bool) -> bool {
         "10 hours",
         "1h loop",
         "часовая версия",
+        // Pirate / fan-edit combos missed by simple substring checks
+        "bass + slow",
+        "slow + bass",
+        "bass+slow",
+        "slow+bass",
+        "bass & slow",
+        "slow & reverb",
+        "slow + reverb",
+        "slow+reverb",
+        "без блюра",
+        "без цензуры",
+        "uncensored",
+        "no blur",
         // Piracy site filename rips
         ".mp3",
         ".wav",
@@ -7060,10 +8738,827 @@ fn is_wave_junk_track(track: &Track, is_liked: bool) -> bool {
     false
 }
 
-/// Soft quality/trust score: rewards real tracks with healthy engagement and verified/official uploads,
-/// strongly penalizes zero-play spam and overly long mixes.
-fn wave_track_quality_score(track: &Track, _mood: crate::WaveMood, is_liked: bool) -> i32 {
+/// Strict guard for unindexed tracks (no CLAP+E5 score yet) when a mood filter is active.
+/// Prevents hype/neutral tracks (e.g. `Zombieland`, `VE FREESTYLE`, `Pop out`) from sneaking into
+/// `Sad`/`Calm` waves when the user's library isn't fully embedded yet.
+fn is_unverified_mood_candidate_safe(
+    track: &Track,
+    mood: crate::WaveMood,
+    lyrics_score: i32,
+    wf: Option<WaveformMoodMetrics>,
+) -> bool {
+    if mood == crate::WaveMood::Any {
+        return true;
+    }
+    let meta_score = track_mood_score(track, mood);
+    let total = meta_score + lyrics_score;
+    if total < 0 {
+        return false;
+    }
+    match mood {
+        crate::WaveMood::Sad => {
+            if wf.is_some_and(|w| w.energy_shape > 0.62) {
+                return false;
+            }
+            total > 0 || wf.is_some_and(|w| w.energy_shape < 0.48 && w.quiet_ratio > 0.25)
+        }
+        crate::WaveMood::Calm => {
+            if wf.is_some_and(|w| w.energy_shape > 0.56) {
+                return false;
+            }
+            total > 0 || wf.is_some_and(|w| w.energy_shape < 0.44 && w.quiet_ratio > 0.30)
+        }
+        crate::WaveMood::Aggressive | crate::WaveMood::Energetic => {
+            if wf.is_some_and(|w| w.energy_shape < 0.42) {
+                return false;
+            }
+            total > 0 || wf.is_some_and(|w| w.energy_shape > 0.66)
+        }
+        crate::WaveMood::Happy => total > 0,
+        crate::WaveMood::Any => true,
+    }
+}
+
+/// Parses `track.created_at` into age in days (`>= 0.0`).
+fn parse_track_age_days(track: &Track) -> Option<f64> {
+    let raw = track.created_at.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed_ts = chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.timestamp())
+        .or_else(|_| {
+            chrono::DateTime::parse_from_str(raw, "%Y/%m/%d %H:%M:%S %z").map(|dt| dt.timestamp())
+        })
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(raw.get(..10).unwrap_or(raw), "%Y-%m-%d")
+                .map(|d| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp())
+        })
+        .ok()?;
+    let secs = (chrono::Utc::now().timestamp() - parsed_ts).max(0) as f64;
+    Some(secs / 86_400.0)
+}
+
+/// Tokenizes text into lowercase alphanumeric tokens for false-positive-free boundary matching.
+fn has_any_boundary_token(text: &str, tokens: &[&str]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|part| !part.is_empty() && tokens.contains(&part))
+}
+
+/// True when the SoundCloud profile has a real uploaded avatar (not empty / `default_avatar`).
+fn has_real_user_avatar(user: &UserProfile) -> bool {
+    user.avatar_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty() && !u.contains("default_avatar"))
+}
+
+/// Detects fan-reupload, leak, snippet, archive, beat-lease, uncensored-rip, and AI-cover uploads
+/// that pollute the "Freshmen" character feed (checks title, tags, description, uploader name/bio,
+/// and `publisher_metadata.artist`).
+fn is_freshmen_excluded_reupload(track: &Track) -> bool {
+    let title = track.title.to_lowercase();
+    let username = track.user.username.to_lowercase();
+    let tags = track.tag_list.as_deref().unwrap_or("").to_lowercase();
+    let desc_raw = track.description.as_deref().unwrap_or("");
+    let desc: String = desc_raw.chars().take(600).collect::<String>().to_lowercase();
+    let bio_raw = track.user.description.as_deref().unwrap_or("");
+    let bio: String = bio_raw.chars().take(400).collect::<String>().to_lowercase();
+
+    // Publisher metadata naming a different artist than the uploader is a direct reupload signal.
+    if let Some(pm_artist) = track
+        .publisher_metadata
+        .as_ref()
+        .and_then(|pm| pm.artist.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pm_norm = normalize_artist_token(pm_artist);
+        let u_norm = normalize_artist_token(track.user.display_name());
+        if pm_norm.len() >= 3
+            && u_norm.len() >= 3
+            && !pm_norm.contains(&u_norm)
+            && !u_norm.contains(&pm_norm)
+        {
+            return true;
+        }
+    }
+
+    // Unambiguous substrings checked in title, tags, and description.
+    const CONTENT_SUBSTRINGS: &[&str] = &[
+        "unreleased",
+        "ai cover",
+        "ии кавер",
+        "нейросеть",
+        "suno",
+        "free beat",
+        "type beat",
+        "тайп бит",
+        "prod by",
+        "prod.",
+        "reupload",
+        "re-upload",
+        "перезалив",
+        "сниппет",
+        "демка",
+        "слив ",
+        "слил ",
+        "без блюра",
+        "без цензуры",
+        "uncensored",
+        "no blur",
+        "bass + slow",
+        "slow + bass",
+        "bass+slow",
+        "slow+bass",
+        "slow + reverb",
+        "slow+reverb",
+        "из тиктока",
+        "from tiktok",
+        "с клипа",
+        "с ютуба",
+        "фулл в тг",
+        "полная в тг",
+        "cdq",
+        "hq rip",
+        "yt rip",
+        "soundcloud rip",
+    ];
+    if CONTENT_SUBSTRINGS
+        .iter()
+        .any(|p| title.contains(p) || tags.contains(p) || desc.contains(p))
+    {
+        return true;
+    }
+
+    // Word-boundary tokens checked in title (avoids false hits like "demon" -> "demo", "bleak" -> "leak").
+    const TITLE_TOKENS: &[&str] = &[
+        "leak", "leaks", "leaked", "snippet", "snippets", "demo", "reprod", "reup", "rip", "слив",
+        "сливы", "перезалив",
+    ];
+    if has_any_boundary_token(&title, TITLE_TOKENS) {
+        return true;
+    }
+
+    // Bio markers revealing leak/reupload/archive/fan channels.
+    const BIO_SUBSTRINGS: &[&str] = &[
+        "перезалив",
+        "слив",
+        "архив",
+        "фан аккаунт",
+        "фан-аккаунт",
+        "fan account",
+        "fanpage",
+        "unofficial",
+        "reupload",
+        "re-upload",
+        "не автор",
+        "unreleased",
+    ];
+    if BIO_SUBSTRINGS.iter().any(|p| bio.contains(p)) {
+        return true;
+    }
+
+    // Telegram link combined with leak/full/reupload bait in description or bio.
+    let tg_bait = |txt: &str| -> bool {
+        txt.contains("t.me/")
+            && [
+                "фулл",
+                "полн",
+                "слив",
+                "архив",
+                "перезалив",
+                "leak",
+                "full",
+                "unreleased",
+                "reupload",
+            ]
+            .iter()
+            .any(|k| txt.contains(k))
+    };
+    if tg_bait(&desc) || tg_bait(&bio) {
+        return true;
+    }
+
+    // Unambiguous substrings checked in uploader username.
+    const USER_SUBSTRINGS: &[&str] = &[
+        "unreleased",
+        "reupload",
+        "re-upload",
+        "перезалив",
+        "fanpage",
+        "fan page",
+        "сниппет",
+        "архив",
+        "сливы",
+        "type beat",
+        "free beat",
+    ];
+    if USER_SUBSTRINGS.iter().any(|p| username.contains(p)) {
+        return true;
+    }
+
+    // Word-boundary tokens checked in uploader username (avoids "fantasy" -> "fan", "bleak" -> "leak").
+    const USER_TOKENS: &[&str] = &[
+        "leak", "leaks", "leaked", "archive", "snippets", "snippet", "fan", "clips", "beats",
+        "reup", "слив", "фан",
+    ];
+    has_any_boundary_token(&username, USER_TOKENS)
+}
+
+/// Hard candidate gate for "Freshmen" mode: blocks liked tracks, fan/leak/archive reuploads,
+/// established/verified stars, and throwaway burner accounts reuploading famous artists.
+fn is_freshmen_candidate_allowed(track: &Track, is_liked: bool) -> bool {
+    if is_liked || is_freshmen_excluded_reupload(track) {
+        return false;
+    }
+    let followers = track.user.followers_count;
+    let track_count = track.user.track_count;
+    let plays = track.playback_count.unwrap_or(0);
+    let likes = track.likes_count.unwrap_or(0);
+    let has_avatar = has_real_user_avatar(&track.user);
+    let has_user_stats = followers > 0 || track_count > 0 || track.user.avatar_url.is_some();
+
+    // Established / verified artists are never freshmen (RU SC majors often sit at 15k–45k).
+    if track.user.verified || followers > 40_000 {
+        return false;
+    }
+    if plays >= 250_000 {
+        return false;
+    }
+
+    if has_user_stats {
+        // Default grey avatar + non-trivial plays = classic burner reupload account (e.g. `PAKETA`).
+        if !has_avatar && plays >= 1_500 {
+            return false;
+        }
+        // Single-track burner account dumping a leak/reupload.
+        if track_count <= 1 && (plays >= 3_000 || !has_avatar) {
+            return false;
+        }
+        // Inhuman plays/followers spike (> 80x) screams stolen hit/reupload rather than organic growth.
+        if plays >= 5_000 && followers > 0 && plays > followers.saturating_mul(80) {
+            return false;
+        }
+        // Low follower-to-like conversion (< 0.167): listeners liked the song, not the uploader.
+        if likes >= 250 && followers > 0 && followers.saturating_mul(6) < likes {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FreshmenMetrics {
+    age_days: Option<f64>,
+    plays_per_day: Option<f64>,
+    reach_ratio: Option<f64>,
+    like_rate: Option<f64>,
+    repost_rate: Option<f64>,
+    comment_rate: Option<f64>,
+    has_user_stats: bool,
+}
+
+fn compute_freshmen_metrics(track: &Track) -> FreshmenMetrics {
+    let age_days = parse_track_age_days(track);
+    let followers = track.user.followers_count;
+    let has_user_stats = followers > 0 || track.user.track_count > 0 || track.user.verified;
+    let plays = track.playback_count;
+
+    let plays_per_day = match (plays, age_days) {
+        (Some(p), Some(age)) => Some(p as f64 / age.max(3.0)),
+        _ => None,
+    };
+    let reach_ratio = match (plays, has_user_stats) {
+        (Some(p), true) => Some(p as f64 / followers.max(100) as f64),
+        _ => None,
+    };
+    let like_rate = match (plays, track.likes_count) {
+        (Some(p), Some(l)) if p >= 300 => Some(l as f64 / p as f64),
+        _ => None,
+    };
+    let repost_rate = match (plays, track.reposts_count) {
+        (Some(p), Some(r)) if p >= 300 => Some(r as f64 / p as f64),
+        _ => None,
+    };
+    let comment_rate = match (plays, track.comment_count) {
+        (Some(p), Some(c)) if p >= 300 && c >= 3 => Some(c as f64 / p as f64),
+        _ => None,
+    };
+
+    FreshmenMetrics {
+        age_days,
+        plays_per_day,
+        reach_ratio,
+        like_rate,
+        repost_rate,
+        comment_rate,
+        has_user_stats,
+    }
+}
+
+/// Computes real observed growth bonus between a stored SQLite baseline snapshot and the
+/// current SoundCloud counts. Ignores intervals under 6 hours to prevent intra-session noise.
+fn freshmen_growth_delta_bonus(
+    track: &Track,
+    prev: &crate::TrackGrowthSnapshot,
+    now_ts: i64,
+) -> i32 {
+    if prev.captured_at <= 0 || now_ts <= prev.captured_at {
+        return 0;
+    }
+    let elapsed_hours = (now_ts - prev.captured_at) as f64 / 3_600.0;
+    if elapsed_hours < 6.0 {
+        return 0;
+    }
+    let elapsed_days = (elapsed_hours / 24.0).max(0.25);
+    let mut bonus = 0i32;
+
+    // 1. Observed plays/day growth rate
+    let mut plays_delta_opt: Option<u64> = None;
+    if let Some(cur_plays) = track.playback_count
+        && prev.plays > 0
+    {
+        let plays_delta = cur_plays.saturating_sub(prev.plays);
+        plays_delta_opt = Some(plays_delta);
+        let delta_per_day = plays_delta as f64 / elapsed_days;
+        bonus += if delta_per_day >= 300.0 {
+            26
+        } else if delta_per_day >= 100.0 {
+            20
+        } else if delta_per_day >= 35.0 {
+            14
+        } else if delta_per_day >= 10.0 {
+            8
+        } else if elapsed_days >= 2.0 && delta_per_day < 2.0 {
+            -10
+        } else {
+            0
+        };
+    }
+
+    // 2. Observed follower growth % per week (real snowballing audience signal!)
+    let cur_followers = track.user.followers_count;
+    if prev.followers > 0 && cur_followers > 0 {
+        let f_delta = cur_followers.saturating_sub(prev.followers) as f64;
+        let base = prev.followers.max(200) as f64;
+        let weekly_pct = (f_delta / base) * (7.0 / elapsed_days);
+        bonus += if weekly_pct >= 0.15 {
+            22
+        } else if weekly_pct >= 0.05 {
+            14
+        } else if weekly_pct >= 0.015 {
+            7
+        } else {
+            0
+        };
+    }
+
+    // 3. Observed likes delta sanity check (rewards organic fans, penalizes suspected botted spikes)
+    if let (Some(plays_delta), Some(cur_likes)) = (plays_delta_opt, track.likes_count)
+        && prev.likes > 0
+        && elapsed_days >= 1.0
+    {
+        let likes_delta = cur_likes.saturating_sub(prev.likes);
+        if plays_delta >= 500 && likes_delta == 0 {
+            bonus -= 10;
+        } else if plays_delta >= 40 && (likes_delta as f64 / plays_delta as f64) >= 0.025 {
+            bonus += 6;
+        }
+    }
+
+    bonus.clamp(-20, 48)
+}
+
+/// Scores how strongly a SoundCloud track represents a genuinely fresh, rising ("freshman") artist:
+///   1) Freshness (`created_at` age)
+///   2) Artist size window (sweet spot ~250–15k followers, compact catalog, non-verified)
+///   3) Momentum velocity (`plays / max(age_days, 3)`)
+///   4) Breakout reach ratio (`plays / max(followers, 100)`) — key organic-growth signal
+///   5) Engagement quality (healthy like/repost/comment ratios, anti-bot & anti-dead-upload floors)
+///   6) Optional observed SQLite growth delta (`freshmen_growth_delta_bonus`) when a prior baseline exists
+fn freshmen_breakout_score_with_growth(
+    track: &Track,
+    is_liked: bool,
+    in_library_artist: bool,
+    artist_aff: f32,
+    prev_snapshot: Option<&crate::TrackGrowthSnapshot>,
+    now_ts: i64,
+) -> i32 {
+    if is_liked {
+        return -160;
+    }
+    let mut score = freshmen_breakout_score(track, is_liked, in_library_artist, artist_aff);
+    if let Some(prev) = prev_snapshot {
+        score += freshmen_growth_delta_bonus(track, prev, now_ts);
+    }
+    score
+}
+
+fn freshmen_breakout_score(
+    track: &Track,
+    is_liked: bool,
+    in_library_artist: bool,
+    artist_aff: f32,
+) -> i32 {
+    if is_liked {
+        return -160;
+    }
     let mut score = 0i32;
+
+    if is_freshmen_excluded_reupload(track) {
+        score -= 120;
+    }
+    if in_library_artist {
+        score -= 65;
+    } else if artist_aff > 0.8 {
+        score -= (artist_aff * 14.0).min(45.0) as i32;
+    }
+
+    let m = compute_freshmen_metrics(track);
+    let followers = track.user.followers_count;
+    let track_count = track.user.track_count;
+    let plays = track.playback_count;
+    let likes = track.likes_count;
+
+    // 1. Freshness score
+    score += match m.age_days {
+        Some(age) if age <= 30.0 => 26,
+        Some(age) if age <= 90.0 => 22,
+        Some(age) if age <= 180.0 => 16,
+        Some(age) if age <= 270.0 => 9,
+        Some(age) if age <= 365.0 => 2,
+        Some(age) if age <= 540.0 => -18,
+        Some(_) => -45,
+        None => -10,
+    };
+
+    // 2. Artist size window, identity & catalog sanity
+    if track.user.verified {
+        score -= 120;
+    }
+    if m.has_user_stats {
+        if has_real_user_avatar(&track.user) {
+            score += 8;
+        } else {
+            score -= 24;
+        }
+        score += match followers {
+            40_001.. => -140,
+            25_001..=40_000 => -18,
+            12_001..=25_000 => 8,
+            3_001..=12_000 => 20,
+            250..=3_000 => 24,
+            50..=249 => 6,
+            _ => -22,
+        };
+        if (3..=60).contains(&track_count) {
+            score += 8;
+        } else if track_count == 2 {
+            score += 2;
+        } else if track_count <= 1 {
+            score -= 35;
+        } else if track_count > 250 && followers < 10_000 {
+            score -= 26;
+        }
+    }
+
+    // Follower-to-like conversion: real artists convert likers into followers; reuploaders don't.
+    if let Some(l) = likes
+        && l >= 100
+        && followers > 0
+    {
+        if followers >= l {
+            score += 8;
+        } else if followers.saturating_mul(3) >= l {
+            score += 3;
+        } else if followers.saturating_mul(5) < l {
+            score -= 22;
+        }
+    }
+
+    // Penalize likely third-party repost channels ("Artist - Title" where uploader != Artist).
+    if let Some((prefix, _)) = track
+        .title
+        .split_once(" - ")
+        .or_else(|| track.title.split_once(" – "))
+        .or_else(|| track.title.split_once(" — "))
+    {
+        let p_norm = normalize_artist_token(prefix);
+        let u_norm = normalize_artist_token(track.user.display_name());
+        if !p_norm.is_empty() && !u_norm.is_empty() && !u_norm.contains(&p_norm) && !p_norm.contains(&u_norm) {
+            score -= if track_count > 100 { 26 } else { 14 };
+        }
+    }
+
+    // 3. Velocity: plays per day (damped by 3 days to avoid brand-new upload noise)
+    if let Some(vel) = m.plays_per_day {
+        score += if vel >= 500.0 {
+            28
+        } else if vel >= 150.0 {
+            24
+        } else if vel >= 50.0 {
+            18
+        } else if vel >= 18.0 {
+            12
+        } else if vel >= 7.0 {
+            5
+        } else if m.age_days.unwrap_or(0.0) > 14.0 && vel < 3.0 {
+            -18
+        } else {
+            0
+        };
+    }
+
+    // 4. Breakout reach ratio: plays relative to follower base
+    // Sweet spot is 1.5x–20x (genuine organic breakout); extreme >40x spikes are penalized
+    // because throwaway accounts reuploading famous leaks hit 50x–500x ratios.
+    if let Some(ratio) = m.reach_ratio {
+        score += if ratio > 40.0 {
+            -24
+        } else if ratio >= 20.0 {
+            12
+        } else if ratio >= 1.5 {
+            22
+        } else if ratio >= 0.6 {
+            8
+        } else if ratio < 0.15 && m.age_days.unwrap_or(30.0) > 7.0 {
+            -14
+        } else {
+            0
+        };
+    }
+
+    // 5. Engagement quality & anti-bot / anti-ghost floors
+    if let Some(p) = plays {
+        if p >= 500_000 && followers >= 20_000 {
+            score -= 60;
+        }
+        if p < 300 && m.age_days.unwrap_or(14.0) > 7.0 {
+            score -= 22;
+        } else if p < 1_000 {
+            score -= 8;
+        }
+        if let Some(lr) = m.like_rate {
+            if (0.025..=0.22).contains(&lr) {
+                score += 10;
+            } else if (0.015..0.025).contains(&lr) {
+                score += 4;
+            } else if lr < 0.008 && p >= 3_000 {
+                score -= 12;
+            } else if lr > 0.35 && p < 1_500 {
+                score -= 8;
+            }
+        }
+        if let Some(rr) = m.repost_rate {
+            if rr >= 0.005 {
+                score += 8;
+            } else if rr >= 0.002 {
+                score += 4;
+            }
+        }
+        if m.comment_rate.is_some_and(|cr| cr >= 0.001) {
+            score += 5;
+        }
+        if let Some(l) = likes
+            && l < 10
+            && p < 1_500
+        {
+            score -= 14;
+        }
+    }
+
+    // Basic anti-spam / duration hygiene
+    if track.duration > 420_000 {
+        score -= 16;
+    } else if track.duration > 0 && track.duration < 75_000 {
+        score -= 8;
+    }
+    let low = track.title.to_lowercase();
+    if low.split_whitespace().any(|w| {
+        w.len() >= 3 && w.starts_with('#') && w.chars().nth(1).is_some_and(|c| c.is_alphanumeric())
+    }) {
+        score -= 14;
+    }
+
+    score
+}
+
+/// Generates up to 3 diverse `(created_at_filter, query)` pairs for Freshmen time-filtered search,
+/// tailored to the user's micro-genre tags, mood, and language preference.
+fn build_freshmen_search_queries(
+    profile: &WaveTasteProfile,
+    filter: crate::WaveFilter,
+    session_salt: usize,
+) -> Vec<(&'static str, String)> {
+    const GENERIC_TAGS: &[&str] = &[
+        "music", "all", "audio", "sound", "soundcloud", "new", "song", "track", "mix", "beat",
+        "beats", "type", "free", "prod", "rap", "hiphop", "hip-hop", "hip", "hop", "pop",
+        "electronic", "underground", "2024", "2025", "2026", "2027",
+    ];
+    let mut ranked_tags: Vec<(&str, f32)> = profile
+        .tag_affinity
+        .iter()
+        .filter(|(k, _)| {
+            k.len() >= 3
+                && !GENERIC_TAGS.contains(&k.as_str())
+                && !k.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|(k, &w)| (k.as_str(), w))
+        .collect();
+    ranked_tags.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let prefer_ru = filter.language == crate::WaveLanguage::Russian
+        || (filter.language == crate::WaveLanguage::All && profile.known_ru_artists.len() >= 3);
+    let mut out: Vec<(&'static str, String)> = Vec::with_capacity(3);
+    let push_unique = |list: &mut Vec<(&'static str, String)>, win: &'static str, q: String| {
+        let q = q.trim().to_string();
+        if !q.is_empty() && !list.iter().any(|(_, prev)| prev.eq_ignore_ascii_case(&q)) {
+            list.push((win, q));
+        }
+    };
+
+    // 1. User's top micro-genre tag (rotated across top 5) in `last_month`.
+    if !ranked_tags.is_empty() {
+        let pool = ranked_tags.len().min(5);
+        let idx = session_salt % pool;
+        let tag = ranked_tags[idx].0;
+        let q = match filter.mood.search_hint(filter.language) {
+            Some(hint) if !tag.contains(hint) => format!("{tag} {hint}"),
+            _ => tag.to_string(),
+        };
+        push_unique(&mut out, "last_month", q);
+    }
+
+    // 2. Mood- or scene-specific fresh query in `last_year` (catches 1–9 mo breakout tracks).
+    let mood_terms: &[&str] = match filter.mood {
+        crate::WaveMood::Aggressive => {
+            if prefer_ru {
+                &["рейдж", "supertrap", "hoodtrap", "detroit"]
+            } else {
+                &["rage", "supertrap", "hoodtrap", "dark trap"]
+            }
+        }
+        crate::WaveMood::Energetic => {
+            if prefer_ru {
+                &["hoodtrap", "new jazz", "detroit", "hyperpop"]
+            } else {
+                &["hoodtrap", "new jazz", "hypertrap", "hyperpop"]
+            }
+        }
+        crate::WaveMood::Sad => {
+            if prefer_ru {
+                &["pluggnb", "грустный рэп", "cloud rap", "emo"]
+            } else {
+                &["pluggnb", "emo rap", "sad cloud", "ambient rap"]
+            }
+        }
+        crate::WaveMood::Calm => {
+            if prefer_ru {
+                &["cloud rap", "ambient", "pluggnb", "chill"]
+            } else {
+                &["cloud rap", "ambient", "ethereal", "pluggnb"]
+            }
+        }
+        crate::WaveMood::Happy => &["pluggnb", "melodic trap", "indie pop", "funk"],
+        crate::WaveMood::Any => &["pluggnb", "rage", "hoodtrap", "new jazz"],
+    };
+    let m_term = mood_terms[(session_salt.wrapping_add(1)) % mood_terms.len()];
+    push_unique(&mut out, "last_year", m_term.to_string());
+
+    // 3. Secondary taste tag OR explicit RU underground freshman query in `last_month`.
+    if prefer_ru && out.len() < 3 {
+        let ru_terms = ["фрешмен", "ру рэп", "ру андеграунд", "soundcloud ru"];
+        let ru_q = ru_terms[(session_salt.wrapping_add(2)) % ru_terms.len()];
+        push_unique(&mut out, "last_month", ru_q.to_string());
+    } else if ranked_tags.len() >= 2 && out.len() < 3 {
+        let pool = ranked_tags.len().min(6);
+        let idx = (session_salt + 2) % pool;
+        push_unique(&mut out, "last_year", ranked_tags[idx].0.to_string());
+    }
+
+    out.truncate(3);
+    out
+}
+
+/// Gentle recency adjustment based on `track.created_at` so older viral classics stop crowding out
+/// fresh, relevant releases while still keeping timeless liked tracks unaffected.
+fn wave_track_recency_score(track: &Track, is_liked: bool) -> i32 {
+    let Some(age_days_f) = parse_track_age_days(track) else {
+        return 0;
+    };
+    let age_days = age_days_f as i64;
+    if age_days <= 180 {
+        6
+    } else if age_days <= 540 {
+        4
+    } else if age_days <= 1_095 {
+        1
+    } else if age_days <= 1_825 || is_liked {
+        0
+    } else if age_days <= 2_920 {
+        -4
+    } else {
+        -7
+    }
+}
+
+/// Personalization bonus applied during final mood-pool merging so "My Wave" stays anchored to
+/// each specific user's library, WaveCharacter ("Любимое" / "Смешанное" / "Незнакомое"), and taste.
+fn wave_final_personal_bonus(
+    track: &Track,
+    character: crate::WaveCharacter,
+    is_liked: bool,
+    in_library_artist: bool,
+    in_graph: bool,
+    in_user_artist: bool,
+    profile: &WaveTasteProfile,
+) -> i32 {
+    let mut pts = 0i32;
+    let clusters = track_artist_clusters(track);
+    let max_artist_aff = clusters
+        .iter()
+        .filter_map(|c| profile.artist_affinity.get(c))
+        .copied()
+        .fold(0.0f32, f32::max);
+    let min_artist_aff = clusters
+        .iter()
+        .filter_map(|c| profile.artist_affinity.get(c))
+        .copied()
+        .fold(0.0f32, f32::min);
+    let artist_aff = if min_artist_aff < -0.5 {
+        min_artist_aff
+    } else {
+        max_artist_aff
+    };
+    let mut tag_score = 0.0f32;
+    for tok in extract_track_style_tokens(track) {
+        if let Some(&w) = profile.tag_affinity.get(&tok) {
+            tag_score += w.min(3.5);
+        }
+    }
+    let tag_pts = tag_score.min(12.0).round() as i32;
+
+    match character {
+        crate::WaveCharacter::Favorite => {
+            if is_liked {
+                pts += 52;
+            }
+            if in_library_artist {
+                pts += 34;
+            }
+            if in_graph {
+                pts += 58;
+            }
+            if in_user_artist {
+                pts += 24;
+            }
+            pts += (artist_aff * 3.0).clamp(-16.0, 22.0) as i32;
+            pts += tag_pts;
+        }
+        crate::WaveCharacter::Balanced => {
+            if is_liked {
+                pts += 12;
+            }
+            if in_library_artist {
+                pts += 14;
+            }
+            if in_graph {
+                pts += 68;
+            }
+            if in_user_artist {
+                pts += 36;
+            }
+            pts += (artist_aff * 1.5).clamp(-12.0, 12.0) as i32;
+            pts += tag_pts;
+        }
+        crate::WaveCharacter::Discovery => {
+            if is_liked {
+                pts -= 120;
+            }
+            if in_graph {
+                pts += 48;
+            }
+            if in_user_artist {
+                pts += 24;
+            }
+            if artist_aff > 1.0 {
+                pts -= (artist_aff * 2.5).min(20.0) as i32;
+            }
+            pts += tag_pts / 2;
+        }
+        crate::WaveCharacter::Freshmen => {
+            if in_graph {
+                pts += 18;
+            }
+            pts += tag_pts / 2;
+            pts += freshmen_breakout_score(track, is_liked, in_library_artist, artist_aff) / 2;
+        }
+    }
+    pts
+}
+
+/// Soft quality/trust score: rewards real tracks with healthy engagement, freshness, and verified
+/// uploads; strongly penalizes zero-play spam, overly long mixes, and ancient unliked hits.
+fn wave_track_quality_score(track: &Track, _mood: crate::WaveMood, is_liked: bool) -> i32 {
+    let mut score = wave_track_recency_score(track, is_liked);
     if let Some(plays) = track.playback_count {
         if !is_liked {
             if plays < 500 {
@@ -7071,16 +9566,16 @@ fn wave_track_quality_score(track: &Track, _mood: crate::WaveMood, is_liked: boo
             } else if plays < 2_000 {
                 score -= 10;
             } else if plays >= 200_000 {
-                score += 10;
+                score += 6;
             } else if plays >= 20_000 {
-                score += 7;
+                score += 5;
             } else {
                 score += 3;
             }
         } else if plays >= 200_000 {
-            score += 8;
+            score += 5;
         } else if plays >= 20_000 {
-            score += 6;
+            score += 4;
         }
         if let Some(likes) = track.likes_count
             && plays >= 1_000
@@ -7219,6 +9714,8 @@ fn rank_and_interleave_wave(
         target_len,
         &|_| None,
         &|_| None,
+        &HashMap::new(),
+        0,
     )
 }
 
@@ -7416,6 +9913,370 @@ where
     picked
 }
 
+/// Selects up to `max_seeds` representative, diverse-artist tracks from a playlist.
+fn pick_playlist_rec_seeds(tracks: &[Track], max_seeds: usize) -> Vec<Track> {
+    if tracks.is_empty() || max_seeds == 0 {
+        return Vec::new();
+    }
+    let mut seeds: Vec<Track> = Vec::with_capacity(max_seeds);
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+
+    // Sample evenly across the playlist (preferring newer/tail tracks on tie) with distinct artists.
+    let step = if tracks.len() <= max_seeds {
+        1
+    } else {
+        (tracks.len() - 1) / (max_seeds - 1).max(1)
+    };
+    let mut indices: Vec<usize> = (0..tracks.len()).rev().step_by(step.max(1)).collect();
+    if indices.len() < tracks.len() {
+        for i in (0..tracks.len()).rev() {
+            if !indices.contains(&i) {
+                indices.push(i);
+            }
+        }
+    }
+
+    for pass in 0..2 {
+        for &idx in &indices {
+            if seeds.len() >= max_seeds {
+                break;
+            }
+            let t = &tracks[idx];
+            if t.id == 0 || seen_ids.contains(&t.id) {
+                continue;
+            }
+            let art = canonical_primary_artist(t);
+            if pass == 0 && !art.is_empty() && !seen_artists.insert(art) {
+                continue;
+            }
+            seen_ids.insert(t.id);
+            seeds.push(t.clone());
+        }
+    }
+    seeds
+}
+
+fn average_mood_scores(scores: &[crate::MoodScores]) -> Option<crate::MoodScores> {
+    if scores.is_empty() {
+        return None;
+    }
+    let n = scores.len() as f32;
+    let mut sum = crate::MoodScores::default();
+    for s in scores {
+        sum.sad += s.sad;
+        sum.calm += s.calm;
+        sum.happy += s.happy;
+        sum.energetic += s.energetic;
+        sum.aggressive += s.aggressive;
+    }
+    Some(crate::MoodScores {
+        sad: sum.sad / n,
+        calm: sum.calm / n,
+        happy: sum.happy / n,
+        energetic: sum.energetic / n,
+        aggressive: sum.aggressive / n,
+    })
+}
+
+/// Returns a score bonus/penalty in `-42..=+34` measuring how closely a candidate's
+/// 5-axis CLAP+E5 mood matches the playlist's average mood.
+fn mood_alignment_score(a: crate::MoodScores, b: crate::MoodScores) -> i32 {
+    let dist = ((a.sad - b.sad).abs()
+        + (a.calm - b.calm).abs()
+        + (a.happy - b.happy).abs()
+        + (a.energetic - b.energetic).abs()
+        + (a.aggressive - b.aggressive).abs())
+        / 5.0;
+    // dist ~0.0 => +34, dist ~0.30 => +9, dist >= 0.65 => strong penalty.
+    ((1.0 - dist * 2.4) * 34.0).round().clamp(-42.0, 34.0) as i32
+}
+
+/// Multi-signal hybrid ranker for playlist recommendations:
+/// cross-seed co-occurrence, 2nd-hop graph neighbors, CLAP+E5 playlist vibe centroids,
+/// 5-axis mood alignment, user personal taste centroids, producer/style/genre overlap,
+/// dominant language consistency, duration & LUFS proximity, and strict dedup/diversity.
+#[allow(clippy::too_many_arguments)]
+fn rank_playlist_recommendations<F>(
+    seed_pool: &[Track],
+    existing_playlist: &[Track],
+    hop1_buckets: &[Vec<Track>],
+    hop2_buckets: &[Vec<Track>],
+    banned_ids: &HashSet<u64>,
+    embs: &HashMap<u64, crate::CachedTrackEmbedding>,
+    playlist_modes: &[Vec<f32>],
+    playlist_mood: Option<crate::MoodScores>,
+    user_taste_modes: &[Vec<f32>],
+    playlist_lufs: Option<f32>,
+    loudness_lookup: &F,
+    target: usize,
+) -> Vec<Track>
+where
+    F: Fn(u64) -> Option<f32>,
+{
+    // Aggregate playlist metadata signals.
+    let mut pl_artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut pl_prods: HashSet<String> = HashSet::new();
+    let mut pl_tag_counts: HashMap<String, usize> = HashMap::new();
+    let mut pl_genre_counts: HashMap<String, usize> = HashMap::new();
+    let mut ru_count: usize = 0;
+    let mut durations: Vec<u64> = Vec::new();
+
+    for t in seed_pool {
+        let art = canonical_primary_artist(t);
+        if !art.is_empty() {
+            *pl_artist_counts.entry(art).or_insert(0) += 1;
+        }
+        pl_prods.extend(extract_producer_tokens(t));
+        for tok in extract_track_style_tokens(t) {
+            *pl_tag_counts.entry(tok).or_insert(0) += 1;
+        }
+        let g = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+        if !g.is_empty() {
+            *pl_genre_counts.entry(g).or_insert(0) += 1;
+        }
+        if has_direct_ru_signal(t) {
+            ru_count += 1;
+        }
+        if t.duration > 30_000 {
+            durations.push(t.duration);
+        }
+    }
+
+    let seed_len = seed_pool.len().max(1) as f32;
+    let ru_share = ru_count as f32 / seed_len;
+    let dominant_genre = pl_genre_counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(g, c)| (g, c as f32 / seed_len))
+        .unwrap_or_default();
+    let median_dur = if durations.is_empty() {
+        0
+    } else {
+        durations.sort_unstable();
+        durations[durations.len() / 2]
+    };
+
+    struct PlCand {
+        track: Track,
+        artist_key: String,
+        title_toks: HashSet<String>,
+        hop1_hits: usize,
+        hop2_hits: usize,
+        best_rank: usize,
+        score: i32,
+    }
+
+    let mut by_id: HashMap<u64, PlCand> = HashMap::new();
+    for bucket in hop1_buckets {
+        let mut seen_b = HashSet::new();
+        for (rank, t) in bucket.iter().enumerate() {
+            if t.id == 0 || banned_ids.contains(&t.id) || is_wave_junk_track(t, false) {
+                continue;
+            }
+            if !seen_b.insert(t.id) {
+                continue;
+            }
+            let entry = by_id.entry(t.id).or_insert_with(|| PlCand {
+                artist_key: canonical_primary_artist(t),
+                title_toks: normalized_title_tokens(&t.title),
+                hop1_hits: 0,
+                hop2_hits: 0,
+                best_rank: rank,
+                score: 0,
+                track: t.clone(),
+            });
+            entry.hop1_hits += 1;
+            if rank < entry.best_rank {
+                entry.best_rank = rank;
+            }
+        }
+    }
+    for bucket in hop2_buckets {
+        let mut seen_b = HashSet::new();
+        for (rank, t) in bucket.iter().enumerate() {
+            if t.id == 0 || banned_ids.contains(&t.id) || is_wave_junk_track(t, false) {
+                continue;
+            }
+            if !seen_b.insert(t.id) {
+                continue;
+            }
+            let entry = by_id.entry(t.id).or_insert_with(|| PlCand {
+                artist_key: canonical_primary_artist(t),
+                title_toks: normalized_title_tokens(&t.title),
+                hop1_hits: 0,
+                hop2_hits: 0,
+                best_rank: rank + 10,
+                score: 0,
+                track: t.clone(),
+            });
+            entry.hop2_hits += 1;
+            if rank + 4 < entry.best_rank {
+                entry.best_rank = rank + 4;
+            }
+        }
+    }
+
+    let mut cands: Vec<PlCand> = by_id.into_values().collect();
+    for c in &mut cands {
+        let t = &c.track;
+        let mut s = 0i32;
+
+        // 1) Cross-seed graph affinity & co-occurrence (balanced so vibe leads).
+        if c.hop1_hits > 0 {
+            s += 10 + ((c.hop1_hits.saturating_sub(1)).min(3) as i32) * 14;
+        }
+        if c.hop2_hits > 0 {
+            s += (c.hop2_hits.min(2) as i32) * 8;
+        }
+        if c.best_rank < 5 {
+            s += 5;
+        }
+
+        // 2) CLAP+E5 playlist vibe similarity calibrated to the real CLAP cone (0.70..0.95).
+        if let Some(emb) = embs.get(&t.id).filter(|e| e.qvec.len() >= 256) {
+            if !playlist_modes.is_empty() {
+                let vibe_sim = max_taste_similarity(&emb.qvec, playlist_modes);
+                if vibe_sim >= 0.80 {
+                    s += ((vibe_sim - 0.80) / 0.16 * 56.0).round().clamp(0.0, 56.0) as i32;
+                } else if vibe_sim >= 0.72 {
+                    s += ((vibe_sim - 0.80) / 0.08 * 6.0).round().clamp(-6.0, 0.0) as i32;
+                } else if vibe_sim >= 0.68 {
+                    s -= 24;
+                } else {
+                    s -= 44;
+                }
+            }
+            if let Some(pm) = playlist_mood {
+                s += mood_alignment_score(emb.mood_scores, pm);
+            }
+            if !user_taste_modes.is_empty() {
+                // Keep non-empty playlists faithful to THIS playlist's vibe (tiny tie-breaker only).
+                let max_taste_bonus = if existing_playlist.is_empty() {
+                    18.0
+                } else {
+                    6.0
+                };
+                let taste_sim = max_taste_similarity(&emb.qvec, user_taste_modes);
+                if taste_sim >= 0.80 {
+                    s += ((taste_sim - 0.80) / 0.16 * max_taste_bonus)
+                        .round()
+                        .clamp(0.0, max_taste_bonus) as i32;
+                }
+            }
+        }
+
+        // 3) Producer, genre, style/subgenre tags.
+        if !pl_prods.is_empty() {
+            let prods = extract_producer_tokens(t);
+            let shared_p = prods.intersection(&pl_prods).count() as i32;
+            s += shared_p.min(2) * 16;
+        }
+        let t_genre = t.genre.as_deref().unwrap_or("").trim().to_lowercase();
+        if !dominant_genre.0.is_empty() {
+            if t_genre == dominant_genre.0 {
+                s += if dominant_genre.1 >= 0.45 { 10 } else { 6 };
+            } else if !t_genre.is_empty() && dominant_genre.1 >= 0.55 {
+                s -= 6;
+            }
+        }
+        let mut tag_bonus = 0i32;
+        for tok in extract_track_style_tokens(t) {
+            if let Some(&cnt) = pl_tag_counts.get(&tok) {
+                tag_bonus += if cnt >= 2 { 6 } else { 3 };
+            }
+        }
+        s += tag_bonus.min(20);
+
+        // 4) Dominant playlist language consistency.
+        let t_is_ru = has_direct_ru_signal(t);
+        if ru_share >= 0.65 {
+            s += if t_is_ru { 12 } else { -14 };
+        } else if ru_share <= 0.20 {
+            s += if !t_is_ru { 8 } else { -12 };
+        }
+
+        // 5) Duration & cached LUFS proximity.
+        if median_dur > 30_000 && t.duration > 30_000 {
+            let ratio = t.duration as f32 / median_dur as f32;
+            if (0.65..=1.35).contains(&ratio) {
+                s += 4;
+            }
+        }
+        if let (Some(a), Some(b)) = (playlist_lufs, loudness_lookup(t.id)) {
+            let diff = (a - b).abs();
+            if diff <= 2.5 {
+                s += 5;
+            } else if diff > 6.0 {
+                s -= 7;
+            }
+        }
+
+        // 6) Base quality & subtle freshness preference for artists not overly repeated.
+        s += wave_track_quality_score(t, crate::WaveMood::Any, false);
+        if !c.artist_key.is_empty() {
+            let already = pl_artist_counts.get(&c.artist_key).copied().unwrap_or(0);
+            if already >= 3 {
+                s -= 12;
+            } else if already >= 1 {
+                s -= 3;
+            }
+        }
+
+        c.score = s;
+    }
+
+    cands.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.track.id.cmp(&b.track.id)));
+
+    let mut picked: Vec<Track> = Vec::with_capacity(target);
+    let mut picked_titles: Vec<HashSet<String>> = existing_playlist
+        .iter()
+        .map(|t| normalized_title_tokens(&t.title))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    for pass in 0..2 {
+        for c in &cands {
+            if picked.len() >= target {
+                break;
+            }
+            if picked.iter().any(|p| p.id == c.track.id) {
+                continue;
+            }
+            if !c.title_toks.is_empty()
+                && picked_titles
+                    .iter()
+                    .any(|prev| is_near_duplicate_title(prev, &c.title_toks))
+            {
+                continue;
+            }
+            let art_count = artist_counts.get(&c.artist_key).copied().unwrap_or(0);
+            let max_per_artist = if pass == 0 {
+                let in_pl = pl_artist_counts.get(&c.artist_key).copied().unwrap_or(0);
+                if !c.artist_key.is_empty() && in_pl >= 2 {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                2
+            };
+            if !c.artist_key.is_empty() && art_count >= max_per_artist {
+                continue;
+            }
+            if !c.title_toks.is_empty() {
+                picked_titles.push(c.title_toks.clone());
+            }
+            if !c.artist_key.is_empty() {
+                *artist_counts.entry(c.artist_key.clone()).or_insert(0) += 1;
+            }
+            picked.push(c.track.clone());
+        }
+    }
+    picked
+}
+
 /// Re-applies artist cluster spacing after post-pick CLAP re-sorting so fan reuploads
 /// of the same artist never cluster in the visible wave queue.
 fn wave_track_sig(t: &Track) -> String {
@@ -7426,6 +10287,14 @@ fn wave_track_sig(t: &Track) -> String {
 }
 
 fn enforce_post_sort_artist_spacing(tracks: Vec<Track>, target_len: usize) -> Vec<Track> {
+    enforce_post_sort_artist_spacing_cap(tracks, target_len, 2)
+}
+
+fn enforce_post_sort_artist_spacing_cap(
+    tracks: Vec<Track>,
+    target_len: usize,
+    max_per_artist: usize,
+) -> Vec<Track> {
     if tracks.len() <= 2 {
         return tracks;
     }
@@ -7447,14 +10316,14 @@ fn enforce_post_sort_artist_spacing(tracks: Vec<Track>, target_len: usize) -> Ve
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut seen_sigs: HashSet<&str> = HashSet::new();
 
-    // Pass 1: dedup identical `(artist, title)` reuploads + max 1 per artist in first 8 slots, max 2 overall.
+    // Pass 1: dedup identical `(artist, title)` reuploads + max 1 per artist in first 8 slots, max `max_per_artist` overall.
     for _ in 0..tracks.len() {
         if out_idx.len() >= target_len {
             break;
         }
         let pos = out_idx.len();
         let last_key = out_idx.last().map(|&i| keys[i].as_str());
-        let cap = if pos < 8 { 1 } else { 2 };
+        let cap = if pos < 8 { 1 } else { max_per_artist };
         let pick = (0..tracks.len()).find(|&i| {
             if used[i] {
                 return false;
@@ -7479,17 +10348,22 @@ fn enforce_post_sort_artist_spacing(tracks: Vec<Track>, target_len: usize) -> Ve
         *counts.entry(keys[idx].as_str()).or_insert(0) += 1;
         out_idx.push(idx);
     }
-    // Pass 2: fill remaining slots if strict cap left room (still skipping exact `track_sig` duplicates).
+    // Pass 2: fill remaining slots if strict cap left room (respecting `max_per_artist == 1` when requested).
     for i in 0..tracks.len() {
         if out_idx.len() >= target_len {
             break;
         }
         let sig = sigs[i].as_str();
+        let k = keys[i].as_str();
+        if max_per_artist == 1 && counts.get(k).copied().unwrap_or(0) >= 1 {
+            continue;
+        }
         if !used[i] && (sig.len() <= 2 || !seen_sigs.contains(sig)) {
             used[i] = true;
             if sig.len() > 2 {
                 seen_sigs.insert(sig);
             }
+            *counts.entry(k).or_insert(0) += 1;
             out_idx.push(i);
         }
     }
@@ -7731,6 +10605,8 @@ fn rank_and_interleave_wave_with_profile<F, L>(
     target_len: usize,
     loudness_lookup: &F,
     lyrics_lookup: &L,
+    growth_snapshots: &HashMap<u64, crate::TrackGrowthSnapshot>,
+    growth_now_ts: i64,
 ) -> Vec<Track>
 where
     F: Fn(u64) -> Option<f32>,
@@ -7777,8 +10653,27 @@ where
                 continue;
             }
             let liked = likes.contains(&t.id);
-            if filter.character == crate::WaveCharacter::Discovery && liked {
+            if matches!(
+                filter.character,
+                crate::WaveCharacter::Discovery | crate::WaveCharacter::Freshmen
+            ) && liked
+            {
                 continue;
+            }
+            if filter.character == crate::WaveCharacter::Freshmen
+                && !is_freshmen_candidate_allowed(t, liked)
+            {
+                continue;
+            }
+            if filter.character == crate::WaveCharacter::Freshmen {
+                let eff_aff = track_artist_clusters(t)
+                    .iter()
+                    .filter_map(|c| profile.artist_affinity.get(c))
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                if eff_aff > 1.2 {
+                    continue;
+                }
             }
             if is_wave_junk_track(t, liked) {
                 continue;
@@ -7869,10 +10764,8 @@ where
                         score -= 6;
                     }
                 }
-                crate::WaveMood::Sad => {
-                    if lufs < -13.0 {
-                        score += 4;
-                    }
+                crate::WaveMood::Sad if lufs < -13.0 => {
+                    score += 4;
                 }
                 _ => {}
             }
@@ -7895,9 +10788,6 @@ where
             }
         }
         score += cand.bucket_weight;
-
-        // Quality / engagement / anti-fan-edit score.
-        score += wave_track_quality_score(t, filter.mood, liked);
 
         // User taste profile: genre/tag affinity + artist affinity shaped by WaveCharacter.
         let mut tag_score = 0.0f32;
@@ -7926,18 +10816,34 @@ where
             max_artist_aff
         };
 
+        // Quality / engagement / anti-fan-edit score (Freshmen uses breakout/velocity + observed growth delta).
+        if filter.character == crate::WaveCharacter::Freshmen {
+            let known_artist = eff_aff > 1.2;
+            score += freshmen_breakout_score_with_growth(
+                t,
+                liked,
+                known_artist,
+                eff_aff,
+                growth_snapshots.get(&t.id),
+                growth_now_ts,
+            );
+        } else {
+            score += wave_track_quality_score(t, filter.mood, liked);
+        }
+
         match filter.character {
             crate::WaveCharacter::Favorite => {
-                // When a specific mood is selected, don't let the Favorite bonus swamp mood matching!
+                // Keep Favorite strongly prioritized even when a mood filter is active,
+                // so "Любимое · Грустное" plays the user's own tracks/artists instead of strangers.
                 let fav_boost = if filter.mood == crate::WaveMood::Any {
-                    26
+                    30
                 } else {
-                    6
+                    22
                 };
                 if liked {
                     score += fav_boost;
                 }
-                score += (eff_aff * 2.0).clamp(-12.0, 12.0) as i32;
+                score += (eff_aff * 2.5).clamp(-12.0, 18.0) as i32;
             }
             crate::WaveCharacter::Balanced => {
                 if liked {
@@ -7955,6 +10861,13 @@ where
                 } else if cand.non_lib_hits >= 2 {
                     // Unknown artist endorsed by multiple seeds = prime discovery!
                     score += 10;
+                }
+            }
+            crate::WaveCharacter::Freshmen => {
+                // Freshmen scoring is already applied above via `freshmen_breakout_score`;
+                // reward multi-seed co-occurrence gently when an unknown artist is endorsed by >= 2 seeds.
+                if cand.non_lib_hits >= 2 && eff_aff <= 1.0 {
+                    score += 6;
                 }
             }
         }
@@ -8015,11 +10928,16 @@ where
                     used[idx] = true;
                     continue;
                 }
+                let max_per_artist = if filter.character == crate::WaveCharacter::Freshmen {
+                    1
+                } else {
+                    2
+                };
                 let total_matches = picked_clusters
                     .iter()
                     .filter(|prev| clusters_overlap(prev, &cand.clusters))
                     .count();
-                if total_matches >= 2 {
+                if total_matches >= max_per_artist {
                     used[idx] = true;
                     continue;
                 }

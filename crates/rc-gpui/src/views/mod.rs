@@ -1972,6 +1972,7 @@ pub fn glass_capsule(pal: &GpuiPalette, radius: f32) -> gpui::Div {
 }
 
 /// Animated gliding Liquid Glass pill bar using critically-damped spring physics (`k=320, damp=35.8`).
+#[allow(clippy::too_many_arguments)]
 pub fn sliding_pill_bar<F>(
     app: &mut NimbusGpuiApp,
     key: &'static str,
@@ -2248,6 +2249,7 @@ pub fn text_box_display_with_state(
 }
 
 /// Borderless track tile with hover play overlay, active indicator, quick-like heart & Mood Lens trigger.
+#[allow(clippy::too_many_arguments)]
 pub fn borderless_track_tile(
     app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
@@ -2653,6 +2655,7 @@ pub fn borderless_track_tile(
 }
 
 /// Borderless playlist / mix tile with hover Mood Lens & crisp typography.
+#[allow(clippy::too_many_arguments)]
 pub fn borderless_playlist_tile(
     app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
@@ -2676,6 +2679,7 @@ pub fn borderless_playlist_tile(
 }
 
 /// Zero-extra-clone variant when the caller already owns an `Arc<Playlist>`.
+#[allow(clippy::too_many_arguments)]
 pub fn borderless_playlist_tile_arc(
     app: &mut NimbusGpuiApp,
     id_prefix: &'static str,
@@ -2890,6 +2894,7 @@ pub fn borderless_playlist_tile_arc(
 }
 
 /// Single-canvas SoundCloud waveform with mirrored reflection & click-to-seek (zero per-bar DOM overhead).
+#[allow(clippy::too_many_arguments)]
 pub fn interactive_waveform<F>(
     id: (&'static str, usize),
     track_id: u64,

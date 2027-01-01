@@ -37,7 +37,7 @@ impl FontPreset {
             Self::Inter => "Inter (SoundCloud)",
             Self::Manrope => "Manrope",
             Self::Onest => "Onest",
-            Self::CustomTtf => "Свой TTF",
+            Self::CustomTtf => crate::i18n::loc("Custom TTF", "Свой TTF"),
             Self::SegoeUi => "Segoe UI",
             Self::Bahnschrift => "Bahnschrift",
             Self::Calibri => "Calibri",
@@ -80,8 +80,8 @@ impl DwmBackdrop {
         match self {
             Self::Acrylic => "Acrylic",
             Self::Mica => "Mica",
-            Self::Transparent => "Стекло",
-            Self::Solid => "Плотный",
+            Self::Transparent => crate::i18n::loc("Glass", "Стекло"),
+            Self::Solid => crate::i18n::loc("Solid", "Плотный"),
         }
     }
 }
@@ -97,9 +97,9 @@ pub enum CardDensity {
 impl CardDensity {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Grid => "Плитка",
-            Self::WideWave => "Волны",
-            Self::CompactRows => "Список",
+            Self::Grid => crate::i18n::loc("Grid", "Плитка"),
+            Self::WideWave => crate::i18n::loc("Waves", "Волны"),
+            Self::CompactRows => crate::i18n::loc("List", "Список"),
         }
     }
 }
@@ -117,9 +117,9 @@ impl WaveStyle {
     pub fn title(self) -> &'static str {
         match self {
             Self::ClassicBars => "SoundCloud",
-            Self::MirroredBars => "Зеркальная",
-            Self::NeonCurve => "Линия",
-            Self::LiveFftSpectrum => "FFT Спектр",
+            Self::MirroredBars => crate::i18n::loc("Mirrored", "Зеркальная"),
+            Self::NeonCurve => crate::i18n::loc("Line", "Линия"),
+            Self::LiveFftSpectrum => crate::i18n::loc("FFT Spectrum", "FFT Спектр"),
         }
     }
 }
@@ -137,11 +137,11 @@ pub enum DockPos {
 impl DockPos {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Left => "Слева",
-            Self::IconsOnlyLeft => "Иконки",
-            Self::Right => "Справа",
-            Self::Top => "Сверху",
-            Self::Bottom => "Снизу",
+            Self::Left => crate::i18n::loc("Left", "Слева"),
+            Self::IconsOnlyLeft => crate::i18n::loc("Icons", "Иконки"),
+            Self::Right => crate::i18n::loc("Right", "Справа"),
+            Self::Top => crate::i18n::loc("Top", "Сверху"),
+            Self::Bottom => crate::i18n::loc("Bottom", "Снизу"),
         }
     }
 }
@@ -158,10 +158,10 @@ pub enum PlayerStyle {
 impl PlayerStyle {
     pub fn title(self) -> &'static str {
         match self {
-            Self::FloatingIsland => "Остров",
-            Self::FullBottomBar => "Полоса",
-            Self::CornerCapsule => "Капсула",
-            Self::TopBar => "Сверху",
+            Self::FloatingIsland => crate::i18n::loc("Island", "Остров"),
+            Self::FullBottomBar => crate::i18n::loc("Bar", "Полоса"),
+            Self::CornerCapsule => crate::i18n::loc("Capsule", "Капсула"),
+            Self::TopBar => crate::i18n::loc("Top", "Сверху"),
         }
     }
 }
@@ -177,10 +177,10 @@ pub enum HomeSection {
 impl HomeSection {
     pub fn title(self) -> &'static str {
         match self {
-            Self::ShelvesAndCharts => "Подборки и тренды",
-            Self::StreamPreview => "Свежее из подписок",
-            Self::LikesQuickRow => "Недавние лайки",
-            Self::OfflineReady => "Оффлайн на ПК",
+            Self::ShelvesAndCharts => crate::i18n::loc("Mixes & charts", "Подборки и тренды"),
+            Self::StreamPreview => crate::i18n::loc("New from following", "Свежее из подписок"),
+            Self::LikesQuickRow => crate::i18n::loc("Recent likes", "Недавние лайки"),
+            Self::OfflineReady => crate::i18n::loc("Offline on PC", "Оффлайн на ПК"),
         }
     }
 }
@@ -751,7 +751,10 @@ impl CustomStudioConfig {
     /// Returns a sanitized JSON string suitable for server upload (never includes local paths).
     pub fn to_portable_json(&self) -> Result<String> {
         let portable = self.to_portable();
-        serde_json::to_string(&portable).context("Не удалось сериализовать тему")
+        serde_json::to_string(&portable).context(crate::i18n::loc(
+            "Failed to serialize theme",
+            "Не удалось сериализовать тему",
+        ))
     }
 
     pub fn export_share_code(&self) -> Result<String> {
@@ -768,7 +771,8 @@ impl CustomStudioConfig {
         let trimmed = raw.trim();
         anyhow::ensure!(
             trimmed.len() <= MAX_THEME_BYTES * 2,
-            "Код темы слишком большой"
+            "{}",
+            crate::i18n::loc("Theme code is too large", "Код темы слишком большой")
         );
         let b64_opt = trimmed
             .strip_prefix("NMBT1:")
@@ -777,28 +781,56 @@ impl CustomStudioConfig {
             let b64_clean = b64.trim();
             anyhow::ensure!(
                 b64_clean.len() <= MAX_THEME_BYTES,
-                "Код темы превышает допустимый размер"
+                "{}",
+                crate::i18n::loc(
+                    "Theme code exceeds maximum size",
+                    "Код темы превышает допустимый размер",
+                )
             );
             let compressed = URL_SAFE_NO_PAD
                 .decode(b64_clean)
-                .context("Некорректный формат кода темы")?;
+                .context(crate::i18n::loc(
+                    "Invalid theme code format",
+                    "Некорректный формат кода темы",
+                ))?;
             let dec = ZlibDecoder::new(&compressed[..]);
             let mut json = Vec::new();
             dec.take((MAX_THEME_BYTES + 1) as u64)
                 .read_to_end(&mut json)
-                .context("Не удалось распаковать код темы")?;
+                .context(crate::i18n::loc(
+                    "Failed to unpack theme code",
+                    "Не удалось распаковать код темы",
+                ))?;
             anyhow::ensure!(
                 json.len() <= MAX_THEME_BYTES,
-                "Распакованная тема превышает допустимый размер"
+                "{}",
+                crate::i18n::loc(
+                    "Unpacked theme exceeds maximum size",
+                    "Распакованная тема превышает допустимый размер",
+                )
             );
-            serde_json::from_slice(&json).context("Повреждённая структура темы")?
+            serde_json::from_slice(&json).context(crate::i18n::loc(
+                "Corrupted theme structure",
+                "Повреждённая структура темы",
+            ))?
         } else {
             anyhow::ensure!(
                 trimmed.len() <= MAX_THEME_BYTES,
-                "JSON темы превышает допустимый размер"
+                "{}",
+                crate::i18n::loc(
+                    "Theme JSON exceeds maximum size",
+                    "JSON темы превышает допустимый размер",
+                )
             );
-            serde_json::from_str(trimmed)
-                .map_err(|e| anyhow!("Ожидался код THM-..., NMBT1:... или JSON темы ({e})"))?
+            serde_json::from_str(trimmed).map_err(|e| {
+                anyhow!(
+                    "{} ({e})",
+                    crate::i18n::loc(
+                        "Expected THM-..., NMBT1:... code or theme JSON",
+                        "Ожидался код THM-..., NMBT1:... или JSON темы",
+                    )
+                )
+            })?
         };
         // Strip external filesystem / UNC / URL paths from untrusted imported themes.
         cfg.custom_wallpaper = None;
@@ -860,6 +892,144 @@ impl Default for UiThemeState {
     }
 }
 
+/// Сетка 4×4 усреднённых цветов обложки для плавного фонового градиента
+/// в духе Apple Music: каждый угол, засвет и тень остаются на своих реальных местах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverGrid {
+    pub cells: [[u8; 3]; 16],
+}
+
+impl CoverGrid {
+    pub fn solid(rgb: [u8; 3]) -> Self {
+        Self { cells: [rgb; 16] }
+    }
+
+    pub fn neutral(luma: u8) -> Self {
+        Self::solid([luma, luma, luma])
+    }
+
+    /// Проверяет, что все 16 ячеек практически ахроматические (Ч/Б / белая / серая обложка).
+    pub fn is_monochrome(&self) -> bool {
+        self.cells.iter().all(|c| {
+            c[0].max(c[1]).max(c[2])
+                .saturating_sub(c[0].min(c[1]).min(c[2]))
+                <= 6
+        })
+    }
+
+    /// Возвращает копию сетки в оттенках серого (сохраняя реальную композицию света и теней Ч/Б обложки).
+    pub fn to_grayscale(self) -> Self {
+        let mut cells = [[0u8; 3]; 16];
+        for (i, c) in self.cells.iter().enumerate() {
+            let y = (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            cells[i] = [y, y, y];
+        }
+        Self { cells }
+    }
+}
+
+/// Строит сетку 4×4 (16 ячеек row-major) из произвольного RGBA-буфера миниатюры обложки.
+pub fn extract_cover_grid(rgba: &[u8], width: u32, height: u32) -> Option<CoverGrid> {
+    let w = width as usize;
+    let h = height as usize;
+    let needed = w.checked_mul(h).and_then(|n| n.checked_mul(4))?;
+    if w == 0 || h == 0 || rgba.len() < needed {
+        return None;
+    }
+    let mut cells = [[24u8, 24u8, 28u8]; 16];
+    for gy in 0..4usize {
+        let y0 = gy * h / 4;
+        let y1 = ((gy + 1) * h / 4).max(y0 + 1).min(h);
+        for gx in 0..4usize {
+            let x0 = gx * w / 4;
+            let x1 = ((gx + 1) * w / 4).max(x0 + 1).min(w);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut cnt = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = (y * w + x) * 4;
+                    let a = rgba[off + 3] as u64;
+                    if a < 16 {
+                        continue;
+                    }
+                    sr += rgba[off] as u64 * a;
+                    sg += rgba[off + 1] as u64 * a;
+                    sb += rgba[off + 2] as u64 * a;
+                    cnt += a;
+                }
+            }
+            if let Some(q) = sr.checked_div(cnt) {
+                cells[gy * 4 + gx] = [
+                    q.min(255) as u8,
+                    (sg / cnt).min(255) as u8,
+                    (sb / cnt).min(255) as u8,
+                ];
+            }
+        }
+    }
+    Some(CoverGrid { cells })
+}
+
+/// Трёхцветная палитра обложки трека (основной + вторичный + третий/подсветка)
+/// для плавных градиентов фона и лава-лампы. Для настоящих Ч/Б обложек все три цвета
+/// строго нейтральные (`R == G == B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverPalette {
+    pub primary: [u8; 3],
+    pub secondary: [u8; 3],
+    pub tertiary: [u8; 3],
+}
+
+impl CoverPalette {
+    #[inline]
+    pub fn neutral_dark() -> Self {
+        Self {
+            primary: [96, 96, 96],
+            secondary: [84, 84, 84],
+            tertiary: [112, 112, 112],
+        }
+    }
+
+    #[inline]
+    pub fn neutral_light() -> Self {
+        Self {
+            primary: [128, 128, 128],
+            secondary: [118, 118, 118],
+            tertiary: [142, 142, 142],
+        }
+    }
+
+    #[inline]
+    pub fn neutral_for(cls: CoverColorClass) -> Self {
+        match cls {
+            CoverColorClass::MonochromeLight => Self::neutral_light(),
+            CoverColorClass::MonochromeDark => Self::neutral_dark(),
+            CoverColorClass::Chromatic(rgb) => derive_analogous_palette(rgb),
+        }
+    }
+
+    /// Проверяет, что палитра содержит более одного заметно отличающегося оттенка.
+    #[inline]
+    pub fn is_neutral(&self) -> bool {
+        let is_gray = |c: [u8; 3]| c[0].max(c[1]).max(c[2]).saturating_sub(c[0].min(c[1]).min(c[2])) <= 2;
+        is_gray(self.primary) && is_gray(self.secondary) && is_gray(self.tertiary)
+    }
+
+    #[inline]
+    pub fn backdrop_colors(self, is_light_theme: bool) -> [[u8; 3]; 3] {
+        if self.is_neutral() {
+            let v = if is_light_theme { [144, 144, 144] } else { [104, 104, 104] };
+            [v, v, v]
+        } else {
+            [self.primary, self.secondary, self.tertiary]
+        }
+    }
+}
+
 /// Классификация цветовой палитры загруженной обложки трека.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverColorClass {
@@ -908,24 +1078,121 @@ impl CoverColorClass {
     }
 }
 
-/// Классифицирует загруженную обложку трека по **доле насыщенных пикселей** (устойчиво к
-/// одному маленькому яркому пятну вроде красного каблука, логотипа или оттенка кожи).
-///
-/// Возвращает:
-/// - `None`, если изображение пустое / полностью прозрачное;
-/// - `Some(CoverColorClass::MonochromeLight)` для белых / светло-серых обложек;
-/// - `Some(CoverColorClass::MonochromeDark)` для тёмных Ч/Б / серых обложек;
-/// - `Some(CoverColorClass::Chromatic([r, g, b]))` для цветных обложек.
-pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
+fn rgb_to_hsl_f32(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let l = 0.5 * (max_c + min_c);
+    if delta <= 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        delta / (2.0 - max_c - min_c).max(1e-5)
+    } else {
+        delta / (max_c + min_c).max(1e-5)
+    };
+    let h = if (max_c - r).abs() < 1e-5 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max_c - g).abs() < 1e-5 {
+        (((b - r) / delta) + 2.0) / 6.0
+    } else {
+        (((r - g) / delta) + 4.0) / 6.0
+    };
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb_u8(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let h = h.rem_euclid(1.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h * 6.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn lift_cover_rgb(mut r: f32, mut g: f32, mut b: f32, target_lum: f32, max_boost: f32) -> [u8; 3] {
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if lum < target_lum {
+        let boost = ((target_lum + 8.0) / lum.max(24.0)).min(max_boost);
+        r = (r * boost).min(255.0);
+        g = (g * boost).min(255.0);
+        b = (b * boost).min(255.0);
+    }
+    [
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Строит мягкую 3-цветную аналогичную палитру из одного оттенка (для однотонных
+/// и атмосферных обложек, чтобы градиент фона оставался живым и объёмным).
+pub fn derive_analogous_palette(primary: [u8; 3]) -> CoverPalette {
+    let (h, s, l) = rgb_to_hsl_f32(primary);
+    if s < 0.06 {
+        return if l >= 0.56 {
+            CoverPalette::neutral_light()
+        } else {
+            CoverPalette::neutral_dark()
+        };
+    }
+    // Для приглушённых атмосферных обложек (как холодный серо-бирюзовый) делаем сдвиг чуть шире
+    // и держим насыщенность благородной, чтобы получалась кинематографичная глубина.
+    let spread = if s < 0.30 { 0.065 } else { 0.052 };
+    let sec_s = (s * 0.92).clamp(0.12, 0.72);
+    let ter_s = (s * 0.86).clamp(0.10, 0.68);
+    let secondary = hsl_to_rgb_u8(h - spread, sec_s, (l * 0.90).clamp(0.28, 0.58));
+    let tertiary = hsl_to_rgb_u8(h + spread * 1.15, ter_s, (l * 1.06).clamp(0.36, 0.66));
+    CoverPalette {
+        primary,
+        secondary,
+        tertiary,
+    }
+}
+
+/// Классифицирует обложку и одновременно извлекает до 3 заметно разных цветов для
+/// плавного градиента фона и лава-лампы.
+/// - Устойчив к маленькому яркому пятну на Ч/Б или белой обложке (оставляет их нейтральными).
+/// - Распознаёт атмосферные низконасыщенные обложки (холодный серо-синий, приглушённый бирюзовый,
+///   тёмно-болотный туман), которые старый алгоритм сбрасывал в мёртвый серый.
+pub fn analyze_cover_colors(rgba: &[u8]) -> Option<(CoverColorClass, CoverPalette)> {
     if rgba.len() < 16 {
         return None;
     }
     let mut buckets = [(0u64, 0u64, 0u64, 0u64); 12];
     let mut bucket_counts = [0usize; 12];
+    // Второй проход в том же цикле: все пиксели с ощутимым оттенком (RGB spread >= 8/255),
+    // включая тёмные атмосферные тени, которые раньше отбрасывались порогом max_c > 0.15.
+    let mut atm_buckets = [(0u64, 0u64, 0u64, 0u64); 12];
+    let mut atm_counts = [0usize; 12];
+
     let step = (rgba.len() / 4 / 1024).max(1) * 4;
     let mut total_sampled: usize = 0;
     let mut chromatic_count: usize = 0;
     let mut vivid_count: usize = 0;
+    let mut atm_count: usize = 0;
     let mut lum_sum: f32 = 0.0;
 
     let mut i = 0;
@@ -944,12 +1211,8 @@ pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
         let sat = if max_c > 0.01 { delta / max_c } else { 0.0 };
         lum_sum += 0.299 * r + 0.587 * g + 0.114 * b;
 
-        if sat > 0.35 && max_c > 0.18 && max_c < 0.96 {
-            vivid_count += 1;
-        }
-        if sat > 0.22 && max_c > 0.15 && max_c < 0.97 {
-            chromatic_count += 1;
-            let hue = if delta < 0.0001 {
+        let compute_hue = || {
+            if delta < 0.0001 {
                 0.0
             } else if (max_c - r).abs() < 0.001 {
                 60.0 * (((g - b) / delta).rem_euclid(6.0))
@@ -957,14 +1220,35 @@ pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
                 60.0 * (((b - r) / delta) + 2.0)
             } else {
                 60.0 * (((r - g) / delta) + 4.0)
-            };
-            let idx = ((hue / 30.0).floor() as usize).min(11);
-            let w = ((sat * sat * max_c) * 100.0) as u64 + 1;
+            }
+        };
+
+        if sat > 0.35 && max_c > 0.18 && max_c < 0.96 {
+            vivid_count += 1;
+        }
+        if sat > 0.22 && max_c > 0.15 && max_c < 0.97 {
+            chromatic_count += 1;
+            let idx = ((compute_hue() / 30.0).floor() as usize).min(11);
+            // Честный вес по площади: НЕ возводим sat в квадрат, чтобы маленький яркий ковёр
+            // или логотип не перебивали 75% основного тёплого/бежевого/синего фона обложки.
+            let w = ((sat * 0.65 + 0.35) * (0.45 + max_c * 0.55) * 100.0) as u64 + 1;
             buckets[idx].0 += w;
             buckets[idx].1 += (rgba[i] as u64) * w;
             buckets[idx].2 += (rgba[i + 1] as u64) * w;
             buckets[idx].3 += (rgba[i + 2] as u64) * w;
             bucket_counts[idx] += 1;
+        }
+        // Атмосферный проход: отлавливает тонкие оттенки теней/стен (delta >= ~8/255),
+        // при этом полностью игнорирует чисто-серый шум (delta <= 2..7/255).
+        if delta >= 0.028 && (0.07..=0.96).contains(&max_c) {
+            atm_count += 1;
+            let idx = ((compute_hue() / 30.0).floor() as usize).min(11);
+            let w = ((delta * (0.35 + max_c)) * 220.0) as u64 + 1;
+            atm_buckets[idx].0 += w;
+            atm_buckets[idx].1 += (rgba[i] as u64) * w;
+            atm_buckets[idx].2 += (rgba[i + 1] as u64) * w;
+            atm_buckets[idx].3 += (rgba[i + 2] as u64) * w;
+            atm_counts[idx] += 1;
         }
         i += step;
     }
@@ -979,53 +1263,210 @@ pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
         CoverColorClass::MonochromeDark
     };
 
+    let bucket_dist = |a: usize, b: usize| -> usize {
+        let d = a.abs_diff(b);
+        d.min(12 - d)
+    };
+    let build_multi_palette = |primary_idx: usize,
+                               primary_rgb: [u8; 3],
+                               src_b: &[(u64, u64, u64, u64); 12],
+                               src_c: &[usize; 12],
+                               primary_w: u64,
+                               min_ratio: f32,
+                               target_lum: f32,
+                               max_boost: f32|
+     -> CoverPalette {
+        let min_count = (total_sampled as f32 * min_ratio).ceil() as usize;
+        let min_w = (primary_w as f32 * 0.16) as u64;
+        let mut sec_pick: Option<(usize, [u8; 3])> = None;
+        let mut best_sec_w = 0u64;
+        for idx in 0..12 {
+            if bucket_dist(idx, primary_idx) < 2 {
+                continue;
+            }
+            if src_c[idx] < min_count.max(3) || src_b[idx].0 < min_w {
+                continue;
+            }
+            if src_b[idx].0 > best_sec_w {
+                let bw = src_b[idx].0 as f32;
+                let rgb = lift_cover_rgb(
+                    src_b[idx].1 as f32 / bw,
+                    src_b[idx].2 as f32 / bw,
+                    src_b[idx].3 as f32 / bw,
+                    target_lum,
+                    max_boost,
+                );
+                let (_, hs, _) = rgb_to_hsl_f32(rgb);
+                if hs >= 0.10 {
+                    best_sec_w = src_b[idx].0;
+                    sec_pick = Some((idx, rgb));
+                }
+            }
+        }
+        let Some((sec_idx, secondary)) = sec_pick else {
+            return derive_analogous_palette(primary_rgb);
+        };
+        let mut ter_pick: Option<[u8; 3]> = None;
+        let mut best_ter_w = 0u64;
+        for idx in 0..12 {
+            if bucket_dist(idx, primary_idx) < 2 || bucket_dist(idx, sec_idx) < 2 {
+                continue;
+            }
+            if src_c[idx] < min_count.max(3) || src_b[idx].0 < (primary_w as f32 * 0.12) as u64 {
+                continue;
+            }
+            if src_b[idx].0 > best_ter_w {
+                let bw = src_b[idx].0 as f32;
+                let rgb = lift_cover_rgb(
+                    src_b[idx].1 as f32 / bw,
+                    src_b[idx].2 as f32 / bw,
+                    src_b[idx].3 as f32 / bw,
+                    target_lum + 8.0,
+                    max_boost,
+                );
+                let (_, hs, _) = rgb_to_hsl_f32(rgb);
+                if hs >= 0.10 {
+                    best_ter_w = src_b[idx].0;
+                    ter_pick = Some(rgb);
+                }
+            }
+        }
+        let tertiary = ter_pick.unwrap_or_else(|| {
+            // 2-цветная обложка: мягкий световой мост между primary и secondary
+            let (h1, s1, l1) = rgb_to_hsl_f32(primary_rgb);
+            let (h2, s2, l2) = rgb_to_hsl_f32(secondary);
+            let mut dh = h2 - h1;
+            if dh > 0.5 {
+                dh -= 1.0;
+            } else if dh < -0.5 {
+                dh += 1.0;
+            }
+            hsl_to_rgb_u8(
+                h1 + dh * 0.5,
+                ((s1 + s2) * 0.48).clamp(0.14, 0.72),
+                ((l1 + l2) * 0.5 + 0.06).clamp(0.38, 0.68),
+            )
+        });
+        CoverPalette {
+            primary: primary_rgb,
+            secondary,
+            tertiary,
+        }
+    };
+
     let chromatic_ratio = chromatic_count as f32 / total_sampled as f32;
     let vivid_ratio = vivid_count as f32 / total_sampled as f32;
-    // Reject mostly white/black/grey covers where only a small patch (heel, logo, skin/beige) has color.
-    if chromatic_ratio < 0.13 || (vivid_ratio < 0.04 && chromatic_ratio < 0.24) {
-        return Some(mono);
+
+    // Проход 1: классические цветные обложки.
+    if chromatic_ratio >= 0.13
+        && (vivid_ratio >= 0.04 || chromatic_ratio >= 0.24)
+        && let Some((best_idx, best)) = buckets.iter().enumerate().max_by_key(|(_, b)| b.0)
+        && best.0 > 0
+        && (bucket_counts[best_idx] as f32 / total_sampled as f32) >= 0.06
+    {
+        let bw = best.0 as f32;
+        let raw_rgb = [
+            (best.1 as f32 / bw).round().clamp(0.0, 255.0) as u8,
+            (best.2 as f32 / bw).round().clamp(0.0, 255.0) as u8,
+            (best.3 as f32 / bw).round().clamp(0.0, 255.0) as u8,
+        ];
+        let (_, hsl_s, _) = rgb_to_hsl_f32(raw_rgb);
+        if hsl_s >= 0.22 {
+            let primary = lift_cover_rgb(
+                raw_rgb[0] as f32,
+                raw_rgb[1] as f32,
+                raw_rgb[2] as f32,
+                112.0,
+                2.05,
+            );
+            let pal = build_multi_palette(
+                best_idx,
+                primary,
+                &buckets,
+                &bucket_counts,
+                best.0,
+                0.035,
+                108.0,
+                2.05,
+            );
+            return Some((CoverColorClass::Chromatic(primary), pal));
+        }
     }
 
-    let Some((best_idx, best)) = buckets.iter().enumerate().max_by_key(|(_, b)| b.0) else {
-        return Some(mono);
-    };
-    if best.0 == 0 {
-        return Some(mono);
+    // Проход 2: атмосферные / кинематографичные низконасыщенные обложки (например, холодный
+    // серо-бирюзовый / сине-сланцевый полумрак), где цвет покрывает значительную часть кадра.
+    let atm_ratio = atm_count as f32 / total_sampled as f32;
+    if atm_ratio >= 0.28 {
+        // Ищем сильнейший соседний кластер (±1 бакет, чтобы пограничный сине-голубой/бирюзовый не дробился).
+        let mut best_cluster_idx = 0usize;
+        let mut best_cluster_count = 0usize;
+        let mut best_cluster_w = 0u64;
+        for idx in 0..12 {
+            let prev = (idx + 11) % 12;
+            let next = (idx + 1) % 12;
+            let c_sum = atm_counts[prev] + atm_counts[idx] + atm_counts[next];
+            let w_sum = atm_buckets[prev].0 + atm_buckets[idx].0 + atm_buckets[next].0;
+            if c_sum > best_cluster_count || (c_sum == best_cluster_count && w_sum > best_cluster_w)
+            {
+                best_cluster_count = c_sum;
+                best_cluster_w = w_sum;
+                best_cluster_idx = idx;
+            }
+        }
+        let cluster_ratio = best_cluster_count as f32 / total_sampled as f32;
+        if cluster_ratio >= 0.22 && best_cluster_w > 0 {
+            let prev = (best_cluster_idx + 11) % 12;
+            let next = (best_cluster_idx + 1) % 12;
+            let mut sum_w = 0u64;
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            for k in [prev, best_cluster_idx, next] {
+                sum_w += atm_buckets[k].0;
+                sum_r += atm_buckets[k].1;
+                sum_g += atm_buckets[k].2;
+                sum_b += atm_buckets[k].3;
+            }
+            if sum_w > 0 {
+                let sw = sum_w as f32;
+                let avg_r = sum_r as f32 / sw;
+                let avg_g = sum_g as f32 / sw;
+                let avg_b = sum_b as f32 / sw;
+                let avg_rgb = [
+                    avg_r.round().clamp(0.0, 255.0) as u8,
+                    avg_g.round().clamp(0.0, 255.0) as u8,
+                    avg_b.round().clamp(0.0, 255.0) as u8,
+                ];
+                let (h, s, _) = rgb_to_hsl_f32(avg_rgb);
+                if s >= 0.08 {
+                    // Мягко раскрываем оттенок до благородного сланцево-дымчатого тона (не неон и не серый).
+                    let refined_s = (s * 1.45).clamp(0.18, 0.42);
+                    let refined_l = 0.44;
+                    let primary = hsl_to_rgb_u8(h, refined_s, refined_l);
+                    let pal = build_multi_palette(
+                        best_cluster_idx,
+                        primary,
+                        &atm_buckets,
+                        &atm_counts,
+                        atm_buckets[best_cluster_idx].0.max(1),
+                        0.06,
+                        106.0,
+                        2.0,
+                    );
+                    return Some((CoverColorClass::Chromatic(primary), pal));
+                }
+            }
+        }
     }
-    let best_ratio = bucket_counts[best_idx] as f32 / total_sampled as f32;
-    if best_ratio < 0.06 {
-        return Some(mono);
-    }
-    let mut r = (best.1 / best.0) as f32;
-    let mut g = (best.2 / best.0) as f32;
-    let mut b = (best.3 / best.0) as f32;
 
-    // Double-check resulting HSL saturation so dull brown/grey averages never masquerade as chromatic.
-    let (rn, gn, bn) = (r / 255.0, g / 255.0, b / 255.0);
-    let max_c = rn.max(gn).max(bn);
-    let min_c = rn.min(gn).min(bn);
-    let delta = max_c - min_c;
-    let l = 0.5 * (max_c + min_c);
-    let hsl_s = if delta <= 1e-5 {
-        0.0
-    } else if l > 0.5 {
-        delta / (2.0 - max_c - min_c).max(1e-5)
-    } else {
-        delta / (max_c + min_c).max(1e-5)
-    };
-    if hsl_s < 0.22 {
-        return Some(mono);
-    }
+    let neutral_pal = CoverPalette::neutral_for(mono);
+    Some((mono, neutral_pal))
+}
 
-    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if lum < 110.0 {
-        let boost = (120.0 / lum.max(25.0)).min(2.1);
-        r = (r * boost).min(255.0);
-        g = (g * boost).min(255.0);
-        b = (b * boost).min(255.0);
-    }
-
-    Some(CoverColorClass::Chromatic([r as u8, g as u8, b as u8]))
+/// Классифицирует загруженную обложку трека по **доле насыщенных пикселей** (устойчиво к
+/// одному маленькому яркому пятну вроде красного каблука, логотипа или оттенка кожи).
+pub fn classify_cover_colors(rgba: &[u8]) -> Option<CoverColorClass> {
+    analyze_cover_colors(rgba).map(|(cls, _)| cls)
 }
 
 /// Извлекает сочный доминантный цвет из обложки трека (для Hero-баннера SoundCloud и Dynamic Accent).
@@ -1110,6 +1551,80 @@ mod tests {
         let blue = make_solid_rgba(48, 48, [30, 104, 230]);
         let acc = extract_dominant_accent(&blue).expect("vivid blue cover should extract accent");
         assert!(acc[2] > acc[0] + 60, "expected blue-dominant accent, got {acc:?}");
+    }
+
+    #[test]
+    fn analyze_cover_colors_detects_atmospheric_slate_teal_and_multicolor_palette() {
+        // Atmospheric dark slate-teal cover (like moody cinema photography: low sat, dark walls)
+        // must NOT be crushed to dead grey.
+        let slate = make_solid_rgba(48, 48, [32, 48, 56]);
+        let (cls, pal) = analyze_cover_colors(&slate).expect("slate-teal should analyze");
+        match cls {
+            CoverColorClass::Chromatic([r, g, b]) => {
+                assert!(b > r && g > r, "expected cool slate-teal hue, got ({r},{g},{b})");
+            }
+            other => panic!("expected Chromatic slate-teal, got {other:?}"),
+        }
+        assert!(!pal.is_neutral(), "atmospheric palette should keep cool hue");
+
+        // Multi-color cover (gold + deep green + crimson, like Gucci-style artwork)
+        // must produce distinct primary/secondary/tertiary hues instead of one flat color.
+        let mut multi = make_solid_rgba(48, 48, [36, 40, 38]);
+        for y in 0..48 {
+            for x in 0..48 {
+                let off = (y * 48 + x) * 4;
+                if y < 22 && x < 24 {
+                    multi[off..off + 4].copy_from_slice(&[204, 168, 58, 255]); // gold
+                } else if y < 22 {
+                    multi[off..off + 4].copy_from_slice(&[178, 38, 46, 255]); // crimson
+                } else if x < 24 {
+                    multi[off..off + 4].copy_from_slice(&[34, 128, 72, 255]); // emerald
+                }
+            }
+        }
+        let (_, mp) = analyze_cover_colors(&multi).expect("multicolor should analyze");
+        assert!(!mp.is_neutral());
+        let (h1, _, _) = rgb_to_hsl_f32(mp.primary);
+        let (h2, _, _) = rgb_to_hsl_f32(mp.secondary);
+        let (h3, _, _) = rgb_to_hsl_f32(mp.tertiary);
+        let hdist = |a: f32, b: f32| {
+            let d = (a - b).abs();
+            d.min(1.0 - d)
+        };
+        assert!(hdist(h1, h2) > 0.12, "primary {h1:.2} and secondary {h2:.2} should be distinct");
+        assert!(hdist(h1, h3) > 0.12 && hdist(h2, h3) > 0.12, "tertiary {h3:.2} should be distinct");
+    }
+
+    #[test]
+    fn dominant_color_favors_large_beige_wall_over_small_bright_red_carpet() {
+        // 75% warm muted beige wallpaper, 15% dark shadow, 10% vivid red carpet (like "Я больше не сплю").
+        let mut img = make_solid_rgba(48, 48, [196, 174, 146]);
+        for y in 36..48 {
+            for x in 0..32 {
+                let off = (y * 48 + x) * 4;
+                img[off..off + 4].copy_from_slice(&[24, 18, 16, 255]);
+            }
+        }
+        for y in 32..48 {
+            for x in 32..46 {
+                let off = (y * 48 + x) * 4;
+                img[off..off + 4].copy_from_slice(&[192, 24, 28, 255]);
+            }
+        }
+        let (cls, _) = analyze_cover_colors(&img).expect("should analyze");
+        match cls {
+            CoverColorClass::Chromatic([r, g, b]) => {
+                // Warm beige has noticeable green channel (g >= b and g > r * 0.65), unlike brick-red!
+                assert!(g as f32 > r as f32 * 0.65 && g > b, "expected warm beige dominance, got ({r},{g},{b})");
+            }
+            other => panic!("expected Chromatic warm beige, got {other:?}"),
+        }
+        let grid = extract_cover_grid(&img, 48, 48).expect("grid");
+        // Top-right cell must be warm beige; bottom-right cell must carry the red carpet hint.
+        let tr = grid.cells[3];
+        let br = grid.cells[15];
+        assert!(tr[1] > 140 && tr[0] > 160, "top-right should be beige, got {tr:?}");
+        assert!(br[0] > br[1] + 50, "bottom-right should reflect red carpet, got {br:?}");
     }
 
     #[test]

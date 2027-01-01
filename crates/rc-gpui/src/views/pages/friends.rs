@@ -93,7 +93,7 @@ pub(crate) fn filter_active_listening_friends(
     friends: impl IntoIterator<Item = FriendPresence>,
 ) -> Vec<FriendPresence> {
     let mut out: Vec<FriendPresence> = friends.into_iter().filter(|p| p.is_playing).collect();
-    out.sort_by(|a, b| a.username.to_lowercase().cmp(&b.username.to_lowercase()));
+    out.sort_by_key(|a| a.username.to_lowercase());
     out
 }
 
@@ -153,9 +153,9 @@ pub fn render_friends(
     }
 
     let tab_labels = [
-        SharedString::from(format!("Взаимные ({})", app.hub.social.mutual_friends.len())),
-        SharedString::from(format!("Подписки ({})", app.hub.social.followings.len())),
-        SharedString::from(format!("Подписчики ({})", app.hub.social.followers.len())),
+        SharedString::from(format!("{} ({})", loc("Mutual", "Взаимные"), app.hub.social.mutual_friends.len())),
+        SharedString::from(format!("{} ({})", loc("Following", "Подписки"), app.hub.social.followings.len())),
+        SharedString::from(format!("{} ({})", loc("Followers", "Подписчики"), app.hub.social.followers.len())),
         SharedString::from(loc("Top", "Топ")),
     ];
     let fr_tabs = sliding_pill_bar(
@@ -415,6 +415,7 @@ pub fn render_friends(
                         .text_color(pal.text_primary)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::views::overlays::notify_jam_joining(&code_btn);
                             this.hub.jam_join_room(&code_btn);
                             this.jam_popover_open = true;
                             cx.notify();
@@ -788,9 +789,11 @@ pub fn render_friends(
                                         loc("Online in Nimbus", "Онлайн в Nimbus").to_string()
                                     } else {
                                         format!(
-                                            "{} подп. · {} треков",
+                                            "{} {} · {} {}",
                                             format_compact_num(u.followers_count),
-                                            u.track_count
+                                            loc("fol.", "подп."),
+                                            u.track_count,
+                                            loc("tracks", "треков")
                                         )
                                     },
                                 )),
@@ -1125,8 +1128,13 @@ pub fn render_friends(
                                     .overflow_hidden()
                                     .truncate()
                                     .child(format!(
-                                        "Подписчиков: {} · Лайки, репосты и новинки в SoundCloud",
-                                        format_compact_num(f.followers_count)
+                                        "{}: {} · {}",
+                                        loc("Followers", "Подписчиков"),
+                                        format_compact_num(f.followers_count),
+                                        loc(
+                                            "Likes, reposts and new releases on SoundCloud",
+                                            "Лайки, репосты и новинки в SoundCloud",
+                                        )
                                     )),
                             ),
                     ),

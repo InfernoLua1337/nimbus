@@ -353,6 +353,8 @@ impl LeaderboardPeriod {
 struct AuthSessionRequest<'a> {
     oauth_token: &'a str,
     app_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_type: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -367,6 +369,8 @@ struct PlaySyncPayload<'a> {
     username: Option<&'a str>,
     avatar_url: Option<&'a str>,
     app_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_type: Option<&'a str>,
     records: &'a [SyncPlayRecord],
 }
 
@@ -421,6 +425,7 @@ impl CloudSyncClient {
         let body = serde_json::to_vec(&AuthSessionRequest {
             oauth_token: sc_oauth_token,
             app_version: env!("CARGO_PKG_VERSION"),
+            install_type: Some(crate::jam::detect_install_type()),
         })?;
         let resp = tokio::time::timeout(
             Duration::from_secs(12),
@@ -516,6 +521,7 @@ impl CloudSyncClient {
             username: Some(username),
             avatar_url,
             app_version: env!("CARGO_PKG_VERSION"),
+            install_type: Some(storage.install_type()),
             records: &records,
         })?;
         let resp = self

@@ -23,7 +23,7 @@ fn is_safe_cookie_value(val: &str) -> bool {
         && val.len() <= 4096
         && val
             .bytes()
-            .all(|b| b >= 0x21 && b <= 0x7E && b != b';' && b != b'"' && b != b'\\')
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b';' && b != b'"' && b != b'\\')
 }
 
 /// Checks whether a cookie name should be captured and persisted for SoundCloud API requests.
@@ -1913,7 +1913,7 @@ pub async fn open_challenge_window_persistent(
                                 | Ok(outcome @ BrowserFetchOutcome::HttpError { .. }) => {
                                     let final_cookies =
                                         wv2.get_challenge_cookies().await.unwrap_or(cookies);
-                                    drop(wv2);
+                                    let _ = tokio::task::spawn_blocking(move || drop(wv2)).await;
                                     return Ok((final_cookies, Some(outcome)));
                                 }
                                 Ok(BrowserFetchOutcome::Challenge { challenge_url: next_url }) => {
@@ -1936,7 +1936,7 @@ pub async fn open_challenge_window_persistent(
                         } else if let Ok(true) = wv2.probe_soundcloud_access().await {
                             let final_cookies =
                                 wv2.get_challenge_cookies().await.unwrap_or(cookies);
-                            drop(wv2);
+                            let _ = tokio::task::spawn_blocking(move || drop(wv2)).await;
                             return Ok((final_cookies, None));
                         }
                     }

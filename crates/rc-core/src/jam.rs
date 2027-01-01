@@ -13,10 +13,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// Production Nimbus Server WebSocket endpoint (behind Cloudflare).
-pub const DEFAULT_JAM_WS_URL: &str = "wss://nimbus.allah-agency.lol/ws";
+pub const DEFAULT_JAM_WS_URL: &str = "wss://admin.nimbusmusic.online/ws";
 
 /// Production Nimbus Server health-check endpoint.
-pub const DEFAULT_JAM_HEALTH_URL: &str = "https://nimbus.allah-agency.lol/health";
+pub const DEFAULT_JAM_HEALTH_URL: &str = "https://admin.nimbusmusic.online/health";
 
 /// Optional environment variable override for local/staging development (e.g. `ws://127.0.0.1:8787/ws`).
 pub const JAM_SERVER_URL_ENV: &str = "NIMBUS_JAM_SERVER_URL";
@@ -53,6 +53,15 @@ pub fn default_jam_ws_url() -> String {
         return norm;
     }
     DEFAULT_JAM_WS_URL.to_string()
+}
+
+/// Returns `"portable"` if `portable.flag` sits next to the executable, otherwise `"setup"`.
+pub fn detect_install_type() -> &'static str {
+    let is_portable = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("portable.flag").exists()))
+        .unwrap_or(false);
+    if is_portable { "portable" } else { "setup" }
 }
 
 /// Derives the corresponding HTTP(S) `/health` URL from a Nimbus Server WebSocket URL.
@@ -229,6 +238,8 @@ pub enum ClientMsg {
         share_presence: bool,
         #[serde(default)]
         app_version: Option<String>,
+        #[serde(default)]
+        install_type: Option<String>,
     },
     UpdateFriends {
         friend_ids: Vec<u64>,
@@ -1056,6 +1067,7 @@ async fn worker_loop(
                 friend_ids: clamp_friend_ids(id.friend_ids.clone()),
                 share_presence: id.share_presence,
                 app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                install_type: Some(detect_install_type().to_string()),
             };
             if send_json(&mut sink, &hello).await.is_err() {
                 handshake_ok = false;
@@ -1163,6 +1175,7 @@ async fn worker_loop(
                                     friend_ids,
                                     share_presence,
                                     app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                                    install_type: Some(detect_install_type().to_string()),
                                 };
                                 if send_json(&mut sink, &msg).await.is_err() {
                                     break;
@@ -1554,20 +1567,20 @@ mod tests {
     #[test]
     fn normalizes_ws_and_wss_urls() {
         assert_eq!(
-            normalize_ws_url("wss://nimbus.allah-agency.lol"),
-            Some("wss://nimbus.allah-agency.lol/ws".to_string())
+            normalize_ws_url("wss://admin.nimbusmusic.online"),
+            Some("wss://admin.nimbusmusic.online/ws".to_string())
         );
         assert_eq!(
             normalize_ws_url(DEFAULT_JAM_WS_URL),
-            Some("wss://nimbus.allah-agency.lol/ws".to_string())
+            Some("wss://admin.nimbusmusic.online/ws".to_string())
         );
         assert_eq!(
             health_url_from_ws_url(DEFAULT_JAM_WS_URL),
             Some(DEFAULT_JAM_HEALTH_URL.to_string())
         );
         assert_eq!(
-            normalize_ws_url("https://nimbus.allah-agency.lol/custom"),
-            Some("wss://nimbus.allah-agency.lol/custom".to_string())
+            normalize_ws_url("https://admin.nimbusmusic.online/custom"),
+            Some("wss://admin.nimbusmusic.online/custom".to_string())
         );
         assert_eq!(normalize_ws_url("   "), None);
     }
@@ -1598,6 +1611,7 @@ mod tests {
             friend_ids: clamped,
             share_presence: true,
             app_version: Some("1.0.0".into()),
+            install_type: Some("setup".into()),
         };
         let encoded = serde_json::to_string(&msg).expect("serialize hello");
         assert!(encoded.len() < MAX_OUTBOUND_FRAME_BYTES);

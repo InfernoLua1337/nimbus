@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub const LYRICS_PARSER_VERSION: u32 = 13;
+pub const LYRICS_PARSER_VERSION: u32 = 14;
 pub const NEGATIVE_CACHE_TTL_SECS: i64 = 15 * 60;
 /// Anticipation lead-in (seconds) so critically-damped line scrolls (~380 ms settle)
 /// land squarely on the beat when the vocal arrives.
@@ -32,7 +32,7 @@ pub fn should_use_cached_lyrics(
         return true;
     }
     let age = now_unix.saturating_sub(cached_at_unix);
-    age >= 0 && age < NEGATIVE_CACHE_TTL_SECS
+    (0..NEGATIVE_CACHE_TTL_SECS).contains(&age)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1064,7 +1064,7 @@ fn strip_prod_credits(s: &str) -> String {
         out.truncate(pos);
     }
     out.trim()
-        .trim_end_matches(|c: char| matches!(c, '-' | '—' | '–' | '/' | '|' | ':' | ',' | '(' | '[' | '{'))
+        .trim_end_matches(['-', '—', '–', '/', '|', ':', ',', '(', '[', '{'])
         .trim()
         .to_string()
 }
@@ -1186,7 +1186,7 @@ pub fn split_multi_artists(raw: &str) -> Vec<String> {
     }
 
     let mut out = Vec::new();
-    for part in normalized.split(|c: char| matches!(c, '\0' | ',' | '&' | ';')) {
+    for part in normalized.split(['\0', ',', '&', ';']) {
         let p = strip_prod_credits(part)
             .trim()
             .trim_matches(|c: char| {
@@ -1248,7 +1248,7 @@ fn strip_feat_and_prod(s: &str) -> String {
         out.truncate(pos);
     }
     out.trim()
-        .trim_end_matches(|c: char| matches!(c, '-' | '—' | '–' | '/' | '|' | ':' | '(' | '[' | '{'))
+        .trim_end_matches(['-', '—', '–', '/', '|', ':', '(', '[', '{'])
         .trim()
         .to_string()
 }
@@ -1636,15 +1636,11 @@ fn strip_parens_text(s: &str) -> String {
         match c {
             '(' => depth_round += 1,
             ')' => {
-                if depth_round > 0 {
-                    depth_round -= 1;
-                }
+                depth_round = depth_round.saturating_sub(1);
             }
             '[' => depth_sq += 1,
             ']' => {
-                if depth_sq > 0 {
-                    depth_sq -= 1;
-                }
+                depth_sq = depth_sq.saturating_sub(1);
             }
             _ if depth_round == 0 && depth_sq == 0 => out.push(c),
             _ => {}
@@ -2480,10 +2476,334 @@ struct LrcLibResponse {
     #[serde(rename = "artistName")]
     artist_name: Option<String>,
     duration: Option<f64>,
+    #[serde(rename = "hasWordSync", default)]
+    has_word_sync: bool,
     #[serde(rename = "plainLyrics")]
     plain_lyrics: Option<String>,
     #[serde(rename = "syncedLyrics")]
     synced_lyrics: Option<String>,
+    #[serde(default)]
+    lyricsfile: Option<String>,
+}
+
+/// Returns `true` only for variants that actually change playback speed/tempo.
+/// `Remix`, `Reverb`, and `BassBoosted` must NOT trigger blind duration-ratio warping!
+#[inline]
+fn is_speed_variant(v: TrackVariant) -> bool {
+    matches!(
+        v,
+        TrackVariant::SpeedUp | TrackVariant::Slowed | TrackVariant::Nightcore
+    )
+}
+
+/// Parses LRCLIB `lyricsfile` (YAML-like string) to extract exact `start_ms`, `end_ms`,
+/// and real word-level `words[].start_ms` timestamps when present.
+fn parse_lrclib_lyricsfile(raw: &str) -> Vec<LyricLine> {
+    let mut lines: Vec<LyricLine> = Vec::new();
+    let mut in_lines = false;
+    let mut in_words = false;
+    let mut cur_text: Option<String> = None;
+    let mut cur_start: Option<f64> = None;
+    let mut cur_end: Option<f64> = None;
+    let mut cur_words: Vec<(String, f64)> = Vec::new();
+    let mut pending_word_text: Option<String> = None;
+
+    let strip_yaml_str = |s: &str| -> String {
+        let t = s.trim();
+        if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+            return inner.replace("''", "'");
+        }
+        if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+        t.to_string()
+    };
+
+    let flush_line = |out: &mut Vec<LyricLine>,
+                      text: &mut Option<String>,
+                      start: &mut Option<f64>,
+                      end: &mut Option<f64>,
+                      words: &mut Vec<(String, f64)>| {
+        let Some(st) = start.take() else {
+            *text = None;
+            *end = None;
+            words.clear();
+            return;
+        };
+        let end_opt = end.take().filter(|e| *e > st + 0.05);
+        let raw_text = text.take().unwrap_or_default();
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            words.clear();
+            return;
+        }
+        let mut parsed_words: Vec<LyricWord> = Vec::new();
+        let raw_words: Vec<(String, f64)> = std::mem::take(words);
+        for (i, (wt, ws)) in raw_words.iter().enumerate() {
+            let wt_trim = wt.trim();
+            if wt_trim.is_empty() {
+                continue;
+            }
+            let w_end = raw_words
+                .get(i + 1)
+                .map(|(_, ns)| *ns)
+                .or(end_opt)
+                .unwrap_or(ws + (wt_trim.chars().count() as f64 * 0.085).clamp(0.16, 0.85))
+                .max(ws + 0.08);
+            parsed_words.push(LyricWord {
+                start_secs: *ws,
+                end_secs: w_end,
+                text: wt_trim.to_string(),
+            });
+        }
+        // Only keep word timings if they match the whitespace token count cleanly.
+        let tok_count = trimmed.split_whitespace().count();
+        if parsed_words.len() != tok_count {
+            parsed_words.clear();
+        }
+        out.push(LyricLine {
+            time_secs: st,
+            end_secs: end_opt,
+            text: trimmed.to_string(),
+            words: parsed_words,
+            section: None,
+        });
+    };
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if trimmed == "lines:" && indent == 0 {
+            in_lines = true;
+            in_words = false;
+            continue;
+        }
+        if !in_lines {
+            continue;
+        }
+        if indent == 0 && !trimmed.starts_with('-') {
+            break;
+        }
+        if indent <= 1 && let Some(rest) = trimmed.strip_prefix("- ") {
+            if let Some(wt) = pending_word_text.take() {
+                let _ = wt;
+            }
+            flush_line(&mut lines, &mut cur_text, &mut cur_start, &mut cur_end, &mut cur_words);
+            in_words = false;
+            if let Some(val) = rest.strip_prefix("text:") {
+                cur_text = Some(strip_yaml_str(val));
+            }
+            continue;
+        }
+        if indent <= 4 && trimmed == "words:" {
+            in_words = true;
+            pending_word_text = None;
+            continue;
+        }
+        if in_words && indent >= 2 {
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                if let Some(val) = rest.strip_prefix("text:") {
+                    pending_word_text = Some(strip_yaml_str(val));
+                }
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("text:") {
+                pending_word_text = Some(strip_yaml_str(val));
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("start_ms:")
+                && let Ok(ms) = val.trim().parse::<f64>()
+                && ms >= 0.0
+                && let Some(wt) = pending_word_text.take()
+            {
+                cur_words.push((wt, ms / 1000.0));
+                continue;
+            }
+        }
+        if !in_words {
+            if let Some(val) = trimmed.strip_prefix("text:") {
+                cur_text = Some(strip_yaml_str(val));
+            } else if let Some(val) = trimmed.strip_prefix("start_ms:")
+                && let Ok(ms) = val.trim().parse::<f64>()
+                && ms >= 0.0
+            {
+                cur_start = Some(ms / 1000.0);
+            } else if let Some(val) = trimmed.strip_prefix("end_ms:")
+                && let Ok(ms) = val.trim().parse::<f64>()
+                && ms >= 0.0
+            {
+                cur_end = Some(ms / 1000.0);
+            }
+        }
+    }
+    flush_line(&mut lines, &mut cur_text, &mut cur_start, &mut cur_end, &mut cur_words);
+    lines
+}
+
+/// Computes a content + timing fingerprint so identical synced LRCs collapse into one entry,
+/// while genuinely differently-timed versions (e.g. 4.5s vs 17.0s start) remain distinct alternatives.
+fn synced_candidate_fingerprint(lines: &[LyricLine]) -> String {
+    if lines.is_empty() {
+        return "empty".to_string();
+    }
+    let n = lines.len();
+    let sample_count = n.min(8);
+    let mut parts = Vec::with_capacity(sample_count + 2);
+    parts.push(format!("n{n}"));
+    for s in 0..sample_count {
+        let idx = if sample_count == 1 {
+            0
+        } else {
+            s * (n - 1) / (sample_count - 1)
+        };
+        let l = &lines[idx];
+        let bucket = (l.time_secs * 4.0).round() as i64; // 0.25s buckets
+        let text_sig: String = l
+            .text
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(10)
+            .collect();
+        parts.push(format!("{bucket}:{text_sig}"));
+    }
+    parts.join("|")
+}
+
+/// Detects obviously broken/sloppy LRC timings (packed bursts, many 0.00s lines, or extreme gaps).
+fn timing_quality_adjustment(lines: &[LyricLine]) -> i32 {
+    if lines.len() < 4 {
+        return 0;
+    }
+    let mut adj = 0i32;
+    let zeros = lines.iter().filter(|l| l.time_secs < 0.05).count();
+    if zeros >= 3 {
+        adj -= 90;
+    }
+    let mut packed = 0usize;
+    for pair in lines.windows(2) {
+        if (pair[1].time_secs - pair[0].time_secs).abs() < 0.08 {
+            packed += 1;
+        }
+    }
+    if packed >= 4 {
+        adj -= (packed.min(12) as i32) * 12;
+    }
+    let has_words = lines.iter().any(|l| !l.words.is_empty());
+    if has_words {
+        adj += 75;
+    }
+    adj
+}
+
+/// Median absolute timestamp difference (seconds) between two synced lyric candidates
+/// on lines sampled across the track (matching by normalized text when possible, else index).
+fn candidate_timing_median_diff(a: &[LyricLine], b: &[LyricLine]) -> Option<f64> {
+    if a.len() < 4 || b.len() < 4 {
+        return None;
+    }
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .replace('ё', "е")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect()
+    };
+    let mut diffs: Vec<f64> = Vec::new();
+    let sample_n = a.len().min(12);
+    let b_keys: Vec<String> = b.iter().map(|l| norm(&l.text)).collect();
+    for s in 0..sample_n {
+        let idx = if sample_n == 1 {
+            0
+        } else {
+            s * (a.len() - 1) / (sample_n - 1)
+        };
+        let key = norm(&a[idx].text);
+        if key.chars().count() < 4 {
+            continue;
+        }
+        // Look near the proportional position in `b` so repeated choruses match their own occurrence.
+        let est = (idx * b.len()) / a.len().max(1);
+        let lo = est.saturating_sub(6);
+        let hi = (est + 7).min(b.len());
+        if let Some((bi, _)) = b_keys
+            .iter()
+            .enumerate()
+            .take(hi)
+            .skip(lo)
+            .find(|(_, bk)| bk.as_str() == key.as_str())
+        {
+            diffs.push((a[idx].time_secs - b[bi].time_secs).abs());
+        }
+    }
+    if diffs.len() < 3 {
+        return None;
+    }
+    diffs.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    Some(diffs[diffs.len() / 2])
+}
+
+/// Deduplicates synced candidates with near-identical content & timestamps (keeping highest score)
+/// and awards a consensus bonus when multiple independent same-duration candidates agree within `±0.65s`.
+fn dedup_and_apply_consensus(scored: &mut Vec<(i32, LyricCandidate)>) {
+    // Sort by base score first so dedup keeps the highest-scoring / word-synced copy.
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut seen_fp: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept: Vec<(i32, LyricCandidate)> = Vec::with_capacity(scored.len());
+    for (sc, cand) in scored.drain(..) {
+        if !cand.synced.is_empty() {
+            let fp = synced_candidate_fingerprint(&cand.synced);
+            if !seen_fp.insert(fp) {
+                continue;
+            }
+        }
+        kept.push((sc, cand));
+    }
+
+    // Apply consensus bonus across distinct synced candidates (only when >= 2 agree).
+    let synced_indices: Vec<usize> = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, c))| c.synced.len() >= 4)
+        .map(|(i, _)| i)
+        .collect();
+    if synced_indices.len() >= 2 {
+        let mut bonuses = vec![0i32; kept.len()];
+        for &i in &synced_indices {
+            let mut agrees = 0i32;
+            for &j in &synced_indices {
+                if i == j {
+                    continue;
+                }
+                if let (Some(di), Some(dj)) = (kept[i].1.duration_secs, kept[j].1.duration_secs)
+                    && (di - dj).abs() > 6.0
+                {
+                    continue;
+                }
+                if let Some(med) =
+                    candidate_timing_median_diff(&kept[i].1.synced, &kept[j].1.synced)
+                    && med <= 0.65
+                {
+                    agrees += 1;
+                }
+            }
+            if agrees > 0 {
+                bonuses[i] = (agrees * 65).min(195);
+            }
+        }
+        for (i, bonus) in bonuses.into_iter().enumerate() {
+            if bonus > 0 {
+                kept[i].0 += bonus;
+            }
+        }
+    }
+
+    kept.sort_by_key(|a| std::cmp::Reverse(a.0));
+    *scored = kept;
 }
 
 /// Identifies the canonical original song via iTunes + Deezer **in parallel** (`2.4s` cap) for instant speed!
@@ -2757,11 +3077,13 @@ fn compute_speed_ratio(
         && track_dur > 15.0
     {
         let r = orig / track_dur;
-        if variant != TrackVariant::Original && (0.62..=1.60).contains(&r) {
+        if is_speed_variant(variant) && (0.62..=1.60).contains(&r) {
             return r;
         }
         // Only auto-infer unlabeled SpeedUp/Slowed if ratio hits classic unmistakable bands
-        if (1.17..=1.36).contains(&r) || (0.75..=0.86).contains(&r) {
+        if variant == TrackVariant::Original
+            && ((1.19..=1.36).contains(&r) || (0.74..=0.84).contains(&r))
+        {
             return r;
         }
     }
@@ -2933,22 +3255,24 @@ fn score_lrclib_title_only(
             continue;
         };
 
-        let dedup_key = format!(
-            "lrc_to|{}|{}|{}|{}",
-            ca.to_lowercase(),
-            ct.to_lowercase(),
-            item.duration.map(|d| d.round() as u64).unwrap_or(0),
-            has_sync
-        );
-        if !seen.insert(dedup_key) {
-            continue;
-        }
-
-        let mut synced = item
-            .synced_lyrics
-            .as_deref()
-            .map(parse_lrc)
-            .unwrap_or_default();
+        let mut synced = if item.has_word_sync
+            && let Some(lf) = item.lyricsfile.as_deref()
+        {
+            let parsed_lf = parse_lrclib_lyricsfile(lf);
+            if parsed_lf.len() >= 2 {
+                parsed_lf
+            } else {
+                item.synced_lyrics
+                    .as_deref()
+                    .map(parse_lrc)
+                    .unwrap_or_default()
+            }
+        } else {
+            item.synced_lyrics
+                .as_deref()
+                .map(parse_lrc)
+                .unwrap_or_default()
+        };
         let mut time_scale = 1.0_f64;
         if let Some(orig_dur) = item.duration {
             time_scale = apply_tempo_scaling_if_needed(
@@ -2958,6 +3282,26 @@ fn score_lrclib_title_only(
                 is_tempo_modified,
             );
         }
+        if synced.is_empty() {
+            let dedup_key = format!(
+                "lrc_to|{}|{}|{}|false",
+                ca.to_lowercase(),
+                ct.to_lowercase(),
+                item.duration.map(|d| d.round() as u64).unwrap_or(0),
+            );
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+        }
+        let quality_adj = timing_quality_adjustment(&synced);
+        let word_sync_bonus = if item.has_word_sync
+            && synced.iter().any(|l| !l.words.is_empty())
+        {
+            45
+        } else {
+            0
+        };
+        let score = score + quality_adj + word_sync_bonus;
         let plain = item
             .plain_lyrics
             .clone()
@@ -3144,6 +3488,7 @@ async fn identify_artist_title_only(
 /// - Pass 1: strict matching (supporting swapped `(title, artist)` when `allow_swap` is true)
 /// - Pass 2: fuzzy fallback pass (token overlap + normalized Levenshtein + combined string)
 ///   when strict matching yields 0 candidates.
+///
 /// Never discards valid matches solely due to duration mismatch; gives exact duration a high bonus
 /// and longer duration diffs a mild ranking penalty.
 #[allow(clippy::too_many_arguments)]
@@ -3204,14 +3549,24 @@ fn score_lrclib_candidates(
         } else {
             0
         };
-        let fuzzy_penalty = if fuzzy_fallback { -45 } else { 0 };
-        let total_score = (sim * 400.0) as i32 + sync_bonus + dur_score + fuzzy_penalty;
-
-        let mut synced = item
-            .synced_lyrics
-            .as_deref()
-            .map(parse_lrc)
-            .unwrap_or_default();
+        let mut synced = if item.has_word_sync
+            && let Some(lf) = item.lyricsfile.as_deref()
+        {
+            let parsed_lf = parse_lrclib_lyricsfile(lf);
+            if parsed_lf.len() >= 2 {
+                parsed_lf
+            } else {
+                item.synced_lyrics
+                    .as_deref()
+                    .map(parse_lrc)
+                    .unwrap_or_default()
+            }
+        } else {
+            item.synced_lyrics
+                .as_deref()
+                .map(parse_lrc)
+                .unwrap_or_default()
+        };
         let mut time_scale = 1.0_f64;
         if let Some(orig_dur) = item.duration {
             time_scale = apply_tempo_scaling_if_needed(
@@ -3227,7 +3582,22 @@ fn score_lrclib_candidates(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let badge = if item.duration.is_some() && dur_diff <= 2.5 && !synced.is_empty() {
+        let has_real_words = synced.iter().any(|l| !l.words.is_empty());
+        let word_sync_bonus = if item.has_word_sync && has_real_words && dur_diff <= 5.0 {
+            65
+        } else if has_real_words {
+            25
+        } else {
+            0
+        };
+        let quality_adj = timing_quality_adjustment(&synced);
+        let fuzzy_penalty = if fuzzy_fallback { -45 } else { 0 };
+        let total_score =
+            (sim * 400.0) as i32 + sync_bonus + dur_score + fuzzy_penalty + quality_adj + word_sync_bonus;
+
+        let badge = if has_real_words && item.duration.is_some() && dur_diff <= 5.0 {
+            "✓ пословно".to_string()
+        } else if item.duration.is_some() && dur_diff <= 2.5 && !synced.is_empty() {
             "✓ точная длина".to_string()
         } else if item.duration.is_some() && dur_diff <= 5.0 && !synced.is_empty() {
             "✓ длина совпадает".to_string()
@@ -3244,18 +3614,25 @@ fn score_lrclib_candidates(
             "без таймкодов".to_string()
         };
 
-        let dedup_key = format!(
-            "lrc|{}|{}|{}|{}",
-            ca.to_lowercase(),
-            ct.to_lowercase(),
-            item.duration.map(|d| d.round() as u64).unwrap_or(0),
-            !synced.is_empty()
-        );
-        if !seen.insert(dedup_key) {
+        let dedup_key = if synced.is_empty() {
+            Some(format!(
+                "lrc|{}|{}|{}|false",
+                ca.to_lowercase(),
+                ct.to_lowercase(),
+                item.duration.map(|d| d.round() as u64).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        if let Some(k) = dedup_key
+            && !seen.insert(k)
+        {
             return None;
         }
 
-        let src = if (time_scale - 1.0).abs() > 0.04 {
+        let src = if has_real_words {
+            "LRCLIB Karaoke".to_string()
+        } else if (time_scale - 1.0).abs() > 0.04 {
             format!("LRCLIB (x{:.2})", 1.0 / time_scale)
         } else {
             "LRCLIB".to_string()
@@ -3509,7 +3886,7 @@ pub async fn fetch_track_lyrics_with_override(
     };
 
     let is_tempo_modified_init =
-        parsed.variant != TrackVariant::Original || parsed.explicit_speed.is_some();
+        is_speed_variant(parsed.variant) || parsed.explicit_speed.is_some();
 
     let lrc_url_primary = format!("https://lrclib.net/api/search?q={}", url_encode(&primary_q));
     let lrc_url_title = format!(
@@ -3547,6 +3924,7 @@ pub async fn fetch_track_lyrics_with_override(
         lrc_s_res,
         lrc_multi_res,
         netease_res,
+        kugou_res,
         genius_res,
         ovh_res,
     ) = tokio::join!(
@@ -3594,8 +3972,9 @@ pub async fn fetch_track_lyrics_with_override(
         },
         async {
             let mut set = tokio::task::JoinSet::new();
-            for url in multi_lrc_urls.iter().cloned() {
+            for url in multi_lrc_urls.iter() {
                 let net_c = Arc::clone(net);
+                let url = url.clone();
                 set.spawn(async move {
                     tokio::time::timeout(
                         std::time::Duration::from_millis(1800),
@@ -3630,6 +4009,19 @@ pub async fn fetch_track_lyrics_with_override(
                 allow_swap,
                 track_dur_secs,
                 None,
+                is_tempo_modified_init,
+            )
+        ),
+        tokio::time::timeout(
+            std::time::Duration::from_millis(2400),
+            fetch_kugou_synced_lyrics(
+                net,
+                &base_artist,
+                &want_artists,
+                &base_title,
+                artist_is_strict,
+                allow_swap,
+                track_dur_secs,
                 is_tempo_modified_init,
             )
         ),
@@ -3684,7 +4076,7 @@ pub async fn fetch_track_lyrics_with_override(
     let is_tempo_modified = is_tempo_modified_init
         || identified
             .as_ref()
-            .is_some_and(|i| i.variant != TrackVariant::Original);
+            .is_some_and(|i| is_speed_variant(i.variant));
 
     let check_artist = identified
         .as_ref()
@@ -3830,6 +4222,12 @@ pub async fn fetch_track_lyrics_with_override(
                 time_scale: ne.time_scale,
             },
         ));
+    }
+
+    if let Ok(kg_cands) = kugou_res {
+        for (kg_score, cand) in kg_cands {
+            scored_cands.push((kg_score, cand));
+        }
     }
 
     let mut genius_hit = genius_res.ok().flatten();
@@ -4091,7 +4489,7 @@ pub async fn fetch_track_lyrics_with_override(
         }
     }
 
-    scored_cands.sort_by_key(|a| std::cmp::Reverse(a.0));
+    dedup_and_apply_consensus(&mut scored_cands);
 
     if !scored_cands.is_empty() {
         let mut iter = scored_cands.into_iter().map(|(_, c)| c);
@@ -4268,6 +4666,424 @@ async fn fetch_waveform_auto_offset_secs(
     } else {
         None
     }
+}
+
+/// Removes leading credit/header lines Kugou often puts at `00:00`–`00:03`
+/// (e.g. `Monster - Skillet`, `Written by：...`, `Composed by：...`, `作词：...`, `作曲：...`).
+fn strip_kugou_metadata_lines(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    let is_meta = |text: &str| -> bool {
+        let low = text.trim().to_lowercase();
+        if low.is_empty() {
+            return true;
+        }
+        [
+            "written by",
+            "composed by",
+            "lyrics by",
+            "produced by",
+            "mixed by",
+            "arranged by",
+            "mastered by",
+            "作词",
+            "作曲",
+            "编曲",
+            "制作",
+            "混音",
+            "母带",
+            "歌词",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    let mut past_intro_meta = false;
+    for (idx, line) in lines.into_iter().enumerate() {
+        if !past_intro_meta && idx < 4 && line.time_secs <= 5.0 {
+            if is_meta(&line.text) {
+                continue;
+            }
+            if idx == 0 && line.time_secs <= 0.5 && line.text.contains(" - ") {
+                continue;
+            }
+        }
+        past_intro_meta = true;
+        out.push(line);
+    }
+    out
+}
+
+/// Fetches verified synced LRC candidates from Kugou (`lyrics.kugou.com/search` + `/download`).
+/// Fast (<1s) backup synced source when LRCLIB is inconsistent or NetEase is unreachable.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_kugou_synced_lyrics(
+    net: &Arc<NetClient>,
+    want_artist: &str,
+    want_artists: &[String],
+    want_title: &str,
+    strict_artist: bool,
+    allow_swap: bool,
+    track_dur_secs: f64,
+    is_tempo_modified: bool,
+) -> Vec<(i32, LyricCandidate)> {
+    let q = if want_artist.is_empty() {
+        want_title.to_string()
+    } else {
+        format!("{want_artist} - {want_title}")
+    };
+    if q.trim().is_empty() {
+        return Vec::new();
+    }
+    let dur_ms = (track_dur_secs * 1000.0).round() as u64;
+    let search_url = format!(
+        "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword={}&duration={dur_ms}",
+        url_encode(&q)
+    );
+    let Ok(resp) = net
+        .get_bytes(&search_url, &[("Accept", "application/json")])
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status.is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>() else {
+        return Vec::new();
+    };
+    let Some(cands) = val.get("candidates").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut ranked: Vec<(i32, String, String, String, String, f64, f64)> = Vec::new();
+    for c in cands {
+        let Some(id) = c
+            .get("id")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+        else {
+            continue;
+        };
+        let Some(accesskey) = c.get("accesskey").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let ca = c.get("singer").and_then(|v| v.as_str()).unwrap_or("");
+        let ct = c.get("song").and_then(|v| v.as_str()).unwrap_or("");
+        let sim = is_verified_song_match_any_allow_swap(
+            want_artists,
+            want_title,
+            ca,
+            ct,
+            strict_artist,
+            allow_swap,
+        )
+        .or_else(|| {
+            if !want_artists.is_empty() {
+                want_artists
+                    .iter()
+                    .filter_map(|wa| fuzzy_song_match(wa, want_title, ca, ct))
+                    .reduce(f64::max)
+                    .filter(|_| !strict_artist || artist_matches_any(want_artists, ca, 0.45).is_some())
+            } else if !strict_artist {
+                fuzzy_song_match(want_artist, want_title, ca, ct)
+            } else {
+                None
+            }
+        });
+        let Some(sim) = sim else {
+            continue;
+        };
+        let cand_dur = c
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|ms| ms / 1000.0)
+            .unwrap_or(track_dur_secs);
+        let dur_diff = (cand_dur - track_dur_secs).abs();
+        let dur_score = if dur_diff <= 2.5 {
+            280
+        } else if dur_diff <= 5.0 {
+            140
+        } else if dur_diff <= 10.0 {
+            if is_tempo_modified { 20 } else { -40 }
+        } else if is_tempo_modified {
+            20
+        } else {
+            -(220 + ((dur_diff - 10.0).min(30.0) * 8.0) as i32)
+        };
+        let kg_score = c.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0).min(60.0) as i32;
+        let adjust_secs = c
+            .get("adjust")
+            .and_then(|v| v.as_f64())
+            .map(|ms| -(ms.clamp(-15_000.0, 15_000.0) / 1000.0))
+            .unwrap_or(0.0);
+        ranked.push((
+            (sim * 400.0) as i32 + 230 + dur_score + kg_score,
+            id,
+            accesskey,
+            ca.to_string(),
+            ct.to_string(),
+            cand_dur,
+            adjust_secs,
+        ));
+    }
+
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let mut out = Vec::new();
+    for (score, id, accesskey, ca, ct, cand_dur, adjust_secs) in ranked.into_iter().take(2) {
+        let dl_url = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
+            url_encode(&id),
+            url_encode(&accesskey)
+        );
+        let Ok(dl_resp) = net
+            .get_bytes(&dl_url, &[("Accept", "application/json")])
+            .await
+        else {
+            continue;
+        };
+        if !dl_resp.status.is_success() {
+            continue;
+        }
+        let Ok(dl_json) = dl_resp.json::<Value>() else {
+            continue;
+        };
+        let Some(content_b64) = dl_json.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        use base64::Engine as _;
+        let clean_b64: String = content_b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let Ok(decoded_bytes) = base64::engine::general_purpose::STANDARD
+            .decode(clean_b64.as_bytes())
+        else {
+            continue;
+        };
+        let Ok(lrc_text) = String::from_utf8(decoded_bytes) else {
+            continue;
+        };
+        let mut synced = strip_kugou_metadata_lines(parse_lrc(&lrc_text));
+        if synced.len() < 4 {
+            continue;
+        }
+        if adjust_secs.abs() >= 0.01 {
+            for l in &mut synced {
+                l.time_secs = (l.time_secs + adjust_secs).max(0.0);
+                if let Some(ref mut e) = l.end_secs {
+                    *e = (*e + adjust_secs).max(l.time_secs + 0.1);
+                }
+            }
+        }
+        let time_scale =
+            apply_tempo_scaling_if_needed(&mut synced, cand_dur, track_dur_secs, is_tempo_modified);
+        let dur_diff = (cand_dur - track_dur_secs).abs();
+        let badge = if dur_diff <= 2.5 {
+            "✓ точная длина".to_string()
+        } else if dur_diff <= 5.0 {
+            "✓ длина совпадает".to_string()
+        } else if (time_scale - 1.0).abs() > 0.04 {
+            format!("темп x{:.2}", 1.0 / time_scale)
+        } else if !is_tempo_modified && dur_diff > 10.0 {
+            format!("⚠ длина ±{}с", dur_diff.round() as u64)
+        } else {
+            "синхр".to_string()
+        };
+        let quality_adj = timing_quality_adjustment(&synced);
+        let src = if (time_scale - 1.0).abs() > 0.04 {
+            format!("Kugou LRC (x{:.2})", 1.0 / time_scale)
+        } else {
+            "Kugou LRC".to_string()
+        };
+        out.push((
+            score + quality_adj,
+            LyricCandidate {
+                title: ct,
+                artist: ca,
+                source: src,
+                duration_secs: Some(cand_dur),
+                match_badge: badge,
+                synced,
+                plain: None,
+                time_scale,
+            },
+        ));
+    }
+    out
+}
+
+/// Estimates a signed `TrackLyrics.offset_secs` adjustment (`+` shifts lyrics earlier,
+/// `-` shifts lyrics later) by cross-correlating the track's vocal-band (250–3400 Hz)
+/// energy + onset flux envelope against the lyric line activity curve.
+/// Returns `(suggested_offset_secs, confidence)` where `confidence` is in `0.0..=1.0`.
+pub fn estimate_lyrics_offset_from_pcm(
+    sample_rate: u32,
+    interleaved_stereo: &[f32],
+    synced: &[LyricLine],
+    max_shift_secs: f64,
+) -> Option<(f64, f32)> {
+    if sample_rate < 8_000 || interleaved_stereo.len() < 2 || synced.len() < 4 {
+        return None;
+    }
+    let total_frames = interleaved_stereo.len() / 2;
+    let audio_dur = total_frames as f64 / sample_rate as f64;
+    if audio_dur < 10.0 {
+        return None;
+    }
+
+    // 50 ms analysis frames (20 Hz) give crisp line-entry resolution with minimal CPU (<5 ms).
+    let hop_secs = 0.05_f64;
+    let hop_frames = (sample_rate as f64 * hop_secs).round().max(64.0) as usize;
+    let n_bins = total_frames / hop_frames;
+    if n_bins < 80 {
+        return None;
+    }
+
+    // 1-pole vocal-band emphasis filter (HP ~250 Hz -> LP ~3400 Hz) removes sub-bass 808s and hats.
+    let dt = 1.0 / sample_rate as f64;
+    let rc_hp = 1.0 / (std::f64::consts::TAU * 250.0);
+    let hp_alpha = (rc_hp / (rc_hp + dt)) as f32;
+    let rc_lp = 1.0 / (std::f64::consts::TAU * 3400.0);
+    let lp_alpha = (dt / (rc_lp + dt)) as f32;
+
+    let mut hp_prev_in = 0.0_f32;
+    let mut hp_prev_out = 0.0_f32;
+    let mut lp_prev = 0.0_f32;
+    let mut energy = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let start = b * hop_frames;
+        let mut sum_sq = 0.0_f64;
+        for f in start..(start + hop_frames) {
+            let x = 0.5 * (interleaved_stereo[f * 2] + interleaved_stereo[f * 2 + 1]);
+            let hp = hp_alpha * (hp_prev_out + x - hp_prev_in);
+            hp_prev_in = x;
+            hp_prev_out = hp;
+            let lp = lp_prev + lp_alpha * (hp - lp_prev);
+            lp_prev = lp;
+            sum_sq += (lp as f64) * (lp as f64);
+        }
+        let rms = (sum_sq / hop_frames as f64).sqrt();
+        energy.push((rms * 12.0).ln_1p() as f32);
+    }
+
+    // Adaptive baseline subtraction & normalization to [0, 1].
+    let mut sorted_e = energy.clone();
+    sorted_e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p15 = sorted_e[n_bins * 15 / 100];
+    let p95 = sorted_e[n_bins * 95 / 100];
+    let span = (p95 - p15).max(1e-4);
+    for v in &mut energy {
+        *v = ((*v - p15) / span).clamp(0.0, 1.0);
+    }
+
+    // Positive vocal-band onset flux spikes sharply on vocal entrances after pauses/beats.
+    let mut onset = vec![0.0_f32; n_bins];
+    for i in 1..n_bins {
+        let d = energy[i] - energy[i - 1];
+        if d > 0.0 {
+            onset[i] = d.min(1.0);
+        }
+    }
+
+    // Build target lyric activity & weighted line-start impulses on the same 20 Hz grid.
+    let mut line_starts: Vec<(f64, f32)> = Vec::new();
+    let mut line_spans: Vec<(f64, f64)> = Vec::new();
+    let mut prev_end = 0.0_f64;
+    for (i, line) in synced.iter().enumerate() {
+        let st = line.time_secs;
+        if st >= audio_dur - 1.0 {
+            break;
+        }
+        let next_st = synced.get(i + 1).map(|l| l.time_secs).unwrap_or(audio_dur);
+        let chars = line.text.chars().filter(|c| !c.is_whitespace()).count() as f64;
+        let nat_end = line
+            .end_secs
+            .filter(|e| *e > st + 0.2)
+            .unwrap_or_else(|| (st + (chars * 0.09 + 1.1).clamp(1.2, 5.5)).min(next_st));
+        let gap_before = (st - prev_end).max(0.0);
+        let weight = if i == 0 || gap_before >= 1.2 {
+            2.4
+        } else if gap_before >= 0.4 {
+            1.4
+        } else {
+            0.9
+        };
+        line_starts.push((st, weight));
+        line_spans.push((st, nat_end.min(audio_dur)));
+        prev_end = nat_end;
+    }
+    if line_starts.len() < 4 {
+        return None;
+    }
+
+    let max_shift = max_shift_secs.clamp(0.5, 12.0);
+    let max_lag = (max_shift / hop_secs).round() as isize;
+    let mean_e: f64 = energy.iter().map(|&v| v as f64).sum::<f64>() / n_bins as f64;
+
+    let score_offset = |delta_secs: f64| -> f64 {
+        let mut onset_sum = 0.0_f64;
+        let mut onset_w = 0.0_f64;
+        for &(st, w) in &line_starts {
+            // Lyric timestamp `st` corresponds to audio time `st - delta_secs`.
+            let t_audio = st - delta_secs;
+            if t_audio < 0.1 || t_audio >= audio_dur - 0.1 {
+                continue;
+            }
+            let bin = (t_audio / hop_secs).round() as isize;
+            let mut local_best = 0.0_f64;
+            for d in -2..=2 {
+                let bi = bin + d;
+                if bi >= 0 && (bi as usize) < n_bins {
+                    let k = if d == 0 {
+                        1.0
+                    } else if d.abs() == 1 {
+                        0.78
+                    } else {
+                        0.45
+                    };
+                    local_best = local_best.max(onset[bi as usize] as f64 * k);
+                }
+            }
+            onset_sum += local_best * w as f64;
+            onset_w += w as f64;
+        }
+        let mut act_sum = 0.0_f64;
+        let mut act_n = 0.0_f64;
+        for &(st, en) in &line_spans {
+            let b0 = (((st - delta_secs) / hop_secs).round() as isize).max(0) as usize;
+            let b1 = (((en - delta_secs) / hop_secs).round() as isize).min(n_bins as isize) as usize;
+            if b1 > b0 {
+                let mut s = 0.0_f64;
+                for &ev in &energy[b0..b1] {
+                    s += ev as f64 - mean_e;
+                }
+                act_sum += s;
+                act_n += (b1 - b0) as f64;
+            }
+        }
+        if onset_w < 1.0 || act_n < 10.0 {
+            return f64::NEG_INFINITY;
+        }
+        let onset_term = onset_sum / onset_w;
+        let act_term = act_sum / act_n;
+        // Very mild prior toward smaller shifts avoids random multi-second jumps on flat audio.
+        let prior = 0.004 * delta_secs.abs();
+        onset_term * 0.72 + act_term * 0.65 - prior
+    };
+
+    let zero_score = score_offset(0.0);
+    let mut best_offset = 0.0_f64;
+    let mut best_score = zero_score;
+    for lag in -max_lag..=max_lag {
+        let delta = lag as f64 * hop_secs;
+        let sc = score_offset(delta);
+        if sc > best_score {
+            best_score = sc;
+            best_offset = delta;
+        }
+    }
+
+    let gain = (best_score - zero_score).max(0.0);
+    let conf = ((gain / 0.14).clamp(0.0, 1.0)) as f32;
+    if best_offset.abs() < 0.08 || gain < 0.018 {
+        return Some((0.0, conf));
+    }
+    Some(((best_offset * 20.0).round() / 20.0, conf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5017,9 +5833,7 @@ fn strip_parenthesized_segments(s: &str) -> String {
         match ch {
             '(' => depth = depth.saturating_add(1),
             ')' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
+                depth = depth.saturating_sub(1);
             }
             _ if depth == 0 => out.push(ch),
             _ => {}
@@ -5072,10 +5886,11 @@ fn enrich_synced_with_genius_adlibs(synced: &mut [LyricLine], genius_plain: &str
             .skip(search_start)
         {
             let sim = strict_token_similarity(&core_toks, g_toks);
-            if sim >= 0.80 && best.is_none_or(|(_, b)| sim > b) {
-                if has_parenthesized_adlib(g_raw) || sim >= 0.90 {
-                    best = Some((idx, sim));
-                }
+            if sim >= 0.80
+                && best.is_none_or(|(_, b)| sim > b)
+                && (has_parenthesized_adlib(g_raw) || sim >= 0.90)
+            {
+                best = Some((idx, sim));
             }
         }
         if let Some((best_idx, sim)) = best {
@@ -5182,12 +5997,13 @@ fn strip_html_tags_preserving_breaks(html: &str) -> String {
             } else {
                 "style"
             });
-        } else if tag_name == "br" {
+        } else if tag_name == "br"
+            || (is_close
+                && matches!(tag_name.as_str(), "p" | "div" | "li")
+                && !out.ends_with('\n')
+                && !out.is_empty())
+        {
             out.push('\n');
-        } else if is_close && matches!(tag_name.as_str(), "p" | "div" | "li") {
-            if !out.ends_with('\n') && !out.is_empty() {
-                out.push('\n');
-            }
         }
         rest = &after_lt[gt + 1..];
     }
@@ -5429,8 +6245,10 @@ mod tests {
     fn rejects_wrong_artist_for_short_titles_and_matches_uploader_slug() {
         // Exact bug reported by user: "До утра" by "LIL KRYSTALLL" (no "Artist - " prefix)
         // must NEVER accept unrelated Russian songs with the same title!
-        let mut t1 = Track::default();
-        t1.title = "До утра".into();
+        let mut t1 = Track {
+            title: "До утра".into(),
+            ..Default::default()
+        };
         t1.user.username = "LIL KRYSTALLL".into();
         t1.user.permalink_url = Some("https://soundcloud.com/lilkrystalll".into());
         let p1 = parse_and_clean_track(&t1.title, t1.user.display_name());
@@ -5455,8 +6273,10 @@ mod tests {
 
         // Fan-reupload channel "SOURCE MUSIC" with short title "Детка, прости":
         // reject unrelated pop artists when no description/tag artist hint exists.
-        let mut t2 = Track::default();
-        t2.title = "Детка, прости".into();
+        let mut t2 = Track {
+            title: "Детка, прости".into(),
+            ..Default::default()
+        };
         t2.user.username = "SOURCE MUSIC".into();
         let p2 = parse_and_clean_track(&t2.title, t2.user.display_name());
         let a2 = extract_track_artists(&t2, &p2);
@@ -5521,8 +6341,10 @@ mod tests {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(185.0),
+            has_word_sync: false,
             plain_lyrics: Some("До утра горит свет".into()),
             synced_lyrics: Some("[00:10.00]До утра горит свет".into()),
+            lyricsfile: None,
         };
         let scored = score_lrclib_candidates(
             vec![long_intro],
@@ -5548,15 +6370,19 @@ mod tests {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(185.0),
+            has_word_sync: false,
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:10.00]До утра".into()),
+            lyricsfile: None,
         };
         let exact = LrcLibResponse {
             track_name: Some("До утра".into()),
             artist_name: Some("LIL KRYSTALLL".into()),
             duration: Some(136.0),
+            has_word_sync: false,
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:10.00]До утра".into()),
+            lyricsfile: None,
         };
         let mut both = score_lrclib_candidates(
             vec![far, exact],
@@ -5573,7 +6399,8 @@ mod tests {
             &mut seen2,
         );
         both.sort_by_key(|a| std::cmp::Reverse(a.0));
-        assert_eq!(both.len(), 2);
+        dedup_and_apply_consensus(&mut both);
+        assert_eq!(both.len(), 1);
         assert_eq!(both[0].1.duration_secs, Some(136.0));
         assert_eq!(both[0].1.match_badge, "✓ точная длина");
     }
@@ -5696,8 +6523,10 @@ mod tests {
             track_name: Some("До утры".into()),
             artist_name: Some("LIL KRISTALLL".into()),
             duration: Some(180.0),
+            has_word_sync: false,
             plain_lyrics: Some("До утра".into()),
             synced_lyrics: Some("[00:12.00]До утра".into()),
+            lyricsfile: None,
         };
         let fallback = score_lrclib_candidates(
             vec![typo_item],
@@ -5719,22 +6548,26 @@ mod tests {
 
     #[test]
     fn reupload_metadata_extraction_prioritizes_real_artist_over_channel() {
-        let mut t = Track::default();
-        t.title = "На мазе".into();
-        t.user.username = "Painhub".into();
-        t.publisher_metadata = Some(crate::models::PublisherMetadata {
-            artist: Some("Платина".into()),
+        let mut t = Track {
+            title: "На мазе".into(),
+            publisher_metadata: Some(crate::models::PublisherMetadata {
+                artist: Some("Платина".into()),
+                ..Default::default()
+            }),
             ..Default::default()
-        });
+        };
+        t.user.username = "Painhub".into();
         let p = parse_and_clean_track(&t.title, t.user.display_name());
         let artists = extract_track_artists(&t, &p);
         assert_eq!(artists.first().map(String::as_str), Some("Платина"));
 
         // Description + tags fallback when publisher_metadata is absent
-        let mut t2 = Track::default();
-        t2.title = "На мазе".into();
+        let mut t2 = Track {
+            title: "На мазе".into(),
+            description: Some("archive reupload #Платина #rap".into()),
+            ..Default::default()
+        };
         t2.user.username = "Русская Рэп-Сцена".into();
-        t2.description = Some("archive reupload #Платина #rap".into());
         let p2 = parse_and_clean_track(&t2.title, t2.user.display_name());
         let artists2 = extract_track_artists(&t2, &p2);
         assert_eq!(artists2.first().map(String::as_str), Some("Платина"));
@@ -5844,8 +6677,10 @@ mod tests {
     fn multi_artist_title_takes_priority_over_uploader_and_rejects_foreign_artists() {
         // Real bug: "luvdakash, August - Расстояние" uploaded by "patr1koneeeeee"
         // must extract ["luvdakash", "August"], ignore uploader, and reject foreign songs!
-        let mut track = Track::default();
-        track.title = "luvdakash, August - Расстояние".into();
+        let mut track = Track {
+            title: "luvdakash, August - Расстояние".into(),
+            ..Default::default()
+        };
         track.user.username = "patr1koneeeeee".into();
 
         let parsed = parse_and_clean_track(&track.title, track.user.display_name());
@@ -5946,8 +6781,10 @@ mod tests {
             track_name: Some("Расстояние".into()),
             artist_name: Some("Вася Пупкин".into()),
             duration: Some(150.0),
+            has_word_sync: false,
             plain_lyrics: Some("чужой текст про расстояние".into()),
             synced_lyrics: Some("[00:10.00]чужой текст про расстояние".into()),
+            lyricsfile: None,
         };
         let scored_foreign = score_lrclib_candidates(
             vec![foreign],
@@ -6281,5 +7118,140 @@ mod tests {
         );
         // Missing winner duration -> no offset
         assert_eq!(compute_auto_lyrics_offset_secs(100.0, None, Some(10.0), 2.0), 0.0);
+    }
+
+    #[test]
+    fn parses_lrclib_lyricsfile_word_timestamps() {
+        let lf = "\
+version: '1.0'
+lines:
+- text: I've been tryna call
+  start_ms: 27880
+  end_ms: 30400
+  words:
+  - text: 'I''ve '
+    start_ms: 27919
+  - text: 'been '
+    start_ms: 28308
+  - text: 'tryna '
+    start_ms: 28599
+  - text: call
+    start_ms: 28910
+";
+        let lines = parse_lrclib_lyricsfile(lf);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "I've been tryna call");
+        assert!((lines[0].time_secs - 27.88).abs() < 0.01);
+        assert_eq!(lines[0].end_secs, Some(30.4));
+        assert_eq!(lines[0].words.len(), 4);
+        assert!((lines[0].words[0].start_secs - 27.919).abs() < 0.01);
+    }
+
+    #[test]
+    fn dedup_collapses_clones_and_consensus_beats_shifted_outlier() {
+        let mk_lines = |shift: f64| -> Vec<LyricLine> {
+            (0..6)
+                .map(|i| LyricLine {
+                    time_secs: 10.0 + i as f64 * 4.0 + shift,
+                    end_secs: None,
+                    text: format!("Строка номер {i} в песне"),
+                    words: Vec::new(),
+                    section: None,
+                })
+                .collect()
+        };
+        let mk_cand = |artist: &str, dur: f64, shift: f64| LyricCandidate {
+            title: "Song".into(),
+            artist: artist.into(),
+            source: "LRCLIB".into(),
+            duration_secs: Some(dur),
+            match_badge: "✓ точная длина".into(),
+            synced: mk_lines(shift),
+            plain: None,
+            time_scale: 1.0,
+        };
+        let mut cands = vec![
+            (920, mk_cand("Artist", 140.0, 12.5)), // shifted outlier with slightly higher base score
+            (900, mk_cand("Artist", 140.0, 0.0)),  // real consensus #1
+            (895, mk_cand("Artist feat. X", 140.0, 0.02)), // near-duplicate clone of #1 (should dedup)
+            (890, mk_cand("Artist", 141.0, 0.25)), // distinct slightly different copy agreeing with #1
+            (885, mk_cand("Kugou", 140.0, 0.4)),   // independent Kugou copy agreeing with #1
+        ];
+        // Make #3 have slightly different line count/text fingerprint so it stays distinct for consensus
+        cands[3].1.synced.push(LyricLine {
+            time_secs: 35.0,
+            end_secs: None,
+            text: "Аутро строчка".into(),
+            words: Vec::new(),
+            section: None,
+        });
+        cands[4].1.synced.push(LyricLine {
+            time_secs: 35.2,
+            end_secs: None,
+            text: "Финальная строчка".into(),
+            words: Vec::new(),
+            section: None,
+        });
+
+        dedup_and_apply_consensus(&mut cands);
+        // Clone (0.02s diff, identical structure) collapsed -> 4 distinct entries remain
+        assert_eq!(cands.len(), 4);
+        // Consensus cluster (~0.0s) beats isolated +12.5s outlier!
+        assert!((cands[0].1.synced[0].time_secs - 10.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn non_speed_variants_never_trigger_tempo_scaling() {
+        assert!(is_speed_variant(TrackVariant::SpeedUp));
+        assert!(is_speed_variant(TrackVariant::Slowed));
+        assert!(is_speed_variant(TrackVariant::Nightcore));
+        assert!(!is_speed_variant(TrackVariant::Reverb));
+        assert!(!is_speed_variant(TrackVariant::Remix));
+        assert!(!is_speed_variant(TrackVariant::BassBoosted));
+        assert_eq!(compute_speed_ratio(Some(160.0), 176.0, TrackVariant::Remix, None), 1.0);
+        assert_eq!(compute_speed_ratio(Some(160.0), 176.0, TrackVariant::Reverb, None), 1.0);
+    }
+
+    #[test]
+    fn strip_kugou_metadata_lines_removes_header_credits() {
+        let lines = vec![
+            LyricLine { time_secs: 0.0, end_secs: None, text: "Monster - Skillet".into(), words: Vec::new(), section: None },
+            LyricLine { time_secs: 1.2, end_secs: None, text: "Written by：John Cooper".into(), words: Vec::new(), section: None },
+            LyricLine { time_secs: 14.8, end_secs: None, text: "The secret side of me".into(), words: Vec::new(), section: None },
+        ];
+        let cleaned = strip_kugou_metadata_lines(lines);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "The secret side of me");
+    }
+
+    #[test]
+    fn pcm_aligner_detects_shifted_vocal_bursts() {
+        let sr = 16_000u32;
+        let dur_secs = 24.0_f64;
+        let n_frames = (sr as f64 * dur_secs) as usize;
+        let mut pcm = vec![0.0_f32; n_frames * 2];
+        // Actual vocals (1 kHz sine bursts) happen at 5.0, 9.0, 13.0, 17.0 (each 2.2s long)
+        let true_shift = 2.0_f64; // audio is +2s later than LRC -> offset_secs should be -2.0s
+        let mut synced = Vec::new();
+        for &lrc_t in &[3.0_f64, 7.0, 11.0, 15.0] {
+            synced.push(LyricLine {
+                time_secs: lrc_t,
+                end_secs: Some(lrc_t + 2.2),
+                text: "Тестовая строка вокала".into(),
+                words: Vec::new(),
+                section: None,
+            });
+            let audio_t = lrc_t + true_shift;
+            let f0 = (audio_t * sr as f64) as usize;
+            let f1 = ((audio_t + 2.2) * sr as f64) as usize;
+            for f in f0..f1.min(n_frames) {
+                let s = (2.0 * std::f32::consts::PI * 1000.0 * f as f32 / sr as f32).sin() * 0.6;
+                pcm[f * 2] = s;
+                pcm[f * 2 + 1] = s;
+            }
+        }
+        let (off, conf) = estimate_lyrics_offset_from_pcm(sr, &pcm, &synced, 5.0).unwrap();
+        assert!((off - (-2.0)).abs() <= 0.15, "expected ~-2.0s, got {off}s (conf={conf})");
+        assert!(conf > 0.3, "expected confident alignment, got {conf}");
     }
 }

@@ -34,21 +34,22 @@ pub enum DspPreset {
 
 impl DspPreset {
     pub fn title(self) -> &'static str {
+        let loc = rc_net::loc;
         match self {
-            Self::Flat => "Чистый звук",
+            Self::Flat => loc("Clean", "Чистый звук"),
             Self::BassBoost => "Bass Boost",
             Self::UltraBass => "Ultra Sub",
             Self::PhonkHard => "Phonk / Hard",
             Self::Electronic => "Electronic",
-            Self::VocalClarity => "Вокал",
+            Self::VocalClarity => loc("Vocal", "Вокал"),
             Self::SlowedReverb => "Slowed + Reverb",
             Self::Nightcore => "Nightcore",
-            Self::Muffled => "За стеной",
-            Self::Vinyl => "Винил",
-            Self::LoFiWarm => "Lo-Fi Тепло",
-            Self::ClubHall => "Клуб / Зал",
-            Self::NightDrive => "Ночной драйв",
-            Self::Custom => "Свой пресет",
+            Self::Muffled => loc("Muffled", "За стеной"),
+            Self::Vinyl => loc("Vinyl", "Винил"),
+            Self::LoFiWarm => loc("Lo-Fi Warm", "Lo-Fi Тепло"),
+            Self::ClubHall => loc("Club / Hall", "Клуб / Зал"),
+            Self::NightDrive => loc("Night Drive", "Ночной драйв"),
+            Self::Custom => loc("Custom", "Свой пресет"),
         }
     }
 }
@@ -280,25 +281,51 @@ impl DspConfig {
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() { continue; }
-            let (_, body) = line.split_once(':').ok_or("Ожидается формат Equalizer APO")?;
+            let (_, body) = line
+                .split_once(':')
+                .ok_or_else(|| rc_net::loc("Expected Equalizer APO format", "Ожидается формат Equalizer APO"))?;
             let fields: Vec<_> = body.split_whitespace().collect();
-            let number = |s: &str, min: f32, max: f32| s.parse::<f32>().ok()
-                .filter(|v| (min..=max).contains(v)).ok_or("Значение вне диапазона");
+            let number = |s: &str, min: f32, max: f32| {
+                s.parse::<f32>()
+                    .ok()
+                    .filter(|v| (min..=max).contains(v))
+                    .ok_or_else(|| rc_net::loc("Value out of range", "Значение вне диапазона"))
+            };
             if line.starts_with("Preamp:") {
-                next.preamp_db = number(fields.first().ok_or("Нет усиления")?, -12.0, 12.0)?;
+                next.preamp_db = number(
+                    fields
+                        .first()
+                        .ok_or_else(|| rc_net::loc("Missing preamp gain", "Нет усиления"))?,
+                    -12.0,
+                    12.0,
+                )?;
                 continue;
             }
-            if !line.starts_with("Filter ") { return Err("Поддерживаются только Preamp и Filter PK"); }
+            if !line.starts_with("Filter ") {
+                return Err(rc_net::loc(
+                    "Only Preamp and Filter PK are supported",
+                    "Поддерживаются только Preamp и Filter PK",
+                ));
+            }
             if fields.first() == Some(&"OFF") { continue; }
             let ["ON","PK","Fc",hz,"Hz","Gain",gain,"dB","Q",q] = fields.as_slice()
-                else { return Err("Поддерживаются только фильтры PK"); };
-            if n == 31 { return Err("Максимум 31 фильтр"); }
+                else {
+                    return Err(rc_net::loc(
+                        "Only PK filters are supported",
+                        "Поддерживаются только фильтры PK",
+                    ));
+                };
+            if n == 31 {
+                return Err(rc_net::loc("Maximum 31 filters", "Максимум 31 фильтр"));
+            }
             let row = [number(hz,20.0,20000.0)?,number(gain,-12.0,12.0)?,number(q,0.3,8.0)?];
             if n < 10 { next.eq_centers[n]=row[0]; next.eq_gains_db[n]=row[1]; next.eq_q[n]=row[2]; }
             else { next.extra_eq[n-10]=row; next.extra_count=n-9; }
             n+=1;
         }
-        if n == 0 { return Err("Нет активных фильтров"); }
+        if n == 0 {
+            return Err(rc_net::loc("No active filters", "Нет активных фильтров"));
+        }
         *self = next;
         Ok(())
     }
@@ -1006,9 +1033,7 @@ impl WsolaStretcher {
                 if c_pos < 0.0 {
                     return None;
                 }
-                let Some(c) = read_mono(c_pos.round() as usize) else {
-                    return None;
-                };
+                let c = read_mono(c_pos.round() as usize)?;
                 let t = self.template[k];
                 dot += t * c;
                 e_t += t * t;
@@ -2181,8 +2206,10 @@ fn eq_curve_is_smooth_and_accurate_at_low_and_high_frequencies() {
         // Test each key band individually at +12 dB and -12 dB
         for (idx, hz) in [(0, 31.0), (1, 62.0), (2, 125.0), (4, 500.0), (5, 1000.0), (9, 16000.0)] {
             for target_db in [12.0_f32, -12.0_f32] {
-                let mut cfg = DspConfig::default();
-                cfg.eq_enabled = true;
+                let mut cfg = DspConfig {
+                    eq_enabled: true,
+                    ..Default::default()
+                };
                 cfg.eq_gains_db[idx] = target_db;
                 let got = cfg.frequency_response_db(sr, hz);
                 assert!(
@@ -2193,8 +2220,10 @@ fn eq_curve_is_smooth_and_accurate_at_low_and_high_frequencies() {
         }
 
         // Verify a +12 dB boost at 31 Hz NEVER drops negative / crashes to -12 dB below 300 Hz
-        let mut cfg = DspConfig::default();
-        cfg.eq_enabled = true;
+        let mut cfg = DspConfig {
+            eq_enabled: true,
+            ..Default::default()
+        };
         cfg.eq_gains_db[0] = 12.0;
         let mut prev_db = f32::INFINITY;
         for f in [31.0, 35.0, 40.0, 50.0, 62.0, 80.0, 100.0, 125.0, 180.0, 250.0, 300.0] {
@@ -2212,9 +2241,11 @@ fn eq_curve_is_smooth_and_accurate_at_low_and_high_frequencies() {
     }
 
     // Verify real f64 biquad audio processing boosts a 31 Hz sine wave cleanly (~+12 dB)
-    let mut cfg = DspConfig::default();
-    cfg.eq_enabled = true;
-    cfg.auto_headroom = false;
+    let mut cfg = DspConfig {
+        eq_enabled: true,
+        auto_headroom: false,
+        ..Default::default()
+    };
     cfg.eq_gains_db[0] = 12.0;
     let mut proc = DspProcessor::new(48_000, cfg);
     let mut rms_acc = 0.0_f64;
@@ -2437,8 +2468,10 @@ fn muffled_and_vinyl_fx_active_and_dsp_behavior() {
     cfg_m.muffled_amount = 0.85;
     assert!(cfg_m.is_fx_active());
 
-    let mut cfg_v = DspConfig::default();
-    cfg_v.vinyl_amount = 0.7;
+    let cfg_v = DspConfig {
+        vinyl_amount: 0.7,
+        ..Default::default()
+    };
     assert!(cfg_v.is_fx_active());
 
     // Muffled 4th-order low-pass should heavily attenuate 6 kHz relative to 110 Hz mid-bass.

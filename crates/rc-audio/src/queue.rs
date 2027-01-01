@@ -120,6 +120,13 @@ impl QueueState {
         self.sources_arc = Arc::new(self.entries.iter().map(|e| e.source.clone()).collect());
     }
 
+    pub fn current_source(&self) -> Option<&str> {
+        self.entries
+            .get(self.current_index)
+            .and_then(|e| e.source.as_deref())
+            .or(self.default_source.as_deref())
+    }
+
     pub fn sources_arc(&self) -> Arc<Vec<Option<String>>> {
         Arc::clone(&self.sources_arc)
     }
@@ -242,13 +249,13 @@ impl QueueState {
                     .and_then(|p| self.entries.get(p))
                     .map(|e| e.track.user.display_name().to_lowercase());
                 let cur_artist = self.entries[i].track.user.display_name().to_lowercase();
-                if prev_artist.as_deref() == Some(cur_artist.as_str()) && !cur_artist.is_empty() {
-                    if let Some(swap_rel) = self.entries[(i + 1)..]
+                if prev_artist.as_deref() == Some(cur_artist.as_str())
+                    && !cur_artist.is_empty()
+                    && let Some(swap_rel) = self.entries[(i + 1)..]
                         .iter()
                         .position(|e| e.track.user.display_name().to_lowercase() != cur_artist)
-                    {
-                        self.entries.swap(i, i + 1 + swap_rel);
-                    }
+                {
+                    self.entries.swap(i, i + 1 + swap_rel);
                 }
             }
         }
@@ -853,10 +860,21 @@ pub fn classify_playback_error(err: &str) -> RecoveryFailureKind {
         || low.contains("dns")
         || low.contains("прокси")
         || low.contains("proxy")
+        || low.contains("proxy error")
         || low.contains("нет соединения")
         || low.contains("connection refused")
+        || low.contains("tcp refused")
         || low.contains("connection reset")
+        || low.contains("tls/tcp reset")
+        || low.contains("(10054)")
+        || low.contains("tls eof")
+        || low.contains("tls timeout")
+        || low.contains("tls handshake")
+        || low.contains("tls certificate")
+        || low.contains("tcp error")
+        || low.contains("network error")
         || low.contains("network is unreachable")
+        || low.contains("route budget timeout")
     {
         return RecoveryFailureKind::NetworkDown;
     }
@@ -894,14 +912,20 @@ pub fn decide_playback_recovery(input: RecoveryPolicyInput) -> RecoveryAction {
     match input.failure_kind {
         RecoveryFailureKind::NetworkDown => {
             return RecoveryAction::PreservePositionAndStop {
-                reason: "Потеряно сетевое соединение - позиция сохранена. Проверь сеть в Диагностике."
-                    .to_string(),
+                reason: rc_net::loc(
+                    "Network connection lost — position saved. Check network in Diagnostics.",
+                    "Потеряно сетевое соединение - позиция сохранена. Проверь сеть в Диагностике.",
+                )
+                .to_string(),
             };
         }
         RecoveryFailureKind::AudioDeviceUnavailable => {
             return RecoveryAction::PreservePositionAndStop {
-                reason: "Аудиоустройство недоступно - позиция сохранена. Проверь вывод звука."
-                    .to_string(),
+                reason: rc_net::loc(
+                    "Audio device unavailable — position saved. Check audio output.",
+                    "Аудиоустройство недоступно - позиция сохранена. Проверь вывод звука.",
+                )
+                .to_string(),
             };
         }
         RecoveryFailureKind::SingleTrack => {}
@@ -913,24 +937,52 @@ pub fn decide_playback_recovery(input: RecoveryPolicyInput) -> RecoveryAction {
 
     if !input.auto_skip_enabled {
         return RecoveryAction::StopWithDiagnostics {
-            reason: "Трек недоступен (автопропуск отключён).".to_string(),
+            reason: rc_net::loc(
+                "Track unavailable (auto-skip is disabled).",
+                "Трек недоступен (автопропуск отключён).",
+            )
+            .to_string(),
         };
     }
 
     let next_consecutive = input.consecutive_failures.saturating_add(1);
     if next_consecutive >= 3 {
         return RecoveryAction::StopWithDiagnostics {
-            reason: "3 ошибки воспроизведения подряд - остановка. Открой Настройки → Диагностика."
-                .to_string(),
+            reason: rc_net::loc(
+                "3 playback errors in a row — stopped. Open Settings → Diagnostics.",
+                "3 ошибки воспроизведения подряд - остановка. Открой Настройки → Диагностика.",
+            )
+            .to_string(),
         };
     }
 
-    if input.queue_len <= 1
-        || !input.has_next_track
-        || input.failed_unique_in_streak >= input.queue_len
-    {
+    if input.queue_len <= 1 {
         return RecoveryAction::StopWithDiagnostics {
-            reason: "Все доступные треки в очереди завершились ошибкой.".to_string(),
+            reason: rc_net::loc(
+                "Failed to play track.",
+                "Не удалось воспроизвести трек.",
+            )
+            .to_string(),
+        };
+    }
+
+    if input.failed_unique_in_streak >= input.queue_len {
+        return RecoveryAction::StopWithDiagnostics {
+            reason: rc_net::loc(
+                "All available tracks in the queue failed.",
+                "Все доступные треки в очереди завершились ошибкой.",
+            )
+            .to_string(),
+        };
+    }
+
+    if !input.has_next_track {
+        return RecoveryAction::StopWithDiagnostics {
+            reason: rc_net::loc(
+                "Track failed, and no more available tracks remain in the queue.",
+                "Трек завершился ошибкой, а дальше в очереди нет доступных треков.",
+            )
+            .to_string(),
         };
     }
 
@@ -957,7 +1009,26 @@ mod tests {
         assert!(!q.can_advance(false,false));
         assert!(q.can_advance(false,true));
         assert!(!q.can_advance(true,true));
-        assert_eq!(classify_playback_error("Таймаут подключения"), RecoveryFailureKind::NetworkDown);
+        assert_eq!(
+            classify_playback_error("Таймаут подключения"),
+            RecoveryFailureKind::NetworkDown
+        );
+        for msg in [
+            "manifest: TLS/TCP reset (10054)",
+            "Progressive download failed (TLS EOF)",
+            "manifest: TLS handshake",
+            "Progressive download failed (TLS certificate)",
+            "manifest: TCP refused",
+            "Progressive download failed (TCP error)",
+            "manifest: Network error",
+            "manifest: Proxy error",
+        ] {
+            assert_eq!(
+                classify_playback_error(msg),
+                RecoveryFailureKind::NetworkDown,
+                "expected NetworkDown for: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -1240,6 +1311,44 @@ mod tests {
             }),
             RecoveryAction::StopWithDiagnostics { .. }
         ));
+        // Single-track queue -> accurate single-track message
+        assert_eq!(
+            decide_playback_recovery(RecoveryPolicyInput {
+                failure_kind: RecoveryFailureKind::SingleTrack,
+                already_retried_current: true,
+                auto_skip_enabled: true,
+                consecutive_failures: 0,
+                queue_len: 1,
+                failed_unique_in_streak: 1,
+                has_next_track: false,
+            }),
+            RecoveryAction::StopWithDiagnostics {
+                reason: rc_net::loc(
+                    "Failed to play track.",
+                    "Не удалось воспроизвести трек.",
+                )
+                .to_string(),
+            }
+        );
+        // End of queue with remaining tracks unplayable/absent -> accurate message
+        assert_eq!(
+            decide_playback_recovery(RecoveryPolicyInput {
+                failure_kind: RecoveryFailureKind::SingleTrack,
+                already_retried_current: true,
+                auto_skip_enabled: true,
+                consecutive_failures: 0,
+                queue_len: 5,
+                failed_unique_in_streak: 1,
+                has_next_track: false,
+            }),
+            RecoveryAction::StopWithDiagnostics {
+                reason: rc_net::loc(
+                    "Track failed, and no more available tracks remain in the queue.",
+                    "Трек завершился ошибкой, а дальше в очереди нет доступных треков.",
+                )
+                .to_string(),
+            }
+        );
         // Network loss -> preserve position without skipping queue
         assert!(matches!(
             decide_playback_recovery(RecoveryPolicyInput {

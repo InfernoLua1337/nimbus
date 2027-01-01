@@ -1215,6 +1215,8 @@ pub fn render_topbar(
     let settings_active = cur_page == NavPage::Settings;
     let island_on = app.island_enabled;
     let jam_open = app.jam_popover_open;
+    let (jam_pending, _jam_is_joining) = crate::views::overlays::jam_pending_kind();
+    let (_, jam_chrome_bloom, _, _, _) = crate::views::overlays::jam_chrome_state();
     let jam_hkey = hover_key_str("tb_jam");
     let jam_ht = hover_progress(jam_hkey, 140.0, anim_on);
     let live_pulse = if jam_in_room && anim_on && !app.game_mode_active {
@@ -1227,7 +1229,7 @@ pub fn render_topbar(
     } else {
         rgba_u8(34, 197, 94, (live_pulse * 255.0).round() as u8)
     };
-    let jam_btn_bg = if jam_open || jam_in_room {
+    let jam_btn_bg = if jam_open || jam_in_room || jam_pending {
         pal.accent_soft
     } else {
         lerp_rgba(transp, pal.surface_hover, jam_ht)
@@ -1238,6 +1240,8 @@ pub fn render_topbar(
         } else {
             format!("Jam · {}", room.members.len())
         }
+    } else if jam_pending {
+        "Jam…".to_string()
     } else {
         "Jam".to_string()
     };
@@ -1325,7 +1329,13 @@ pub fn render_topbar(
                         .rounded(px(999.0))
                         .bg(jam_btn_bg)
                         .border_1()
-                        .border_color(if jam_in_room || jam_open {
+                        .border_color(if jam_chrome_bloom > 0.01 {
+                            lerp_rgba(
+                                rgba_u8(pal.accent_rgb[0], pal.accent_rgb[1], pal.accent_rgb[2], 74),
+                                rgba_u8(52, 211, 153, 195),
+                                jam_chrome_bloom * 0.78,
+                            )
+                        } else if jam_in_room || jam_open || jam_pending {
                             rgba_u8(pal.accent_rgb[0], pal.accent_rgb[1], pal.accent_rgb[2], 74)
                         } else {
                             transp
@@ -1351,17 +1361,43 @@ pub fn render_topbar(
                             }
                             cx.notify();
                         }))
-                        .children(jam_in_room.then(|| {
+                        .children(jam_pending.then(|| {
+                            crate::views::render_loading_spinner(
+                                12.5,
+                                pal.accent,
+                                app.anim_elapsed_secs(),
+                            )
+                        }))
+                        .children((jam_in_room && !jam_pending).then(|| {
+                            let halo_el = (jam_chrome_bloom > 0.01).then(|| {
+                                let p = 1.0 - jam_chrome_bloom;
+                                let sz = 7.0 + (1.0 - (1.0 - p).powi(3)) * 13.0;
+                                div()
+                                    .absolute()
+                                    .left(px((7.0 - sz) * 0.5))
+                                    .top(px((7.0 - sz) * 0.5))
+                                    .w(px(sz))
+                                    .h(px(sz))
+                                    .rounded(px(999.0))
+                                    .bg(rgba_u8(52, 211, 153, (jam_chrome_bloom * 175.0).round() as u8))
+                            });
                             div()
+                                .relative()
                                 .w(px(7.0))
                                 .h(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(jam_dot_col)
+                                .children(halo_el)
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(999.0))
+                                        .bg(jam_dot_col),
+                                )
                         }))
                         .child(
                             icon_svg("icons/friends.svg")
                                 .size(px(14.0))
-                                .text_color(if jam_in_room || jam_open {
+                                .text_color(if jam_in_room || jam_open || jam_pending {
                                     pal.accent
                                 } else {
                                     lerp_rgba(pal.text_secondary, pal.text_primary, jam_ht)
@@ -1370,12 +1406,12 @@ pub fn render_topbar(
                         .children((!ultra_compact).then(|| {
                             div()
                                 .text_xs()
-                                .font_weight(if jam_in_room || jam_open {
+                                .font_weight(if jam_in_room || jam_open || jam_pending {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .text_color(if jam_in_room || jam_open {
+                                .text_color(if jam_in_room || jam_open || jam_pending {
                                     pal.text_primary
                                 } else {
                                     lerp_rgba(pal.text_secondary, pal.text_primary, jam_ht)
@@ -2636,8 +2672,8 @@ pub fn render_now_playing_panel(
                         let mut tops: Vec<f32> = Vec::with_capacity(win_end - win_start);
                         let mut heights: Vec<f32> = Vec::with_capacity(win_end - win_start);
                         let mut cursor_y = 0.0_f32;
-                        for idx in win_start..win_end {
-                            let text = lyr.synced[idx].text.trim();
+                        for (idx, line) in lyr.synced.iter().enumerate().take(win_end).skip(win_start) {
+                            let text = line.text.trim();
                             if text.is_empty() {
                                 tops.push(cursor_y);
                                 heights.push(0.0);
@@ -4517,14 +4553,14 @@ pub fn render_bottom_player(
         )
         .child(vol_slider);
 
-    // Compact Jam role status pill directly above the floating deck (above top rail tooltip lane)
-    let jam_strip = app.hub.jam_room.as_ref().map(|room| {
-        let is_host = app.hub.jam_is_host();
-        let is_local_paused = !is_host && app.hub.jam_local_paused;
-        let listeners = room.members.len().saturating_sub(1);
-        let dot_col = if is_local_paused {
+    // Compact Jam role status pill directly above the floating deck (smooth fade & lift)
+    let (jam_strip_anim, jam_strip_bloom, jam_strip_text, jam_strip_is_host, jam_strip_local_paused) =
+        crate::views::overlays::jam_chrome_state();
+    let jam_strip = (jam_strip_anim > 0.01 && !jam_strip_text.is_empty()).then(|| {
+        let se = 1.0 - (1.0 - jam_strip_anim.clamp(0.0, 1.0)).powi(4);
+        let dot_col = if jam_strip_local_paused {
             pal.warn_amber
-        } else if is_host {
+        } else if jam_strip_is_host {
             if pal.is_light {
                 rgba_u8(22, 163, 74, 255)
             } else {
@@ -4533,38 +4569,36 @@ pub fn render_bottom_player(
         } else {
             pal.accent
         };
-        let status_text = if is_host {
-            if listeners == 0 {
-                format!("Jam · Вы управляете · {}", room.code)
-            } else {
-                format!("Jam · Вы управляете · {listeners} слушают · {}", room.code)
-            }
-        } else if is_local_paused {
-            loc(
-                "Jam · Locally paused · press Play to sync",
-                "Jam · На паузе у вас · нажмите Play для синхронизации",
-            )
-            .to_string()
+        let strip_rim = if jam_strip_bloom > 0.01 {
+            lerp_rgba(glass.rim, rgba_u8(52, 211, 153, 185), jam_strip_bloom * 0.7)
         } else {
-            let host_name = app.hub.jam_host_name();
-            if room.guests_can_add_to_queue {
-                format!("Jam · Управляет {host_name} · можно добавлять треки")
-            } else {
-                format!("Jam · Управляет {host_name}")
-            }
+            glass.rim
         };
+        let halo_el = (jam_strip_bloom > 0.01).then(|| {
+            let p = 1.0 - jam_strip_bloom;
+            let sz = 6.5 + (1.0 - (1.0 - p).powi(3)) * 12.0;
+            div()
+                .absolute()
+                .left(px((6.5 - sz) * 0.5))
+                .top(px((6.5 - sz) * 0.5))
+                .w(px(sz))
+                .h(px(sz))
+                .rounded(px(999.0))
+                .bg(rgba_u8(52, 211, 153, (jam_strip_bloom * 165.0).round() as u8))
+        });
         div()
             .id("pl_jam_status_strip")
             .occlude()
-            .mb(px(14.0))
+            .mb(px(6.0 + se * 8.0))
             .px(px(12.0))
             .py(px(4.0))
             .rounded(px(999.0))
-            .bg(glass.bg.clone())
+            .bg(glass.bg)
             .border_1()
-            .border_color(glass.rim)
+            .border_color(strip_rim)
+            .opacity(se)
             .cursor_pointer()
-            .hover(|s| s.opacity(0.92))
+            .hover(|s| s.opacity((se * 0.92).max(0.0)))
             .flex()
             .items_center()
             .gap(px(7.0))
@@ -4574,13 +4608,20 @@ pub fn render_bottom_player(
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(div().w(px(6.5)).h(px(6.5)).rounded(px(999.0)).bg(dot_col))
+            .child(
+                div()
+                    .relative()
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .children(halo_el)
+                    .child(div().w(px(6.5)).h(px(6.5)).rounded(px(999.0)).bg(dot_col)),
+            )
             .child(
                 div()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(pal.text_primary)
-                    .child(status_text),
+                    .child(jam_strip_text),
             )
     });
 

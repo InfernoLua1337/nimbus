@@ -77,6 +77,11 @@ impl PcmPageTable {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|s| s.is_none())
+    }
+
+    #[inline]
     pub fn all_keys_in_range(&self, first: usize, end: usize) -> bool {
         self.slots
             .iter()
@@ -1733,11 +1738,11 @@ async fn load_hls_playlist(
             text.trim_start().starts_with("#EXTM3U"),
             "manifest: invalid #EXTM3U header"
         );
-        if let Some(variant) = choose_hls_variant(&text) {
+        if let Some(variant) = choose_hls_variant(text) {
             url = Url::parse(&hls_resource_url(&url, variant)?)?;
             continue;
         }
-        let parsed = parse_m3u8_playlist(url.as_str(), &text)?;
+        let parsed = parse_m3u8_playlist(url.as_str(), text)?;
         anyhow::ensure!(
             !parsed.segment_urls.is_empty(),
             "manifest: empty or unsupported HLS playlist"

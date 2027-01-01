@@ -143,7 +143,7 @@ fn default_timeout_secs() -> u64 {
 }
 
 fn default_chunked_relay_base() -> Option<String> {
-    Some("https://nimbus.allah-agency.lol/relay".to_string())
+    Some("https://admin.nimbusmusic.online/relay".to_string())
 }
 
 impl Default for NetConfig {

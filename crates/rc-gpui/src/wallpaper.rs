@@ -82,13 +82,31 @@ pub fn import_wallpaper_file(
     src_path: &Path,
     themes_dir: &Path,
 ) -> Result<(PathBuf, String, String, WallpaperKind)> {
-    let meta = std::fs::metadata(src_path).context("Не удалось прочитать файл обоев")?;
+    let meta = std::fs::metadata(src_path).context(rc_ui_core::i18n::loc(
+        "Failed to read wallpaper file",
+        "Не удалось прочитать файл обоев",
+    ))?;
     if meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES as u64 {
-        bail!("Файл обоев должен быть до 25 МБ");
+        bail!(
+            "{}",
+            rc_ui_core::i18n::loc(
+                "Wallpaper file must be 25 MB or smaller",
+                "Файл обоев должен быть до 25 МБ",
+            )
+        );
     }
-    let bytes = std::fs::read(src_path).context("Не удалось загрузить файл обоев")?;
+    let bytes = std::fs::read(src_path).context(rc_ui_core::i18n::loc(
+        "Failed to load wallpaper file",
+        "Не удалось загрузить файл обоев",
+    ))?;
     let Some((ext, kind)) = detect_wallpaper_format(&bytes) else {
-        bail!("Поддерживаются только MP4, PNG, JPG, WebP и GIF");
+        bail!(
+            "{}",
+            rc_ui_core::i18n::loc(
+                "Only MP4, PNG, JPG, WebP, and GIF are supported",
+                "Поддерживаются только MP4, PNG, JPG, WebP и GIF",
+            )
+        );
     };
     let hash = rc_core::sha256_hex(&bytes);
     let dir = wallpapers_cache_dir(themes_dir);
@@ -293,9 +311,44 @@ impl Drop for WallpaperPlayer {
 
 /// Converts raw tightly-packed RGBA pixels to BGRA in place (expected by GPUI `RenderImage`).
 fn rgba_to_bgra_in_place(buf: &mut [u8]) {
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
+}
+
+/// Builds a lightweight, creamy pre-blurred `128x128` backdrop texture directly from the
+/// active track's real artwork bytes. Runs once per track change on a background thread
+/// (~0.4 ms CPU, ~64 KiB VRAM) so per-frame rendering is just a single GPU quad — zero blur cost.
+pub fn build_blurred_cover_image(bytes: &[u8], monochrome: bool) -> Option<Arc<RenderImage>> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let small = dyn_img
+        .resize_to_fill(128, 128, FilterType::Triangle)
+        .to_rgba8();
+    // Creamy photographic blur: preserves real light beams, room walls, shadows, and color zones
+    // while removing sharp text/faces behind the glass UI.
+    let mut blurred = image::imageops::blur(&small, 10.5);
+    for px in blurred.as_chunks_mut::<4>().0 {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if monochrome {
+            let v = lum.round().clamp(0.0, 255.0) as u8;
+            px[0] = v;
+            px[1] = v;
+            px[2] = v;
+        } else {
+            // Gentle +20% saturation lift keeps dark atmospheric covers rich under the frosted scrim.
+            let sat_boost = 1.20;
+            px[0] = (lum + (r - lum) * sat_boost).round().clamp(0.0, 255.0) as u8;
+            px[1] = (lum + (g - lum) * sat_boost).round().clamp(0.0, 255.0) as u8;
+            px[2] = (lum + (b - lum) * sat_boost).round().clamp(0.0, 255.0) as u8;
+        }
+        px[3] = 255;
+    }
+    let mut bgra = blurred.into_raw();
+    rgba_to_bgra_in_place(&mut bgra);
+    make_render_image_from_bgra(128, 128, bgra).ok()
 }
 
 fn make_render_image_from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Result<Arc<RenderImage>> {
@@ -323,7 +376,10 @@ fn load_static_image(
     gen_ref: &AtomicU64,
     slot: &Mutex<SharedSlot>,
 ) -> Result<()> {
-    let dyn_img = image::open(path).context("Не удалось открыть изображение обоев")?;
+    let dyn_img = image::open(path).context(rc_ui_core::i18n::loc(
+        "Failed to open wallpaper image",
+        "Не удалось открыть изображение обоев",
+    ))?;
     let mut rgba = dyn_img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     if w > MAX_IMAGE_WIDTH || h > MAX_IMAGE_HEIGHT {
@@ -341,22 +397,65 @@ fn load_static_image(
     Ok(())
 }
 
-/// Nearest-neighbor/bilinear downscale of a BGRA buffer when video exceeds `MAX_VIDEO_WIDTH/HEIGHT`.
-fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
+/// Nearest-neighbor downscale of a potentially strided/bottom-up RGB32 (BGRA) buffer
+/// into a tightly-packed opaque BGRA buffer when video exceeds `MAX_VIDEO_WIDTH/HEIGHT`.
+#[cfg(target_os = "windows")]
+fn downscale_rgb32_with_stride(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    stride_bytes: isize,
+) -> Option<Vec<u8>> {
+    let row_bytes = (sw as usize).checked_mul(4)?;
+    let abs_stride = stride_bytes.unsigned_abs().max(row_bytes);
+    let min_needed = (sh as usize)
+        .checked_sub(1)?
+        .checked_mul(abs_stride)?
+        .checked_add(row_bytes)?;
+    if src.len() < min_needed {
+        return None;
     }
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let bottom_up = stride_bytes < 0;
+    let out_len = (dw as usize).checked_mul(dh as usize)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    if sw == dw && sh == dh && !bottom_up && abs_stride == row_bytes {
+        out.copy_from_slice(&src[..out_len]);
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        return Some(out);
+    }
     for y in 0..dh {
-        let sy = ((y as u64 * sh as u64) / dh as u64).min(sh.saturating_sub(1) as u64) as usize;
-        for x in 0..dw {
-            let sx = ((x as u64 * sw as u64) / dw as u64).min(sw.saturating_sub(1) as u64) as usize;
-            let si = (sy * sw as usize + sx) * 4;
-            let di = (y as usize * dw as usize + x as usize) * 4;
-            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        let sy_top = ((y as u64 * sh as u64) / dh as u64).min(sh.saturating_sub(1) as u64) as usize;
+        let sy = if bottom_up {
+            (sh as usize - 1).saturating_sub(sy_top)
+        } else {
+            sy_top
+        };
+        let row_start = sy * abs_stride;
+        let dst_row = y as usize * dw as usize * 4;
+        if sw == dw {
+            let dst_slice = &mut out[dst_row..dst_row + row_bytes];
+            dst_slice.copy_from_slice(&src[row_start..row_start + row_bytes]);
+            for px in dst_slice.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        } else {
+            for x in 0..dw {
+                let sx =
+                    ((x as u64 * sw as u64) / dw as u64).min(sw.saturating_sub(1) as u64) as usize;
+                let si = row_start + sx * 4;
+                let di = dst_row + x as usize * 4;
+                out[di] = src[si];
+                out[di + 1] = src[si + 1];
+                out[di + 2] = src[si + 2];
+                out[di + 3] = 255;
+            }
         }
     }
-    out
+    Some(out)
 }
 
 fn target_video_size(src_w: u32, src_h: u32) -> (u32, u32) {
@@ -383,9 +482,10 @@ fn run_video_loop(
 ) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_API_VERSION,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes,
-        MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes, MFCreateMediaType,
+        MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup,
         MFSTARTUP_NOSOCKET, MFVideoFormat_RGB32,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -422,7 +522,10 @@ fn run_video_loop(
         }
         let url = HSTRING::from(path.as_os_str());
         let reader: IMFSourceReader = MFCreateSourceReaderFromURL(&url, attrs.as_ref())
-            .context("Не удалось открыть MP4 (Media Foundation)")?;
+            .context(rc_ui_core::i18n::loc(
+            "Failed to open MP4 (Media Foundation)",
+            "Не удалось открыть MP4 (Media Foundation)",
+        ))?;
 
         // Request RGB32 (BGRA layout in memory on Windows).
         let out_type: IMFMediaType = MFCreateMediaType()?;
@@ -430,19 +533,31 @@ fn run_video_loop(
         out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type)
-            .context("MP4 кодек не поддерживается Media Foundation")?;
+            .context(rc_ui_core::i18n::loc(
+            "MP4 codec is not supported by Media Foundation",
+            "MP4 кодек не поддерживается Media Foundation",
+        ))?;
 
         let cur_type = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?;
         let frame_size = cur_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let src_w = (frame_size >> 32) as u32;
         let src_h = (frame_size & 0xFFFF_FFFF) as u32;
         if src_w == 0 || src_h == 0 || src_w > 7680 || src_h > 4320 {
-            bail!("Некорректное разрешение MP4: {src_w}x{src_h}");
+            bail!(
+            "{}: {src_w}x{src_h}",
+            rc_ui_core::i18n::loc("Invalid MP4 resolution", "Некорректное разрешение MP4")
+        );
         }
+        let default_stride = (src_w as isize) * 4;
+        let stride_bytes = cur_type
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|v| v as i32 as isize)
+            .unwrap_or(default_stride);
         let (dst_w, dst_h) = target_video_size(src_w, src_h);
         let frame_interval = Duration::from_secs_f64(1.0 / (TARGET_VIDEO_FPS * playback_rate as f64));
         let mut next_frame_at = Instant::now();
         let mut decoded_first = false;
+        let mut consecutive_eof = 0u32;
 
         while !stop.load(Ordering::Acquire) && gen_ref.load(Ordering::Acquire) == epoch {
             if paused.load(Ordering::Acquire) && decoded_first {
@@ -465,9 +580,23 @@ fn run_video_loop(
                 break;
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                consecutive_eof += 1;
+                if consecutive_eof >= 3 || (!decoded_first && consecutive_eof >= 2) {
+                    if !decoded_first {
+                        bail!(
+                            "{}",
+                            rc_ui_core::i18n::loc(
+                                "MP4 contains no decodable video frames",
+                                "MP4 не содержит декодируемых видеокадров",
+                            )
+                        );
+                    }
+                    break;
+                }
                 // Loop cleanly back to start (VT_I8 = 0).
                 let pos = PROPVARIANT::from(0i64);
                 let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pos);
+                std::thread::sleep(Duration::from_millis(16));
                 continue;
             }
             let Some(sample) = sample else {
@@ -478,21 +607,19 @@ fn run_video_loop(
             let mut max_len = 0u32;
             let mut cur_len = 0u32;
             buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))?;
-            let expected = (src_w as usize) * (src_h as usize) * 4;
-            if !ptr.is_null() && (cur_len as usize) >= expected {
-                let raw = std::slice::from_raw_parts(ptr, expected);
-                let mut bgra = downscale_bgra(raw, src_w, src_h, dst_w, dst_h);
-                // Force opaque alpha channel (RGB32 leaves alpha byte undefined/0).
-                for px in bgra.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-                let _ = buffer.Unlock();
-                if let Ok(img) = make_render_image_from_bgra(dst_w, dst_h, bgra) {
-                    push_frame(epoch, gen_ref, slot, img);
-                    decoded_first = true;
-                }
+            let maybe_bgra = if !ptr.is_null() {
+                let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+                downscale_rgb32_with_stride(raw, src_w, src_h, dst_w, dst_h, stride_bytes)
             } else {
-                let _ = buffer.Unlock();
+                None
+            };
+            let _ = buffer.Unlock();
+            if let Some(bgra) = maybe_bgra
+                && let Ok(img) = make_render_image_from_bgra(dst_w, dst_h, bgra)
+            {
+                push_frame(epoch, gen_ref, slot, img);
+                decoded_first = true;
+                consecutive_eof = 0;
             }
 
             next_frame_at += frame_interval;
@@ -546,14 +673,16 @@ fn run_video_loop(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Для живых MP4-обоев на Linux установите ffmpeg")?;
+        .context(rc_ui_core::i18n::loc(
+            "Install ffmpeg for live MP4 wallpapers on Linux",
+            "Для живых MP4-обоев на Linux установите ffmpeg",
+        ))?;
 
     let mut stdout = child
         .stdout
         .take()
         .context("ffmpeg stdout unavailable")?;
     let frame_bytes = (w as usize) * (h as usize) * 4;
-    let mut buf = vec![0u8; frame_bytes];
     let frame_interval = Duration::from_secs_f64(1.0 / fps);
     let mut decoded_first = false;
 
@@ -562,10 +691,11 @@ fn run_video_loop(
             std::thread::sleep(Duration::from_millis(120));
             continue;
         }
-        if stdout.read_exact(&mut buf).is_err() {
+        let mut frame = vec![0u8; frame_bytes];
+        if stdout.read_exact(&mut frame).is_err() {
             break;
         }
-        if let Ok(img) = make_render_image_from_bgra(w, h, buf.clone()) {
+        if let Ok(img) = make_render_image_from_bgra(w, h, frame) {
             push_frame(epoch, gen_ref, slot, img);
             decoded_first = true;
         }

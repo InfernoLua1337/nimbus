@@ -25,6 +25,7 @@ use rc_core::{
 };
 use rc_ui_core::i18n::loc;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,6 +169,450 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 #[inline]
+fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    let inv2 = inv * inv;
+    1.0 - inv2 * inv2 * inv
+}
+
+#[inline]
+fn ease_out_expo(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 0.999 {
+        1.0
+    } else {
+        1.0 - 2.0_f32.powf(-10.0 * t)
+    }
+}
+
+#[inline]
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
+#[inline]
+fn stagger_progress(elapsed_s: f32, delay_s: f32, dur_s: f32) -> f32 {
+    if dur_s <= 0.0001 {
+        return 1.0;
+    }
+    ease_out_quint(((elapsed_s - delay_s) / dur_s).clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JamFlowPhase {
+    Idle,
+    Creating {
+        started_at: Instant,
+    },
+    Joining {
+        code: String,
+        started_at: Instant,
+    },
+    EnteringRoom {
+        started_at: Instant,
+        is_create: bool,
+        room_code: String,
+    },
+}
+
+const JAM_PENDING_TIMEOUT: Duration = Duration::from_secs(14);
+const JAM_ENTER_ANIM_SECS: f32 = 0.78;
+const JAM_ENTER_BADGE_SECS: f32 = 2.15;
+const JAM_BLOOM_SECS: f32 = 0.72;
+const JAM_CHROME_BLOOM_SECS: f32 = 0.82;
+const JAM_SHAKE_SECS: f32 = 0.42;
+const JAM_RIM_FLASH_SECS: f32 = 0.62;
+const JAM_MEMBER_ENTER_SECS: f32 = 0.92;
+
+struct JamAnimState {
+    phase: JamFlowPhase,
+    was_in_room: bool,
+    last_room_code: Option<String>,
+    last_error_seq: u64,
+    last_code_input: String,
+    error_shake_at: Option<Instant>,
+    inline_error: Option<String>,
+    guest_perm_anim: f32,
+    form_swap_anim: f32,
+    strip_anim: f32,
+    last_strip_text: String,
+    last_strip_is_host: bool,
+    last_strip_local_paused: bool,
+    chrome_bloom_at: Option<Instant>,
+    member_room_code: Option<String>,
+    member_seen_at: HashMap<u64, Instant>,
+    members_initialized: bool,
+    is_popover_open: bool,
+}
+
+impl Default for JamAnimState {
+    fn default() -> Self {
+        Self {
+            phase: JamFlowPhase::Idle,
+            was_in_room: false,
+            last_room_code: None,
+            last_error_seq: 0,
+            last_code_input: String::new(),
+            error_shake_at: None,
+            inline_error: None,
+            guest_perm_anim: 1.0,
+            form_swap_anim: 0.0,
+            strip_anim: 0.0,
+            last_strip_text: String::new(),
+            last_strip_is_host: false,
+            last_strip_local_paused: false,
+            chrome_bloom_at: None,
+            member_room_code: None,
+            member_seen_at: HashMap::new(),
+            members_initialized: false,
+            is_popover_open: false,
+        }
+    }
+}
+
+static JAM_UI: LazyLock<Mutex<JamAnimState>> = LazyLock::new(|| Mutex::new(JamAnimState::default()));
+
+/// Signals that the user initiated Jam room creation (starts the broadcast-ring animation).
+pub fn notify_jam_creating() {
+    let mut st = JAM_UI.lock();
+    st.phase = JamFlowPhase::Creating {
+        started_at: Instant::now(),
+    };
+    st.inline_error = None;
+    st.error_shake_at = None;
+    st.form_swap_anim = 0.0;
+}
+
+/// Signals that the user initiated joining a Jam room by code (starts the tuning-in animation).
+pub fn notify_jam_joining(raw_code: &str) {
+    let code = raw_code.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        let mut st = JAM_UI.lock();
+        st.error_shake_at = Some(Instant::now());
+        st.inline_error = Some(loc("Enter a room code", "Введите код комнаты").to_string());
+        return;
+    }
+    let mut st = JAM_UI.lock();
+    st.phase = JamFlowPhase::Joining {
+        code,
+        started_at: Instant::now(),
+    };
+    st.inline_error = None;
+    st.error_shake_at = None;
+    st.form_swap_anim = 0.0;
+}
+
+/// Clears any pending Jam create/join animation cleanly (e.g. Cancel button).
+pub fn cancel_jam_pending() {
+    let mut st = JAM_UI.lock();
+    if matches!(
+        st.phase,
+        JamFlowPhase::Creating { .. } | JamFlowPhase::Joining { .. }
+    ) {
+        st.phase = JamFlowPhase::Idle;
+        st.form_swap_anim = 0.0;
+    }
+}
+
+/// Returns `(is_pending, is_joining)` for chrome widgets such as the topbar Jam button.
+pub fn jam_pending_kind() -> (bool, bool) {
+    let st = JAM_UI.lock();
+    match st.phase {
+        JamFlowPhase::Creating { .. } => (true, false),
+        JamFlowPhase::Joining { .. } => (true, true),
+        JamFlowPhase::Idle | JamFlowPhase::EnteringRoom { .. } => (false, false),
+    }
+}
+
+/// Returns `(strip_anim, chrome_bloom_0_to_1, last_text, last_is_host, last_local_paused)`
+/// so the top bar live dot and floating deck Jam status strip animate smoothly.
+pub fn jam_chrome_state() -> (f32, f32, String, bool, bool) {
+    let st = JAM_UI.lock();
+    let bloom = st
+        .chrome_bloom_at
+        .map(|at| {
+            let t = at.elapsed().as_secs_f32() / JAM_CHROME_BLOOM_SECS;
+            if t >= 1.0 { 0.0 } else { 1.0 - t }
+        })
+        .unwrap_or(0.0);
+    (
+        st.strip_anim,
+        bloom,
+        st.last_strip_text.clone(),
+        st.last_strip_is_host,
+        st.last_strip_local_paused,
+    )
+}
+
+/// Advances the Jam animation state machine once per frame from `app.rs`.
+/// Returns `true` if a smooth high-Hz animation frame is currently needed.
+pub fn step_jam_anim(app: &NimbusGpuiApp, dt_s: f32, anim_on: bool) -> bool {
+    let mut st = JAM_UI.lock();
+    let now = Instant::now();
+    let in_room = app.hub.jam_room.is_some();
+    let popover_open = app.jam_popover_open && !app.karaoke_mode;
+    st.is_popover_open = popover_open;
+
+    // Clear inline error as soon as the user edits the room code input.
+    if st.last_code_input != app.hub.jam_code_input {
+        st.last_code_input.clone_from(&app.hub.jam_code_input);
+        if st.inline_error.is_some() {
+            st.inline_error = None;
+        }
+    }
+
+    // Track server error signal while creating or joining.
+    if app.hub.jam_error_seq != st.last_error_seq {
+        st.last_error_seq = app.hub.jam_error_seq;
+        if matches!(
+            st.phase,
+            JamFlowPhase::Creating { .. } | JamFlowPhase::Joining { .. }
+        ) {
+            st.phase = JamFlowPhase::Idle;
+            st.form_swap_anim = 0.0;
+            st.error_shake_at = Some(now);
+            st.inline_error = app.hub.jam_room_error.clone();
+        }
+    }
+
+    // Guard against stuck Connecting/Creating state if server never replies.
+    let timed_out = match st.phase {
+        JamFlowPhase::Creating { started_at } | JamFlowPhase::Joining { started_at, .. } => {
+            started_at.elapsed() >= JAM_PENDING_TIMEOUT
+        }
+        JamFlowPhase::Idle | JamFlowPhase::EnteringRoom { .. } => false,
+    };
+    if timed_out {
+        st.phase = JamFlowPhase::Idle;
+        st.form_swap_anim = 0.0;
+        st.error_shake_at = Some(now);
+        st.inline_error = Some(
+            loc(
+                "Server did not respond — try again",
+                "Сервер не ответил — попробуйте ещё раз",
+            )
+            .to_string(),
+        );
+    }
+
+    // Detect room entry / room switch / room exit.
+    if let Some(ref room) = app.hub.jam_room {
+        let is_new_room = !st.was_in_room
+            || st.last_room_code.as_deref() != Some(room.code.as_str());
+        if is_new_room {
+            let is_create = match st.phase {
+                JamFlowPhase::Creating { .. } => true,
+                JamFlowPhase::Joining { .. } => false,
+                JamFlowPhase::Idle | JamFlowPhase::EnteringRoom { .. } => app.hub.jam_is_host(),
+            };
+            st.phase = JamFlowPhase::EnteringRoom {
+                started_at: now,
+                is_create,
+                room_code: room.code.clone(),
+            };
+            st.last_room_code = Some(room.code.clone());
+            st.inline_error = None;
+            st.error_shake_at = None;
+            st.form_swap_anim = 0.0;
+            st.chrome_bloom_at = anim_on.then_some(now);
+            st.guest_perm_anim = if room.guests_can_add_to_queue { 1.0 } else { 0.0 };
+
+            // Reset member enter tracking for the new room so every row staggers cleanly.
+            st.member_room_code = Some(room.code.clone());
+            st.member_seen_at.clear();
+            for m in &room.members {
+                st.member_seen_at.insert(m.sc_user_id, now);
+            }
+            st.members_initialized = true;
+        } else {
+            // Existing room: detect newly joined participants for subtle row entrance.
+            if st.member_room_code.as_deref() != Some(room.code.as_str()) {
+                st.member_room_code = Some(room.code.clone());
+                st.member_seen_at.clear();
+                st.members_initialized = false;
+            }
+            let current_ids: std::collections::HashSet<u64> =
+                room.members.iter().map(|m| m.sc_user_id).collect();
+            st.member_seen_at.retain(|id, _| current_ids.contains(id));
+            let already_init = st.members_initialized;
+            for m in &room.members {
+                st.member_seen_at
+                    .entry(m.sc_user_id)
+                    .or_insert_with(|| {
+                        if already_init && anim_on {
+                            now
+                        } else {
+                            now.checked_sub(Duration::from_secs(5)).unwrap_or(now)
+                        }
+                    });
+            }
+            st.members_initialized = true;
+
+            // Smooth guest queue toggle lerp.
+            let target_perm = if room.guests_can_add_to_queue { 1.0 } else { 0.0 };
+            if !anim_on {
+                st.guest_perm_anim = target_perm;
+            } else {
+                let speed = dt_s / 0.19;
+                if st.guest_perm_anim < target_perm {
+                    st.guest_perm_anim = (st.guest_perm_anim + speed).min(1.0);
+                } else if st.guest_perm_anim > target_perm {
+                    st.guest_perm_anim = (st.guest_perm_anim - speed).max(0.0);
+                }
+            }
+        }
+
+        // Snapshot status strip content so leaving animates out gracefully with real text.
+        let is_host = app.hub.jam_is_host();
+        let is_local_paused = !is_host && app.hub.jam_local_paused;
+        let listeners = room.members.len().saturating_sub(1);
+        st.last_strip_is_host = is_host;
+        st.last_strip_local_paused = is_local_paused;
+        st.last_strip_text = if is_host {
+            if listeners == 0 {
+                format!("Jam · {} · {}", loc("You are hosting", "Вы управляете"), room.code)
+            } else {
+                format!(
+                    "Jam · {} · {listeners} {} · {}",
+                    loc("You are hosting", "Вы управляете"),
+                    loc("listening", "слушают"),
+                    room.code
+                )
+            }
+        } else if is_local_paused {
+            loc(
+                "Jam · Locally paused · press Play to sync",
+                "Jam · На паузе у вас · нажмите Play для синхронизации",
+            )
+            .to_string()
+        } else {
+            let host_name = app.hub.jam_host_name();
+            if room.guests_can_add_to_queue {
+                format!(
+                    "Jam · {} {host_name} · {}",
+                    loc("Hosted by", "Управляет"),
+                    loc("guests can add tracks", "можно добавлять треки")
+                )
+            } else {
+                format!("Jam · {} {host_name}", loc("Hosted by", "Управляет"))
+            }
+        };
+    } else if st.was_in_room {
+        st.last_room_code = None;
+        st.member_room_code = None;
+        st.member_seen_at.clear();
+        st.members_initialized = false;
+        if matches!(st.phase, JamFlowPhase::EnteringRoom { .. }) {
+            st.phase = JamFlowPhase::Idle;
+        }
+    }
+    st.was_in_room = in_room;
+
+    // Retire expired chrome bloom / shake / EnteringRoom state.
+    if st
+        .chrome_bloom_at
+        .is_some_and(|at| at.elapsed().as_secs_f32() >= JAM_CHROME_BLOOM_SECS)
+    {
+        st.chrome_bloom_at = None;
+    }
+    if st
+        .error_shake_at
+        .is_some_and(|at| at.elapsed().as_secs_f32() >= JAM_RIM_FLASH_SECS)
+    {
+        st.error_shake_at = None;
+    }
+    if matches!(
+        st.phase,
+        JamFlowPhase::EnteringRoom { started_at, .. }
+            if started_at.elapsed().as_secs_f32() >= JAM_ENTER_BADGE_SECS
+    ) {
+        st.phase = JamFlowPhase::Idle;
+    }
+
+    // Step smooth form crossfade (when switching between Idle <-> Creating/Joining).
+    if !anim_on {
+        st.form_swap_anim = 1.0;
+    } else if st.form_swap_anim < 1.0 {
+        st.form_swap_anim = (st.form_swap_anim + dt_s / 0.24).min(1.0);
+    }
+
+    // Step floating dock status strip open/close.
+    let strip_target = if in_room { 1.0 } else { 0.0 };
+    if !anim_on {
+        st.strip_anim = strip_target;
+    } else if in_room {
+        if st.strip_anim < 0.999 {
+            st.strip_anim = (st.strip_anim + dt_s / 0.28).min(1.0);
+        } else {
+            st.strip_anim = 1.0;
+        }
+    } else if st.strip_anim > 0.001 {
+        st.strip_anim = (st.strip_anim - dt_s / 0.20).max(0.0);
+    } else {
+        st.strip_anim = 0.0;
+    }
+
+    if !anim_on {
+        return false;
+    }
+
+    let pending_active = matches!(
+        st.phase,
+        JamFlowPhase::Creating { .. } | JamFlowPhase::Joining { .. }
+    );
+    let entering_active = matches!(
+        st.phase,
+        JamFlowPhase::EnteringRoom { started_at, .. }
+            if started_at.elapsed().as_secs_f32() < JAM_ENTER_BADGE_SECS
+    );
+    let perm_moving = app.hub.jam_room.as_ref().is_some_and(|r| {
+        let tgt = if r.guests_can_add_to_queue { 1.0 } else { 0.0 };
+        (st.guest_perm_anim - tgt).abs() > 0.004
+    });
+    let strip_moving = (st.strip_anim - strip_target).abs() > 0.003;
+    let member_anim = st.member_seen_at.values().any(|at| {
+        at.elapsed().as_secs_f32() < JAM_MEMBER_ENTER_SECS
+    });
+
+    pending_active
+        || entering_active
+        || st.error_shake_at.is_some()
+        || st.chrome_bloom_at.is_some()
+        || strip_moving
+        || perm_moving
+        || member_anim
+        || (popover_open && st.form_swap_anim < 0.999)
+}
+
+#[inline]
+fn step_anim_dur(cur: &mut f32, target_open: bool, dt_s: f32, anim_on: bool, open_dur: f32, close_dur: f32) -> bool {
+    let target = if target_open { 1.0 } else { 0.0 };
+    if !anim_on {
+        *cur = target;
+        return false;
+    }
+    let dur = if target_open { open_dur } else { close_dur };
+    if target_open {
+        if *cur < 0.999 {
+            *cur = (*cur + dt_s / dur).min(1.0);
+            return *cur < 0.999;
+        }
+        *cur = 1.0;
+    } else if *cur > 0.001 {
+        *cur = (*cur - dt_s / dur).max(0.0);
+        return *cur > 0.001;
+    } else {
+        *cur = 0.0;
+    }
+    false
+}
+
+#[inline]
 fn step_anim(cur: &mut f32, target_open: bool, dt_s: f32, anim_on: bool) -> bool {
     let target = if target_open { 1.0 } else { 0.0 };
     if !anim_on {
@@ -190,6 +635,379 @@ fn step_anim(cur: &mut f32, target_open: bool, dt_s: f32, anim_on: bool) -> bool
     false
 }
 
+/// Strokes a smooth circle centered at `(cx, cy)` onto the GPU canvas.
+fn paint_circle_stroke(
+    window: &mut gpui::Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    color: gpui::Rgba,
+    segs: usize,
+) {
+    if radius <= 1.0 || color.a <= 0.002 {
+        return;
+    }
+    let mut pb = gpui::PathBuilder::stroke(px(stroke_w));
+    for i in 0..=segs {
+        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let p = point(px(cx + a.cos() * radius), px(cy + a.sin() * radius));
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
+        }
+    }
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Strokes a smooth partial arc centered at `(cx, cy)` onto the GPU canvas.
+#[allow(clippy::too_many_arguments)]
+fn paint_arc_stroke(
+    window: &mut gpui::Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_angle: f32,
+    sweep: f32,
+    stroke_w: f32,
+    color: gpui::Rgba,
+    segs: usize,
+) {
+    if radius <= 1.0 || color.a <= 0.002 {
+        return;
+    }
+    let mut pb = gpui::PathBuilder::stroke(px(stroke_w));
+    for i in 0..=segs {
+        let a = start_angle + (i as f32 / segs as f32) * sweep;
+        let p = point(px(cx + a.cos() * radius), px(cy + a.sin() * radius));
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
+        }
+    }
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints a soft glowing circle using GPUI's native rounded quad renderer.
+fn paint_glow_disc(
+    window: &mut gpui::Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: gpui::Rgba,
+) {
+    if radius <= 0.5 || color.a <= 0.002 {
+        return;
+    }
+    let bounds = gpui::Bounds {
+        origin: point(px(cx - radius), px(cy - radius)),
+        size: gpui::size(px(radius * 2.0), px(radius * 2.0)),
+    };
+    window.paint_quad(gpui::fill(bounds, color).corner_radii(px(radius)));
+}
+
+/// Renders the atmospheric GPU stage while creating a room (outward broadcast ripples)
+/// or joining a room by code (inward converging signal rings + code chip).
+fn render_jam_pending_canvas(
+    elapsed_s: f32,
+    is_join: bool,
+    acc: [u8; 3],
+    is_light: bool,
+) -> AnyElement {
+    let acc_r = acc[0] as f32 / 255.0;
+    let acc_g = acc[1] as f32 / 255.0;
+    let acc_b = acc[2] as f32 / 255.0;
+    gpui::canvas(
+        move |_, _, _| (),
+        move |bounds, (), window, _| {
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let base_alpha = if is_light { 0.22 } else { 0.26 };
+
+            // Breathing soft radial ambient glow layers behind the central icon well.
+            let breath = 0.5 + 0.5 * (elapsed_s * 2.6).sin();
+            paint_glow_disc(
+                window,
+                cx,
+                cy,
+                46.0 + breath * 8.0,
+                gpui::Rgba {
+                    r: acc_r,
+                    g: acc_g,
+                    b: acc_b,
+                    a: (if is_light { 0.06 } else { 0.09 }) * (0.7 + 0.3 * breath),
+                },
+            );
+            paint_glow_disc(
+                window,
+                cx,
+                cy,
+                31.0 + breath * 4.0,
+                gpui::Rgba {
+                    r: acc_r,
+                    g: acc_g,
+                    b: acc_b,
+                    a: (if is_light { 0.10 } else { 0.14 }) * (0.75 + 0.25 * breath),
+                },
+            );
+
+            // 3 phase-staggered concentric wave rings:
+            // Create = broadcasting outward; Join = converging inward toward the room.
+            let period = 1.95_f32;
+            for ring_idx in 0..3usize {
+                let phase = ((elapsed_s / period) + ring_idx as f32 / 3.0).fract();
+                let eased = if is_join {
+                    1.0 - ease_out_cubic(phase)
+                } else {
+                    ease_out_cubic(phase)
+                };
+                let radius = 21.0 + eased * 37.0;
+                let env = (phase * std::f32::consts::PI).sin().max(0.0);
+                let ring_a = base_alpha * env * (1.0 - 0.25 * phase);
+                let stroke = 1.5 - 0.5 * eased;
+                paint_circle_stroke(
+                    window,
+                    cx,
+                    cy,
+                    radius,
+                    stroke.max(0.9),
+                    gpui::Rgba {
+                        r: acc_r,
+                        g: acc_g,
+                        b: acc_b,
+                        a: ring_a,
+                    },
+                    44,
+                );
+            }
+
+            // Crisp background orbital track directly framing the central icon well.
+            paint_circle_stroke(
+                window,
+                cx,
+                cy,
+                26.5,
+                1.5,
+                gpui::Rgba {
+                    r: acc_r,
+                    g: acc_g,
+                    b: acc_b,
+                    a: if is_light { 0.18 } else { 0.22 },
+                },
+                36,
+            );
+
+            // Primary fast rotating accent orbital arc with gentle breathing sweep.
+            let dir = if is_join { -1.0 } else { 1.0 };
+            let rot = elapsed_s * 4.2 * dir;
+            let sweep = 1.35 + 1.15 * (0.5 + 0.5 * (elapsed_s * 2.2).sin());
+            paint_arc_stroke(
+                window,
+                cx,
+                cy,
+                26.5,
+                rot,
+                sweep,
+                2.0,
+                gpui::Rgba {
+                    r: acc_r,
+                    g: acc_g,
+                    b: acc_b,
+                    a: 0.92,
+                },
+                26,
+            );
+
+            // Counter-rotating delicate outer whisper arc for extra depth.
+            let rot2 = -elapsed_s * 2.3 * dir + std::f32::consts::PI * 0.65;
+            paint_arc_stroke(
+                window,
+                cx,
+                cy,
+                32.0,
+                rot2,
+                1.15,
+                1.15,
+                gpui::Rgba {
+                    r: if is_light { acc_r * 0.7 } else { (acc_r + 0.35).min(1.0) },
+                    g: if is_light { acc_g * 0.7 } else { (acc_g + 0.35).min(1.0) },
+                    b: if is_light { acc_b * 0.7 } else { (acc_b + 0.35).min(1.0) },
+                    a: if is_light { 0.32 } else { 0.42 },
+                },
+                18,
+            );
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+/// Renders a sleek indeterminate liquid-glass shimmer rail inside the pending stage.
+fn render_jam_shimmer_rail(elapsed_s: f32, acc: [u8; 3], is_light: bool) -> AnyElement {
+    let acc_r = acc[0] as f32 / 255.0;
+    let acc_g = acc[1] as f32 / 255.0;
+    let acc_b = acc[2] as f32 / 255.0;
+    let track_col = if is_light {
+        rgba_u8(15, 23, 42, 20)
+    } else {
+        rgba_u8(255, 255, 255, 22)
+    };
+    div()
+        .w(px(164.0))
+        .h(px(3.0))
+        .rounded(px(999.0))
+        .bg(track_col)
+        .overflow_hidden()
+        .child(
+            gpui::canvas(
+                move |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let bx = f32::from(bounds.origin.x);
+                    let by = f32::from(bounds.origin.y);
+                    let bw = f32::from(bounds.size.width).max(1.0);
+                    let bh = f32::from(bounds.size.height).max(1.0);
+                    // Smooth oscillating ease-in-out comet sliding inside the rail.
+                    let phase = (elapsed_s * 0.88).fract();
+                    let p = ease_in_out_cubic(phase);
+                    let seg_w = bw * (0.28 + 0.16 * (phase * std::f32::consts::PI).sin().max(0.0));
+                    let left = bx + (-seg_w * 0.45) + p * (bw + seg_w * 0.45);
+                    let clamped_l = left.max(bx);
+                    let clamped_r = (left + seg_w).min(bx + bw);
+                    let w = (clamped_r - clamped_l).max(0.0);
+                    if w > 0.5 {
+                        let q = gpui::Bounds {
+                            origin: point(px(clamped_l), px(by)),
+                            size: gpui::size(px(w), px(bh)),
+                        };
+                        window.paint_quad(
+                            gpui::fill(
+                                q,
+                                gpui::Rgba {
+                                    r: acc_r,
+                                    g: acc_g,
+                                    b: acc_b,
+                                    a: 0.90,
+                                },
+                            )
+                            .corner_radii(px(bh * 0.5)),
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Renders the brief celebratory bloom shockwave & soft luminous sheen sweeping across
+/// the popover glass card when a Jam room is created or joined.
+fn render_jam_room_bloom_canvas(
+    bloom_t: f32,
+    acc: [u8; 3],
+    is_light: bool,
+    is_create: bool,
+) -> AnyElement {
+    let t = bloom_t.clamp(0.0, 1.0);
+    let eased = ease_out_expo(t);
+    let fade = (1.0 - t).powi(2);
+    let (r, g, b) = if is_create {
+        (acc[0] as f32 / 255.0, acc[1] as f32 / 255.0, acc[2] as f32 / 255.0)
+    } else {
+        (
+            (acc[0] as f32 / 255.0 * 0.55 + 0.20 * 0.45).min(1.0),
+            (acc[1] as f32 / 255.0 * 0.55 + 0.83 * 0.45).min(1.0),
+            (acc[2] as f32 / 255.0 * 0.55 + 0.60 * 0.45).min(1.0),
+        )
+    };
+    let live_r = 52.0 / 255.0;
+    let live_g = 211.0 / 255.0;
+    let live_b = 153.0 / 255.0;
+    gpui::canvas(
+        move |_, _, _| (),
+        move |bounds, (), window, _| {
+            let bx = f32::from(bounds.origin.x);
+            let by = f32::from(bounds.origin.y);
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+            let cx = bx + bw * 0.5;
+            let cy = by + 98.0;
+
+            paint_glow_disc(
+                window,
+                cx,
+                cy,
+                42.0 + eased * 138.0,
+                gpui::Rgba {
+                    r,
+                    g,
+                    b,
+                    a: (if is_light { 0.09 } else { 0.14 }) * fade,
+                },
+            );
+            paint_circle_stroke(
+                window,
+                cx,
+                cy,
+                16.0 + eased * 152.0,
+                2.2 - eased * 1.1,
+                gpui::Rgba {
+                    r: live_r,
+                    g: live_g,
+                    b: live_b,
+                    a: (if is_light { 0.30 } else { 0.36 }) * fade,
+                },
+                52,
+            );
+            let t2 = ((t - 0.11) / 0.89).clamp(0.0, 1.0);
+            if t2 > 0.005 {
+                let e2 = ease_out_expo(t2);
+                let f2 = (1.0 - t2).powi(2);
+                paint_circle_stroke(
+                    window,
+                    cx,
+                    cy,
+                    12.0 + e2 * 124.0,
+                    1.6 - e2 * 0.6,
+                    gpui::Rgba {
+                        r,
+                        g,
+                        b,
+                        a: (if is_light { 0.22 } else { 0.28 }) * f2,
+                    },
+                    44,
+                );
+            }
+            let sheen_y = by + (-28.0) + eased * (bh + 56.0);
+            let sheen_h = 34.0;
+            let clamped_top = sheen_y.max(by);
+            let clamped_bot = (sheen_y + sheen_h).min(by + bh);
+            if clamped_bot > clamped_top + 1.0 {
+                let q = gpui::Bounds {
+                    origin: point(px(bx), px(clamped_top)),
+                    size: gpui::size(px(bw), px(clamped_bot - clamped_top)),
+                };
+                window.paint_quad(gpui::fill(
+                    q,
+                    gpui::Rgba {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: (if is_light { 0.10 } else { 0.045 }) * fade,
+                    },
+                ));
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
 fn schedule_overlay_tick(cx: &mut Context<NimbusGpuiApp>, delay_ms: u64) {
     if ANIM_TICK_SCHEDULED.swap(true, Ordering::AcqRel) {
         return;
@@ -200,7 +1018,7 @@ fn schedule_overlay_tick(cx: &mut Context<NimbusGpuiApp>, delay_ms: u64) {
             .timer(Duration::from_millis(delay_ms.clamp(8, 250)))
             .await;
         ANIM_TICK_SCHEDULED.store(false, Ordering::Release);
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |_, cx| {
                     cx.notify();
@@ -350,7 +1168,7 @@ fn launch_quote_card_job(
                 break;
             }
         }
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |this, cx| {
                     drain_pending_overlay_toasts(this);
@@ -491,6 +1309,7 @@ fn render_stable_lyric_line(
 
 /// Renders a real word-synced (ELRC) Karaoke lyric line with **constant** font size, weight,
 /// and spacing across active and inactive states (ZERO layout jitter), plus per-word click seeking.
+#[allow(clippy::too_many_arguments)]
 fn render_word_synced_lyric_line(
     line_idx: usize,
     track_id: u64,
@@ -975,6 +1794,7 @@ fn slice_snippet_lyrics(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_snippet_modal_for_track(
     app: &mut NimbusGpuiApp,
     track: Track,
@@ -1320,7 +2140,73 @@ pub fn render_antigarbage_controls(
 ) -> AnyElement {
     let blocked_tags = app.hub.blocklist.blocked_tags.clone();
     let hidden_channels = app.hub.blocklist.hidden_channels.clone();
+    let whole_word_only = app.hub.blocklist.whole_word_only;
+    let allowed_tracks = app.hub.blocklist.allowed_tracks.clone();
     let tag_input_val = app.wave_block_tag_input.clone();
+
+    let whole_word_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id((id_prefix, 902usize))
+                .px(px(10.0))
+                .py(px(4.5))
+                .rounded(px(999.0))
+                .bg(if whole_word_only {
+                    pal.accent_soft
+                } else {
+                    pal.surface
+                })
+                .border_1()
+                .border_color(if whole_word_only {
+                    pal.accent
+                } else {
+                    pal.border
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if whole_word_only {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(if whole_word_only {
+                        pal.accent_soft
+                    } else {
+                        pal.surface_hover
+                    })
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hub.toggle_blocklist_whole_word();
+                    cx.notify();
+                }))
+                .when(whole_word_only, |el| {
+                    el.child(
+                        icon_svg("icons/check.svg")
+                            .size(px(11.0))
+                            .text_color(pal.accent),
+                    )
+                })
+                .child(loc("Whole words only", "Только целые слова")),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.text_muted)
+                .child(loc(
+                    "Won't match inside words",
+                    "Не трогает части слов",
+                )),
+        );
 
     let mut chips = div().flex().flex_wrap().gap(px(6.0));
     for (idx, &tag) in PRESET_BLOCK_TAGS.iter().enumerate() {
@@ -1445,6 +2331,7 @@ pub fn render_antigarbage_controls(
                     "Скрывает совпадения в «Моей волне», «Ленте» и «Похожих»",
                 )),
         )
+        .child(whole_word_row)
         .child(chips)
         .child(add_row);
 
@@ -1486,6 +2373,57 @@ pub fn render_antigarbage_controls(
                     .child(loc("Hidden channels", "Скрытые каналы")),
             )
             .child(ch_list);
+    }
+
+    if !allowed_tracks.is_empty() {
+        let mut allow_list = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (idx, at) in allowed_tracks.into_iter().enumerate() {
+            let tid = at.track_id;
+            allow_list = allow_list.child(
+                div()
+                    .id((id_prefix, 700 + idx))
+                    .max_w(px(280.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hub.remove_allowed_track(tid);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .truncate()
+                            .child(at.label),
+                    )
+                    .child(div().flex_shrink_0().text_color(pal.text_muted).child("×")),
+            );
+        }
+        root = root
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text_secondary)
+                    .child(loc(
+                        "Track exceptions (never hidden)",
+                        "Исключения (не скрываются)",
+                    )),
+            )
+            .child(allow_list);
     }
 
     root.into_any_element()
@@ -2400,89 +3338,178 @@ pub fn render_karaoke_view(
 
             if has_synced_ctrl && off_eased > 0.02 {
                 let off_tid = cur_tid;
-                wrapper = wrapper.child(
+                let off_btn_label = if has_offset {
+                    format!("{:+.2}s", offset_ms as f64 / 1000.0)
+                } else {
+                    "0.00s".to_string()
+                };
+                let step_pill = |id: &'static str, label: &'static str, delta_ms: i64| {
                     div()
-                        .id("kar_offset_subrow")
-                        .opacity(off_eased)
-                        .h(px(26.0))
-                        .px(px(4.0))
+                        .id(id)
+                        .h(px(20.0))
+                        .px(px(7.0))
                         .rounded(px(999.0))
-                        .bg(ghost_bg_active)
-                        .border_1()
-                        .border_color(ghost_border)
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("kar_off_minus")
-                                .h(px(20.0))
-                                .px(px(10.0))
-                                .rounded(px(999.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text_primary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(ghost_hov))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.hub.nudge_lyrics_offset_ms(off_tid, -250);
-                                    cx.notify();
-                                }))
-                                .child("−0.25s"),
-                        )
-                        .child(
-                            div()
-                                .id("kar_off_zero")
-                                .h(px(20.0))
-                                .px(px(10.0))
-                                .rounded(px(999.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if has_offset {
-                                    pal.accent
-                                } else {
-                                    pal.text_muted
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(ghost_hov))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.hub.reset_lyrics_offset(off_tid);
-                                    cx.notify();
-                                }))
-                                .child(if has_offset {
-                                    format!("{:+.2}s", offset_ms as f64 / 1000.0)
-                                } else {
-                                    "0.00s".to_string()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("kar_off_plus")
-                                .h(px(20.0))
-                                .px(px(10.0))
-                                .rounded(px(999.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text_primary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(ghost_hov))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.hub.nudge_lyrics_offset_ms(off_tid, 250);
-                                    cx.notify();
-                                }))
-                                .child("+0.25s"),
-                        ),
-                );
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(ghost_hov))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.hub.nudge_lyrics_offset_ms(off_tid, delta_ms);
+                            cx.notify();
+                        }))
+                        .child(label)
+                };
+                let active_line_time_for_snap = lyr_for_cur.and_then(|l| {
+                    let idx = match l.playback_cursor(snap.position_secs, snap.duration_secs) {
+                        Some(rc_core::lyrics::LyricCursor::ActiveLine { idx, .. }) => idx,
+                        _ => 0,
+                    };
+                    l.synced.get(idx).map(|ln| ln.time_secs)
+                });
+                let snap_pos_secs = snap.position_secs;
+                let auto_synced_lines = lyr_for_cur.map(|l| l.synced.clone());
+                wrapper = wrapper
+                    .child(
+                        div()
+                            .id("kar_offset_subrow")
+                            .opacity(off_eased)
+                            .h(px(26.0))
+                            .px(px(4.0))
+                            .rounded(px(999.0))
+                            .bg(ghost_bg_active)
+                            .border_1()
+                            .border_color(ghost_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(step_pill("kar_off_m500", "−0.5", -500))
+                            .child(step_pill("kar_off_m100", "−0.1", -100))
+                            .child(
+                                div()
+                                    .id("kar_off_zero")
+                                    .h(px(20.0))
+                                    .px(px(8.0))
+                                    .rounded(px(999.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if has_offset {
+                                        pal.accent
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(ghost_hov))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.hub.reset_lyrics_offset(off_tid);
+                                        cx.notify();
+                                    }))
+                                    .child(off_btn_label),
+                            )
+                            .child(step_pill("kar_off_p100", "+0.1", 100))
+                            .child(step_pill("kar_off_p500", "+0.5", 500)),
+                    )
+                    .child(
+                        div()
+                            .id("kar_offset_actions_row")
+                            .opacity(off_eased)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(active_line_time_for_snap.map(|line_t| {
+                                div()
+                                    .id("kar_off_snap_now")
+                                    .h(px(22.0))
+                                    .px(px(9.0))
+                                    .rounded(px(999.0))
+                                    .bg(ghost_bg)
+                                    .border_1()
+                                    .border_color(ghost_border)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(ghost_hov).text_color(pal.text_primary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.hub.align_lyrics_line_to_pos(
+                                            off_tid,
+                                            line_t,
+                                            snap_pos_secs,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(loc("Now · Alt+Click", "Сейчас · Alt+клик"))
+                            }))
+                            .children(auto_synced_lines.map(|lines| {
+                                div()
+                                    .id("kar_off_auto_align")
+                                    .h(px(22.0))
+                                    .px(px(9.0))
+                                    .rounded(px(999.0))
+                                    .bg(ghost_bg)
+                                    .border_1()
+                                    .border_color(ghost_border)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(ghost_hov))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        match this.audio.estimate_lyrics_offset(off_tid, &lines, 8.0) {
+                                            Some((shift, conf)) if shift.abs() >= 0.08 && conf >= 0.16 => {
+                                                let ms = (shift * 1000.0).round() as i64;
+                                                this.hub.set_lyrics_offset_ms(off_tid, ms);
+                                                this.hub.push_toast_with_kind(
+                                                    rc_ui_core::hub::ToastKind::Success,
+                                                    format!(
+                                                        "{}: {:+.2}s ({:.0}%)",
+                                                        loc("Auto-sync", "Автовыравнивание"),
+                                                        shift,
+                                                        conf * 100.0
+                                                    ),
+                                                );
+                                            }
+                                            Some(_) => {
+                                                this.hub.push_toast_with_kind(
+                                                    rc_ui_core::hub::ToastKind::Info,
+                                                    loc(
+                                                        "Auto-sync: timing already looks aligned",
+                                                        "Автовыравнивание: сдвиг не требуется",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                            }
+                                            None => {
+                                                this.hub.push_toast_with_kind(
+                                                    rc_ui_core::hub::ToastKind::Info,
+                                                    loc(
+                                                        "Wait for more audio to buffer first",
+                                                        "Подожди загрузки аудио и попробуй ещё раз",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(loc("Auto", "Авто"))
+                            })),
+                    );
             }
             wrapper
         })
@@ -2806,8 +3833,8 @@ pub fn render_karaoke_view(
         let mut tops: Vec<f32> = Vec::with_capacity(end - start);
         let mut heights: Vec<f32> = Vec::with_capacity(end - start);
         let mut cur_y = 0.0_f32;
-        for idx in start..end {
-            let txt = lyr.synced[idx].text.trim();
+        for (idx, line) in lyr.synced.iter().enumerate().take(end).skip(start) {
+            let txt = line.text.trim();
             if txt.is_empty() {
                 tops.push(cur_y);
                 heights.push(0.0);
@@ -2943,7 +3970,9 @@ pub fn render_karaoke_view(
                 active_adlib,
                 if is_selected { 0.85 } else { focus_t.max(line_ht * 0.55) },
             );
+            let raw_line_time_secs = line.time_secs;
             let seek_t = (line.time_secs - lyr.offset_secs).max(0.0);
+            let cur_pos_for_align = snap.position_secs;
             let is_active_line = active_idx == Some(idx);
 
             // Honest word-by-word ONLY for real ELRC lines; whole-line fade for line-only LRC.
@@ -3045,6 +4074,24 @@ pub fn render_karaoke_view(
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
+                        if ev.modifiers().alt {
+                            this.hub.align_lyrics_line_to_pos(
+                                lyr_tid,
+                                raw_line_time_secs,
+                                cur_pos_for_align,
+                            );
+                            let off_s = (raw_line_time_secs - cur_pos_for_align).clamp(-30.0, 30.0);
+                            this.hub.push_toast_with_kind(
+                                rc_ui_core::hub::ToastKind::Success,
+                                format!(
+                                    "{}: {:+.2}s",
+                                    loc("Line synced", "Строка привязана"),
+                                    off_s
+                                ),
+                            );
+                            cx.notify();
+                            return;
+                        }
                         let shift = ev.modifiers().shift;
                         let handled_quote = {
                             let mut st = OVERLAY_UI.lock();
@@ -4054,7 +5101,7 @@ pub fn render_overlays(
         active |= step_anim(&mut st.fx_anim, fx_open, dt_s, anim_on);
         active |= step_anim(&mut st.wave_tune_anim, wave_tune_open, dt_s, anim_on);
         active |= step_anim(&mut st.snippet_anim, snippet_open, dt_s, anim_on);
-        active |= step_anim(&mut st.jam_anim, jam_open, dt_s, anim_on);
+        active |= step_anim_dur(&mut st.jam_anim, jam_open, dt_s, anim_on, 0.215, 0.145);
         active |= step_anim(&mut st.whats_new_anim, whats_new_open, dt_s, anim_on);
 
         if !atp_open && st.atp_anim <= 0.001 {
@@ -4565,7 +5612,7 @@ pub fn render_overlays(
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let title = if this.hub.new_playlist_title.trim().is_empty() {
-                            format!("Локальный · {}", tr_local.title)
+                            format!("{} · {}", loc("Local", "Локальный"), tr_local.title)
                         } else {
                             this.hub.new_playlist_title.clone()
                         };
@@ -4614,18 +5661,18 @@ pub fn render_overlays(
         let eased = ease_out_cubic(cmd_anim);
         let q = app.command_palette_query.trim().to_lowercase();
         let commands: &[(&str, &str)] = &[
-            ("play_pause", "Воспроизведение / Пауза (Space)"),
-            ("next", "Следующий трек"),
-            ("prev", "Предыдущий трек"),
-            ("shuffle", "Переключить Shuffle"),
-            ("repeat", "Переключить Repeat"),
-            ("karaoke", "Режим Караоке (F11)"),
-            ("eq", "Эквалайзер (Настройки)"),
-            ("queue", "Очередь воспроизведения"),
-            ("hud", "Монитор производительности HUD (Ctrl+Shift+P)"),
-            ("settings", "Открыть Настройки"),
-            ("home", "Открыть Главную"),
-            ("library", "Открыть Медиатеку"),
+            ("play_pause", loc("Play / Pause (Space)", "Воспроизведение / Пауза (Space)")),
+            ("next", loc("Next track", "Следующий трек")),
+            ("prev", loc("Previous track", "Предыдущий трек")),
+            ("shuffle", loc("Toggle Shuffle", "Переключить Shuffle")),
+            ("repeat", loc("Toggle Repeat", "Переключить Repeat")),
+            ("karaoke", loc("Karaoke mode (F11)", "Режим Караоке (F11)")),
+            ("eq", loc("Equalizer (Settings)", "Эквалайзер (Настройки)")),
+            ("queue", loc("Playback queue", "Очередь воспроизведения")),
+            ("hud", loc("Performance monitor HUD (Ctrl+Shift+P)", "Монитор производительности HUD (Ctrl+Shift+P)")),
+            ("settings", loc("Open Settings", "Открыть Настройки")),
+            ("home", loc("Open Home", "Открыть Главную")),
+            ("library", loc("Open Library", "Открыть Медиатеку")),
         ];
         let cmd_scroll_h = app.smooth_scroll.handle("cmd_palette_scroll");
         let mut list_inner = div()
@@ -4709,7 +5756,7 @@ pub fn render_overlays(
                                     "cmd_k_input",
                                     ActiveTextField::CommandPalette,
                                     &app.command_palette_query,
-                                    "Команда (Ctrl+K)…",
+                                    loc("Command (Ctrl+K)…", "Команда (Ctrl+K)…"),
                                     pal,
                                     cx,
                                 ))
@@ -4773,7 +5820,7 @@ pub fn render_overlays(
                             div().flex().justify_end().child(
                                 action_pill(
                                     "auth_diag_close",
-                                    "Закрыть ×",
+                                    loc("Close ×", "Закрыть ×"),
                                     pal.surface,
                                     pal.text_primary,
                                     pal,
@@ -4862,7 +5909,7 @@ pub fn render_overlays(
                                 .child(
                                     action_pill(
                                         "hud_rst",
-                                        "Сброс",
+                                        loc("Reset", "Сброс"),
                                         pal.surface,
                                         pal.text_secondary,
                                         pal,
@@ -4962,10 +6009,10 @@ pub fn render_overlays(
 
         let mut filters = div().flex().flex_wrap().gap(px(6.0));
         for (idx, lbl) in [
-            (0u8, format!("Все ({total})")),
-            (1u8, format!("Неоднозначные ({ambig_cnt})")),
-            (2u8, format!("Не найдено ({not_found_cnt})")),
-            (3u8, format!("Ошибки сети ({failed_cnt})")),
+            (0u8, format!("{} ({total})", loc("All", "Все"))),
+            (1u8, format!("{} ({ambig_cnt})", loc("Ambiguous", "Неоднозначные"))),
+            (2u8, format!("{} ({not_found_cnt})", loc("Not found", "Не найдено"))),
+            (3u8, format!("{} ({failed_cnt})", loc("Network errors", "Ошибки сети"))),
         ] {
             filters = filters.child(
                 action_pill(
@@ -4990,9 +6037,9 @@ pub fn render_overlays(
                 action_pill(
                     "imp_retry_err",
                     if busy {
-                        "Повторяю…".to_string()
+                        loc("Retrying…", "Повторяю…").to_string()
                     } else {
-                        format!("Повторить ошибки ({failed_cnt})")
+                        format!("{} ({failed_cnt})", loc("Retry failed", "Повторить ошибки"))
                     },
                     pal.warn_amber,
                     rgba_u8(12, 14, 20, 255),
@@ -5035,17 +6082,17 @@ pub fn render_overlays(
             }
             rendered_rows += 1;
             let status_txt = if r.lookup_failed {
-                "Ошибка сети".to_string()
+                loc("Network error", "Ошибка сети").to_string()
             } else if let Some(sid) = r.selected {
                 r.candidates
                     .iter()
                     .find(|c| c.id == sid)
                     .map(|c| format!("✓ {} - {}", c.title, c.user.display_name()))
-                    .unwrap_or_else(|| "✓ Выбран".to_string())
+                    .unwrap_or_else(|| loc("✓ Selected", "✓ Выбран").to_string())
             } else if r.candidates.is_empty() {
-                "Не найден".to_string()
+                loc("Not found", "Не найден").to_string()
             } else {
-                "Пропущен".to_string()
+                loc("Skipped", "Пропущен").to_string()
             };
             let q_retry = r.query.clone();
             rows_inner = rows_inner.child(
@@ -5084,7 +6131,7 @@ pub fn render_overlays(
                     .child(
                         action_pill(
                             ("imp_row_re", i),
-                            "Повторить",
+                            loc("Retry", "Повторить"),
                             pal.card,
                             pal.text_primary,
                             pal,
@@ -5102,9 +6149,15 @@ pub fn render_overlays(
                     .p(px(8.0))
                     .text_xs()
                     .text_color(pal.text_secondary)
-                    .child(format!(
-                        "Показаны первые {MAX_PREVIEW_ROWS} из {filtered_total} · при сохранении добавятся все выбранные ({selected_cnt})"
-                    )),
+                    .child(if rc_ui_core::i18n::is_russian() {
+                        format!(
+                            "Показаны первые {MAX_PREVIEW_ROWS} из {filtered_total} · при сохранении добавятся все выбранные ({selected_cnt})"
+                        )
+                    } else {
+                        format!(
+                            "Showing first {MAX_PREVIEW_ROWS} of {filtered_total} · saving will include all selected ({selected_cnt})"
+                        )
+                    }),
             );
         }
 
@@ -5116,13 +6169,19 @@ pub fn render_overlays(
                 r.candidates.iter().find(|c| c.id == sid).cloned()
             })
             .collect();
-        let selected_ids: Vec<u64> = selected_tracks.iter().map(|t| t.id).collect();
+        let selected_tracks_sc = selected_tracks.clone();
         let save_title = if app.hub.import_name.trim().is_empty() {
-            format!("Импорт · {}", rep.platform.title())
+            format!("{} · {}", loc("Import", "Импорт"), rep.platform.title())
         } else {
             app.hub.import_name.clone()
         };
         let save_title_sc = save_title.clone();
+        let sc_btn_label = if selected_cnt > rc_ui_core::hub::CoreHub::SOUNDCLOUD_PLAYLIST_CHUNK_SIZE {
+            let parts = selected_cnt.div_ceil(rc_ui_core::hub::CoreHub::SOUNDCLOUD_PLAYLIST_CHUNK_SIZE);
+            format!("{} ({selected_cnt} · {parts} {})", loc("Create on SoundCloud", "Создать в SoundCloud"), loc("parts", "ч."))
+        } else {
+            format!("{} ({selected_cnt})", loc("Create on SoundCloud", "Создать в SoundCloud"))
+        };
 
         let rows_box = div()
             .id("imp_rows_scroll")
@@ -5175,8 +6234,10 @@ pub fn render_overlays(
                                     .justify_between()
                                     .items_center()
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_primary).child(format!(
-                                        "Проверка импорта ({}) · выбрано {selected_cnt}/{total}",
-                                        rep.platform.title()
+                                        "{} ({}) · {} {selected_cnt}/{total}",
+                                        loc("Import review", "Проверка импорта"),
+                                        rep.platform.title(),
+                                        loc("selected", "выбрано")
                                     )))
                                     .child(
                                         action_pill("imp_close", "×", pal.surface, pal.text_primary, pal)
@@ -5190,7 +6251,7 @@ pub fn render_overlays(
                                 text_box_display(
                                     "imp_name_input",
                                     &app.hub.import_name,
-                                    "Название нового плейлиста…",
+                                    loc("New playlist title…", "Название нового плейлиста…"),
                                     app.active_field == ActiveTextField::ImportName,
                                     false,
                                     pal,
@@ -5209,16 +6270,16 @@ pub fn render_overlays(
                                     .child(
                                         action_pill(
                                             "imp_save_sc",
-                                            format!("Создать в SoundCloud ({selected_cnt})"),
+                                            sc_btn_label,
                                             act_bg,
                                             act_fg,
                                             pal,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !selected_ids.is_empty() {
-                                                this.hub.create_playlist_with_tracks(
+                                            if !selected_tracks_sc.is_empty() {
+                                                this.hub.create_playlist_with_full_tracks(
                                                     save_title_sc.clone(),
-                                                    selected_ids.clone(),
+                                                    selected_tracks_sc.clone(),
                                                     false,
                                                 );
                                                 this.hub.import_review = None;
@@ -5229,7 +6290,7 @@ pub fn render_overlays(
                                     .child(
                                         action_pill(
                                             "imp_save_loc",
-                                            "Сохранить локально",
+                                            loc("Save locally", "Сохранить локально"),
                                             pal.surface,
                                             pal.ok_green,
                                             pal,
@@ -5773,11 +6834,11 @@ pub fn render_overlays(
     if wave_tune_anim > 0.01 {
         let wt_eased = ease_out_cubic(wave_tune_anim);
         let wt_slide_y = (1.0 - wt_eased) * 14.0;
-        let wf = app.wave_filter.clone();
+        let wf = app.wave_filter;
 
         let char_labels: Vec<SharedString> = WaveCharacter::ALL
             .iter()
-            .map(|c| SharedString::from(c.label_ru()))
+            .map(|c| SharedString::from(loc(c.label_en(), c.label_ru())))
             .collect();
         let char_idx = WaveCharacter::ALL.iter().position(|c| *c == wf.character);
         let char_seg = sliding_pill_bar(
@@ -5806,7 +6867,7 @@ pub fn render_overlays(
 
         let mood_labels: Vec<SharedString> = WaveMood::ALL
             .iter()
-            .map(|m| SharedString::from(m.label_ru()))
+            .map(|m| SharedString::from(loc(m.label_en(), m.label_ru())))
             .collect();
         let mood_idx = WaveMood::ALL.iter().position(|m| *m == wf.mood);
         let mood_seg = sliding_pill_bar(
@@ -6025,7 +7086,18 @@ pub fn render_overlays(
                                             .text_color(pal.text_secondary)
                                             .child(loc("Character", "Характер")),
                                     )
-                                    .child(char_seg),
+                                    .child(char_seg)
+                                    .when(wf.character == WaveCharacter::Freshmen, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.text_muted)
+                                                .child(loc(
+                                                    "Fresh releases & rising underground artists (no leaks, reuploads, or majors)",
+                                                    "Свежие релизы и набирающие популярность артисты без сливов, перезаливов и мейнстрима",
+                                                )),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -6176,7 +7248,7 @@ pub fn render_overlays(
             let start_i = preview_active_idx.saturating_sub(1);
             let max_vis = if is_sq { 4 } else { 5 };
             let end_i = (start_i + max_vis).min(preview_lines.len());
-            for idx in start_i..end_i {
+            for (idx, pline) in preview_lines.iter().enumerate().take(end_i).skip(start_i) {
                 let is_act = idx == preview_active_idx;
                 let a = if is_act {
                     250
@@ -6197,7 +7269,7 @@ pub fn render_overlays(
                         })
                         .text_color(rgba_u8(255, 255, 255, a))
                         .truncate()
-                        .child(preview_lines[idx].text.clone()),
+                        .child(pline.text.clone()),
                 );
             }
         }
@@ -6566,7 +7638,7 @@ pub fn render_overlays(
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(
-                                                action_pill("sn_start_m5", "−5с", pal.surface, pal.text_primary, pal)
+                                                action_pill("sn_start_m5", loc("−5s", "−5с"), pal.surface, pal.text_primary, pal)
                                                     .py(px(3.5))
                                                     .px(px(9.0))
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -6579,7 +7651,7 @@ pub fn render_overlays(
                                                     })),
                                             )
                                             .child(
-                                                action_pill("sn_start_p5", "+5с", pal.surface, pal.text_primary, pal)
+                                                action_pill("sn_start_p5", loc("+5s", "+5с"), pal.surface, pal.text_primary, pal)
                                                     .py(px(3.5))
                                                     .px(px(9.0))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6839,16 +7911,123 @@ pub fn render_overlays(
         );
     }
 
-    // Floating Nimbus Jam Popover (~165ms smooth open/close)
+    // 8. Floating Nimbus Jam Popover (silky ease-out-quint + create/join/enter animations)
     if jam_anim > 0.01 {
-        let je = ease_out_cubic(jam_anim);
-        let slide_y = (1.0 - je) * -8.0;
+        let je = ease_out_quint(jam_anim);
+        let slide_y = (1.0 - je) * -10.0;
         // Live cover-reactive frosted glass matching Floating Stage Deck & Context Menu
         let pop_glass = crate::theme::chrome_glass(pal, je);
-        let pop_w = 352.0 - (1.0 - je) * 10.0;
+        let pop_w = 352.0 - (1.0 - je) * 12.0;
         let is_light = pal.is_light;
         let acc = pal.accent_rgb;
-        let outer_border = pop_glass.rim;
+
+        // Snapshot current Jam transition state once without holding the lock during build.
+        let (
+            jam_phase,
+            form_swap_eased,
+            shake_x,
+            rim_flash,
+            inline_error,
+            perm_anim_t,
+            member_seen_snap,
+            bloom_t,
+            badge_alpha,
+            enter_elapsed,
+            entering_is_create,
+        ) = {
+            let st = JAM_UI.lock();
+            let now = Instant::now();
+            let shake_x = st
+                .error_shake_at
+                .map(|at| {
+                    let e = at.elapsed().as_secs_f32() / JAM_SHAKE_SECS;
+                    if !anim_on || e >= 1.0 {
+                        0.0
+                    } else {
+                        (e * std::f32::consts::TAU * 3.25).sin() * (1.0 - e).powi(2) * 7.5
+                    }
+                })
+                .unwrap_or(0.0);
+            let rim_flash = st
+                .error_shake_at
+                .map(|at| {
+                    let e = at.elapsed().as_secs_f32() / JAM_RIM_FLASH_SECS;
+                    if !anim_on || e >= 1.0 {
+                        0.0
+                    } else {
+                        (1.0 - e).powi(2)
+                    }
+                })
+                .unwrap_or(0.0);
+            let (bloom_t, badge_alpha, enter_elapsed, entering_is_create) = match &st.phase {
+                JamFlowPhase::EnteringRoom {
+                    started_at,
+                    is_create,
+                    ..
+                } => {
+                    let el = now.duration_since(*started_at).as_secs_f32();
+                    let bt = if anim_on && el < JAM_BLOOM_SECS {
+                        Some((el / JAM_BLOOM_SECS).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    let ba = if el < JAM_ENTER_BADGE_SECS {
+                        let fade_in = ease_out_quint((el / 0.24).clamp(0.0, 1.0));
+                        let fade_out = if el > JAM_ENTER_BADGE_SECS - 0.55 {
+                            ((JAM_ENTER_BADGE_SECS - el) / 0.55).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        fade_in * fade_out
+                    } else {
+                        0.0
+                    };
+                    (bt, ba, el, *is_create)
+                }
+                _ => (None, 0.0, JAM_ENTER_ANIM_SECS + 1.0, false),
+            };
+            let form_swap = if anim_on {
+                ease_out_quint(st.form_swap_anim)
+            } else {
+                1.0
+            };
+            (
+                st.phase.clone(),
+                form_swap,
+                shake_x,
+                rim_flash,
+                st.inline_error.clone(),
+                ease_in_out_cubic(st.guest_perm_anim),
+                st.member_seen_at.clone(),
+                bloom_t,
+                badge_alpha,
+                enter_elapsed,
+                entering_is_create,
+            )
+        };
+
+        let is_pending = matches!(
+            jam_phase,
+            JamFlowPhase::Creating { .. } | JamFlowPhase::Joining { .. }
+        );
+        let is_entering = anim_on && enter_elapsed < JAM_ENTER_ANIM_SECS;
+        if (is_pending || is_entering || badge_alpha > 0.01 || rim_flash > 0.01) && !need_tick {
+            schedule_overlay_tick(cx, 16);
+        }
+
+        let err_border_col = if is_light {
+            rgba_u8(220, 38, 38, 220)
+        } else {
+            rgba_u8(248, 113, 113, 235)
+        };
+        let outer_border = if rim_flash > 0.01 {
+            crate::views::lerp_rgba(pop_glass.rim, err_border_col, rim_flash * 0.72)
+        } else if let Some(bt) = bloom_t {
+            let live_rim = rgba_u8(52, 211, 153, 190);
+            crate::views::lerp_rgba(pop_glass.rim, live_rim, (1.0 - bt).powi(2) * 0.55)
+        } else {
+            pop_glass.rim
+        };
         let subtle_fill = pop_glass.subtle_fill;
         let subtle_fill_hover = pop_glass.subtle_hover;
         let divider_col = pop_glass.divider;
@@ -6880,29 +8059,75 @@ pub fn render_overlays(
             rgba_u8(255, 255, 255, 36)
         };
 
-        let status_dot_col = match app.hub.jam_status {
-            rc_core::JamConnectionStatus::Connected => live_green,
-            rc_core::JamConnectionStatus::Connecting => pal.warn_amber,
-            rc_core::JamConnectionStatus::Disconnected => pal.text_muted,
-        };
-        let ping_text = match app.hub.jam_status {
-            rc_core::JamConnectionStatus::Connected => {
-                if let Some(ms) = app.hub.jam_ping_ms {
-                    format!("{ms} мс")
-                } else {
-                    loc("Online", "В сети").to_string()
-                }
+        let status_dot_col = if is_pending {
+            pal.accent
+        } else {
+            match app.hub.jam_status {
+                rc_core::JamConnectionStatus::Connected => live_green,
+                rc_core::JamConnectionStatus::Connecting => pal.warn_amber,
+                rc_core::JamConnectionStatus::Disconnected => pal.text_muted,
             }
-            rc_core::JamConnectionStatus::Connecting => loc("Connecting…", "Подключение…").to_string(),
-            rc_core::JamConnectionStatus::Disconnected => loc("Offline", "Оффлайн").to_string(),
+        };
+        let ping_text = match &jam_phase {
+            JamFlowPhase::Creating { .. } => loc("Creating…", "Создание…").to_string(),
+            JamFlowPhase::Joining { .. } => loc("Joining…", "Вход…").to_string(),
+            _ => match app.hub.jam_status {
+                rc_core::JamConnectionStatus::Connected => {
+                    if let Some(ms) = app.hub.jam_ping_ms {
+                        format!("{ms} {}", loc("ms", "мс"))
+                    } else {
+                        loc("Online", "В сети").to_string()
+                    }
+                }
+                rc_core::JamConnectionStatus::Connecting => {
+                    loc("Connecting…", "Подключение…").to_string()
+                }
+                rc_core::JamConnectionStatus::Disconnected => loc("Offline", "Оффлайн").to_string(),
+            },
+        };
+
+        // Subtle live dot halo during pending or immediately after entering a room.
+        let dot_halo = if let Some(bt) = bloom_t {
+            let e = ease_out_expo(bt);
+            let f = (1.0 - bt).powi(2);
+            let sz = 6.0 + e * 14.0;
+            Some(
+                div()
+                    .absolute()
+                    .left(px((6.0 - sz) * 0.5))
+                    .top(px((6.0 - sz) * 0.5))
+                    .w(px(sz))
+                    .h(px(sz))
+                    .rounded(px(999.0))
+                    .bg(rgba_u8(52, 211, 153, (165.0 * f).round() as u8))
+                    .into_any_element(),
+            )
+        } else if is_pending && anim_on {
+            let ph = (app.anim_elapsed_secs() * 2.2).fract();
+            let sz = 6.0 + ease_out_cubic(ph) * 10.0;
+            let a = ((1.0 - ph) * 140.0).round() as u8;
+            Some(
+                div()
+                    .absolute()
+                    .left(px((6.0 - sz) * 0.5))
+                    .top(px((6.0 - sz) * 0.5))
+                    .w(px(sz))
+                    .h(px(sz))
+                    .rounded(px(999.0))
+                    .bg(rgba_u8(acc[0], acc[1], acc[2], a))
+                    .into_any_element(),
+            )
+        } else {
+            None
         };
 
         let mut pop = div()
             .id("jam_popover_card")
             .occlude()
+            .overflow_hidden()
             .absolute()
             .top(px(58.0 + slide_y))
-            .right(px(22.0))
+            .right(px(22.0 - shake_x))
             .w(px(pop_w))
             .p(px(16.0))
             .rounded(px(22.0))
@@ -6920,15 +8145,29 @@ pub fn render_overlays(
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
                 cx.stop_propagation();
             })
+            // Celebratory radial shockwave + glass sheen rendered smoothly behind content on entry
+            .children(bloom_t.map(|bt| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(render_jam_room_bloom_canvas(
+                        bt,
+                        acc,
+                        is_light,
+                        entering_is_create,
+                    ))
+                    .into_any_element()
+            }))
             // Editorial header strip with cover-tinted wash & rounded icon well
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .p(px(10.0))
                     .rounded(px(14.0))
                     .bg(pop_glass.header_wash)
                     .border_1()
-                    .border_color(outer_border)
+                    .border_color(pop_glass.rim)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -6943,7 +8182,12 @@ pub fn render_overlays(
                                     .w(px(32.0))
                                     .h(px(32.0))
                                     .rounded(px(10.0))
-                                    .bg(rgba_u8(acc[0], acc[1], acc[2], if is_light { 36 } else { 54 }))
+                                    .bg(rgba_u8(
+                                        acc[0],
+                                        acc[1],
+                                        acc[2],
+                                        if is_light { 36 } else { 54 },
+                                    ))
                                     .border_1()
                                     .border_color(rgba_u8(acc[0], acc[1], acc[2], 78))
                                     .flex()
@@ -6952,7 +8196,11 @@ pub fn render_overlays(
                                     .child(
                                         icon_svg("icons/friends.svg")
                                             .size(px(15.5))
-                                            .text_color(if is_light { pal.text_primary } else { rgba_u8(255, 255, 255, 245) }),
+                                            .text_color(if is_light {
+                                                pal.text_primary
+                                            } else {
+                                                rgba_u8(255, 255, 255, 245)
+                                            }),
                                     ),
                             )
                             .child(
@@ -6982,16 +8230,23 @@ pub fn render_overlays(
                             .rounded(px(999.0))
                             .bg(subtle_fill)
                             .border_1()
-                            .border_color(outer_border)
+                            .border_color(pop_glass.rim)
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .relative()
                                     .w(px(6.0))
                                     .h(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(status_dot_col),
+                                    .children(dot_halo)
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(999.0))
+                                            .bg(status_dot_col),
+                                    ),
                             )
                             .child(
                                 div()
@@ -7012,16 +8267,53 @@ pub fn render_overlays(
                 schedule_overlay_tick(cx, 120);
             }
             let code_for_copy = room.code.clone();
-            let invite_url = format!("https://allah-agency.lol/jam/{}", room.code);
+            let invite_url = format!("https://nimbusmusic.online/jam/{}", room.code);
 
-            // Clean single horizontal room code strip (no nested card border)
+            // Staggered entrance progress curves when a room has just been created or joined.
+            let p_code = if is_entering {
+                stagger_progress(enter_elapsed, 0.0, 0.34)
+            } else {
+                1.0
+            };
+            let p_track = if is_entering {
+                stagger_progress(enter_elapsed, 0.06, 0.34)
+            } else {
+                1.0
+            };
+            let p_members_hdr = if is_entering {
+                stagger_progress(enter_elapsed, 0.10, 0.32)
+            } else {
+                1.0
+            };
+            let p_controls = if is_entering {
+                stagger_progress(enter_elapsed, 0.16, 0.34)
+            } else {
+                1.0
+            };
+
+            let code_border = if let Some(bt) = bloom_t {
+                rgba_u8(52, 211, 153, ((1.0 - bt).powi(2) * 125.0).round() as u8)
+            } else {
+                rgba_u8(0, 0, 0, 0)
+            };
+
+            // Clean single horizontal room code strip with subtle entrance lift & check badge
             pop = pop.child(
                 div()
+                    .relative()
                     .w_full()
+                    .mt(px((1.0 - p_code) * 9.0))
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(12.0))
-                    .bg(subtle_fill)
+                    .bg(if let Some(bt) = bloom_t {
+                        crate::views::lerp_rgba(subtle_fill, ok_soft_bg, (1.0 - bt).powi(2) * 0.65)
+                    } else {
+                        subtle_fill
+                    })
+                    .border_1()
+                    .border_color(code_border)
+                    .opacity(p_code)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -7033,9 +8325,42 @@ pub fn render_overlays(
                             .gap(px(1.0))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(pal.text_muted)
-                                    .child(loc("Room code", "Код комнаты")),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(pal.text_muted)
+                                            .child(loc("Room code", "Код комнаты")),
+                                    )
+                                    .children((badge_alpha > 0.02).then(|| {
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .bg(ok_soft_bg)
+                                            .opacity(badge_alpha)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(
+                                                icon_svg("icons/check.svg")
+                                                    .size(px(9.0))
+                                                    .text_color(live_green),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(live_green)
+                                                    .child(if entering_is_create {
+                                                        loc("Created", "Создана")
+                                                    } else {
+                                                        loc("Joined", "Вы в комнате")
+                                                    }),
+                                            )
+                                    })),
                             )
                             .child(
                                 div()
@@ -7046,20 +8371,20 @@ pub fn render_overlays(
                             ),
                     )
                     .child({
+                        let jcl_hkey = crate::views::hover_key_str("jam_copy_link");
+                        let jcl_ht = crate::views::hover_progress(jcl_hkey, 120.0, anim_on);
                         let jcp_hkey = crate::views::hover_key_str("jam_copy_code");
                         let jcp_ht = crate::views::hover_progress(jcp_hkey, 120.0, anim_on);
+                        let hover_target = if is_light {
+                            rgba_u8(15, 23, 42, 34)
+                        } else {
+                            rgba_u8(255, 255, 255, 38)
+                        };
+                        let jcl_bg = crate::views::lerp_rgba(subtle_fill_hover, hover_target, jcl_ht);
                         let jcp_bg = if copied_recently {
                             ok_soft_bg
                         } else {
-                            crate::views::lerp_rgba(
-                                subtle_fill_hover,
-                                if is_light {
-                                    rgba_u8(15, 23, 42, 34)
-                                } else {
-                                    rgba_u8(255, 255, 255, 38)
-                                },
-                                jcp_ht,
-                            )
+                            crate::views::lerp_rgba(subtle_fill_hover, hover_target, jcp_ht)
                         };
                         div()
                             .flex()
@@ -7071,14 +8396,7 @@ pub fn render_overlays(
                                     .h(px(28.0))
                                     .px(px(10.0))
                                     .rounded(px(8.0))
-                                    .bg(subtle_fill_hover)
-                                    .hover(|s| {
-                                        s.bg(if is_light {
-                                            rgba_u8(15, 23, 42, 34)
-                                        } else {
-                                            rgba_u8(255, 255, 255, 38)
-                                        })
-                                    })
+                                    .bg(jcl_bg)
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -7086,6 +8404,10 @@ pub fn render_overlays(
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_secondary)
+                                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                        crate::views::set_hover_state(jcl_hkey, *hovered);
+                                        cx.notify();
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                             invite_url.clone(),
@@ -7138,7 +8460,7 @@ pub fn render_overlays(
                     }),
             );
 
-            // Minimalist current track row (flat, no heavy box or border)
+            // Minimalist current track row (flat, staggered micro-lift entrance)
             if let Some(ref cur) = room.current_track {
                 let art = cur
                     .artwork_url
@@ -7147,6 +8469,8 @@ pub fn render_overlays(
                 pop = pop.child(
                     div()
                         .w_full()
+                        .mt(px((1.0 - p_track) * 8.0))
+                        .opacity(p_track)
                         .flex()
                         .items_center()
                         .gap(px(10.0))
@@ -7186,7 +8510,7 @@ pub fn render_overlays(
                 );
             }
 
-            // Participants list (flat rows, subtle role badge)
+            // Participants list (staggered on room entry + individual entrance when a friend joins)
             let members_h = app.smooth_scroll.handle("jam_members_scroll");
             let mut members_col = div()
                 .id("jam_members_scroll")
@@ -7217,15 +8541,50 @@ pub fn render_overlays(
                     Some(crate::app::ContextMenuKind::JamMember { member, .. })
                         if member.sc_user_id == m.sc_user_id && member.username == m.username
                 );
+
+                // Combine room-enter stagger with live member-joined entrance flash.
+                let stagger_p = if is_entering {
+                    stagger_progress(enter_elapsed, 0.11 + (idx.min(6) as f32) * 0.036, 0.30)
+                } else {
+                    1.0
+                };
+                let (live_join_p, live_flash) = if anim_on && !is_entering {
+                    member_seen_snap
+                        .get(&m.sc_user_id)
+                        .map(|at| {
+                            let el = at.elapsed().as_secs_f32();
+                            if el < JAM_MEMBER_ENTER_SECS {
+                                let p = ease_out_quint((el / 0.34).clamp(0.0, 1.0));
+                                let fl = (1.0 - (el / JAM_MEMBER_ENTER_SECS)).powi(2);
+                                (p, fl)
+                            } else {
+                                (1.0, 0.0)
+                            }
+                        })
+                        .unwrap_or((1.0, 0.0))
+                } else {
+                    (1.0, 0.0)
+                };
+                let row_p = stagger_p.min(live_join_p);
+                let base_row_bg = if is_ctx_target {
+                    row_hover
+                } else if live_flash > 0.01 {
+                    rgba_u8(52, 211, 153, (live_flash * (if is_light { 34.0 } else { 42.0 })).round() as u8)
+                } else {
+                    rgba_u8(0, 0, 0, 0)
+                };
+
                 members_col = members_col.child(
                     div()
                         .id(("jam_mem", idx))
                         .w_full()
+                        .mt(px((1.0 - row_p) * 7.0))
                         .px(px(5.0))
                         .py(px(5.0))
                         .rounded(px(8.0))
+                        .bg(base_row_bg)
+                        .opacity(row_p)
                         .cursor_pointer()
-                        .when(is_ctx_target, |s| s.bg(row_hover))
                         .hover(|s| s.bg(row_hover))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -7279,12 +8638,13 @@ pub fn render_overlays(
             }
 
             pop = pop
-                .child(div().w_full().h(px(1.0)).bg(divider_col))
+                .child(div().w_full().h(px(1.0)).bg(divider_col).opacity(p_members_hdr))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
+                        .opacity(p_members_hdr)
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -7298,13 +8658,14 @@ pub fn render_overlays(
                         )
                         .child(members_col),
                 )
-                .child(div().w_full().h(px(1.0)).bg(divider_col));
+                .child(div().w_full().h(px(1.0)).bg(divider_col).opacity(p_controls));
 
-            // Guest queue permission setting row with modern compact toggle-switch
-            let guests_ok = room.guests_can_add_to_queue;
+            // Guest queue permission setting row with smoothly animated sliding toggle-switch
+            let perm_track_bg = crate::views::lerp_rgba(switch_off_bg, pal.accent, perm_anim_t);
             let mut perm_row = div()
                 .id("jam_guest_perm")
                 .w_full()
+                .mt(px((1.0 - p_controls) * 6.0))
                 .px(px(2.0))
                 .py(px(2.0))
                 .rounded(px(8.0))
@@ -7312,7 +8673,7 @@ pub fn render_overlays(
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .when(!is_host, |s| s.opacity(0.65))
+                .opacity(if is_host { p_controls } else { p_controls * 0.65 })
                 .child(
                     div()
                         .flex_1()
@@ -7331,13 +8692,12 @@ pub fn render_overlays(
                         .p(px(2.0))
                         .flex_shrink_0()
                         .rounded(px(999.0))
-                        .bg(if guests_ok { pal.accent } else { switch_off_bg })
+                        .bg(perm_track_bg)
                         .flex()
                         .items_center()
-                        .when(guests_ok, |s| s.justify_end())
-                        .when(!guests_ok, |s| s.justify_start())
                         .child(
                             div()
+                                .ml(px(perm_anim_t * 16.0))
                                 .w(px(16.0))
                                 .h(px(16.0))
                                 .rounded(px(8.0))
@@ -7358,7 +8718,9 @@ pub fn render_overlays(
                     cx.notify();
                 }));
             }
-            pop = pop.child(perm_row).child(div().w_full().h(px(1.0)).bg(divider_col));
+            pop = pop
+                .child(perm_row)
+                .child(div().w_full().h(px(1.0)).bg(divider_col).opacity(p_controls));
 
             // Guest local pause / resume-and-sync button (leaves host & others playing unaffected)
             if !is_host {
@@ -7382,6 +8744,7 @@ pub fn render_overlays(
                         .bg(lp_bg)
                         .border_1()
                         .border_color(lp_border)
+                        .opacity(p_controls)
                         .hover(|s| s.bg(subtle_fill_hover))
                         .cursor_pointer()
                         .flex()
@@ -7390,7 +8753,11 @@ pub fn render_overlays(
                         .gap(px(7.0))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if local_paused { pal.text_primary } else { pal.text_secondary })
+                        .text_color(if local_paused {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.jam_guest_toggle_local_pause();
                             cx.stop_propagation();
@@ -7403,7 +8770,11 @@ pub fn render_overlays(
                                 "icons/pause.svg"
                             })
                             .size(px(13.0))
-                            .text_color(if local_paused { pal.accent } else { pal.text_secondary }),
+                            .text_color(if local_paused {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            }),
                         )
                         .child(if local_paused {
                             loc("Resume & sync with Jam", "Продолжить и синхронизировать")
@@ -7422,7 +8793,12 @@ pub fn render_overlays(
                     .w_full()
                     .py(px(8.0))
                     .rounded(px(10.0))
-                    .bg(crate::views::lerp_rgba(rgba_u8(239, 68, 68, 0), exit_hover_bg, ex_ht))
+                    .bg(crate::views::lerp_rgba(
+                        rgba_u8(239, 68, 68, 0),
+                        exit_hover_bg,
+                        ex_ht,
+                    ))
+                    .opacity(p_controls)
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -7456,8 +8832,192 @@ pub fn render_overlays(
                         loc("Leave Jam", "Выйти из Jam")
                     })
             });
+        } else if let JamFlowPhase::Creating { started_at }
+        | JamFlowPhase::Joining { started_at, .. } = &jam_phase
+        {
+            // Dedicated smooth animated stage while creating or joining a Jam room.
+            let elapsed_s = started_at.elapsed().as_secs_f32();
+            let (is_join, join_code) = match &jam_phase {
+                JamFlowPhase::Joining { code, .. } => (true, Some(code.clone())),
+                _ => (false, None),
+            };
+            let icon_path = if is_join {
+                "icons/link.svg"
+            } else {
+                "icons/friends.svg"
+            };
+            let title_text = if is_join {
+                loc("Joining room…", "Подключаемся к комнате…")
+            } else {
+                loc("Creating room…", "Создаём комнату…")
+            };
+            let breath = 0.86 + 0.14 * (elapsed_s * 3.1).sin();
+            let cancel_hkey = crate::views::hover_key_str("jam_cancel_pending");
+            let cancel_ht = crate::views::hover_progress(cancel_hkey, 120.0, anim_on);
+
+            pop = pop.child(
+                div()
+                    .w_full()
+                    .mt(px((1.0 - form_swap_eased) * 10.0))
+                    .opacity(form_swap_eased)
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    // Central radar/ripple orbital emblem
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(124.0))
+                            .h(px(124.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div().absolute().inset_0().child(render_jam_pending_canvas(
+                                    elapsed_s,
+                                    is_join,
+                                    acc,
+                                    is_light,
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(44.0))
+                                    .h(px(44.0))
+                                    .rounded(px(14.0))
+                                    .bg(linear_gradient(
+                                        135.0,
+                                        linear_color_stop(
+                                            rgba_u8(
+                                                acc[0],
+                                                acc[1],
+                                                acc[2],
+                                                if is_light { 44 } else { 72 },
+                                            ),
+                                            0.0,
+                                        ),
+                                        linear_color_stop(
+                                            rgba_u8(
+                                                acc[0],
+                                                acc[1],
+                                                acc[2],
+                                                if is_light { 24 } else { 36 },
+                                            ),
+                                            1.0,
+                                        ),
+                                    ))
+                                    .border_1()
+                                    .border_color(rgba_u8(acc[0], acc[1], acc[2], 122))
+                                    .shadow(vec![gpui::BoxShadow {
+                                        color: rgba_u8(acc[0], acc[1], acc[2], 82).into(),
+                                        offset: point(px(0.0), px(6.0)),
+                                        blur_radius: px(20.0),
+                                        spread_radius: px(0.0),
+                                        inset: false,
+                                    }])
+                                    .opacity(breath)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon_svg(icon_path).size(px(19.0)).text_color(if is_light {
+                                            pal.text_primary
+                                        } else {
+                                            rgba_u8(255, 255, 255, 248)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    // Status title + target code pill (or subtle subtitle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(title_text),
+                            )
+                            .child(if let Some(code) = join_code {
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba_u8(
+                                        acc[0],
+                                        acc[1],
+                                        acc[2],
+                                        if is_light { 26 } else { 34 },
+                                    ))
+                                    .border_1()
+                                    .border_color(rgba_u8(acc[0], acc[1], acc[2], 88))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_light {
+                                        pal.text_primary
+                                    } else {
+                                        crate::views::readable_accent(pal)
+                                    })
+                                    .child(code)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.text_muted)
+                                    .child(loc(
+                                        "Syncing playback & shared queue",
+                                        "Настраиваем синхронизацию и очередь",
+                                    ))
+                                    .into_any_element()
+                            }),
+                    )
+                    // Indeterminate shimmer progress rail
+                    .child(render_jam_shimmer_rail(elapsed_s, acc, is_light))
+                    // Subtle Cancel button so user never feels stuck
+                    .child(
+                        div()
+                            .id("jam_cancel_pending")
+                            .mt(px(2.0))
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .rounded(px(999.0))
+                            .bg(crate::views::lerp_rgba(
+                                rgba_u8(0, 0, 0, 0),
+                                subtle_fill_hover,
+                                cancel_ht,
+                            ))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(crate::views::lerp_rgba(
+                                pal.text_muted,
+                                pal.text_primary,
+                                cancel_ht,
+                            ))
+                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                crate::views::set_hover_state(cancel_hkey, *hovered);
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cancel_jam_pending();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(loc("Cancel", "Отмена")),
+                    ),
+            );
         } else {
-            // Not in room: Create room + Join by code (matching minimalist Nimbus palette)
+            // Not in room: Create room + Join by code (smooth enter/hover/press + inline error)
             let cur_track = snap
                 .current_track
                 .as_ref()
@@ -7471,142 +9031,209 @@ pub fn render_overlays(
                 .map(rc_core::JamTrack::from_track)
                 .collect();
 
-            pop = pop
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(pal.text_secondary)
-                        .child(loc(
-                            "Listen together in real time with synced playback and shared queue.",
-                            "Слушайте музыку вместе в реальном времени с общей очередью.",
-                        )),
-                )
-                .child(
-                    div()
-                        .id("jam_create_btn")
-                        .w_full()
-                        .h(px(40.0))
-                        .rounded(px(12.0))
-                        .bg(linear_gradient(
-                            135.0,
-                            linear_color_stop(
-                                rgba_u8(acc[0], acc[1], acc[2], if is_light { 225 } else { 215 }),
-                                0.0,
-                            ),
-                            linear_color_stop(
-                                {
-                                    let b = rc_ui_core::theme::adaptive_tint_rgb(
-                                        if is_light { 24 } else { 240 },
-                                        acc,
-                                        0.72,
-                                        None,
-                                    );
-                                    rgba_u8(b[0], b[1], b[2], 235)
-                                },
-                                1.0,
-                            ),
-                        ))
-                        .border_1()
-                        .border_color(rgba_u8(255, 255, 255, if is_light { 42 } else { 52 }))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: rgba_u8(acc[0], acc[1], acc[2], 78).into(),
-                            offset: point(px(0.0), px(6.0)),
-                            blur_radius: px(18.0),
-                            spread_radius: px(0.0),
-                            inset: false,
-                        }])
-                        .hover(|s| s.opacity(0.92))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(7.0))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.accent_fg)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.hub.jam_create_room(
-                                cur_track.clone(),
-                                cur_playing,
-                                cur_pos_ms,
-                                cur_queue.clone(),
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(icon_svg("icons/plus.svg").size(px(13.0)).text_color(pal.accent_fg))
-                        .child(loc("Create room", "Создать комнату")),
-                )
-                .child(div().w_full().h(px(1.0)).bg(divider_col))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text_muted)
-                                .child(loc("Join by code", "Войти по коду")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    text_box_display(
-                                        "jam_code_input",
-                                        &app.hub.jam_code_input,
-                                        "NMB-4K9",
-                                        app.active_field == ActiveTextField::JamCode,
-                                        false,
-                                        pal,
-                                    )
-                                    .flex_1()
-                                    .min_w_0()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.focus_text_field(ActiveTextField::JamCode);
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    })),
+            let jcr_hkey = crate::views::hover_key_str("jam_create_btn");
+            let jcr_ht = crate::views::hover_progress(jcr_hkey, 130.0, anim_on);
+            let (_, jcr_flash) = crate::views::btn_press_envelope(jcr_hkey, anim_on);
+            let jjn_hkey = crate::views::hover_key_str("jam_join_btn");
+            let jjn_ht = crate::views::hover_progress(jjn_hkey, 125.0, anim_on);
+            let (_, jjn_flash) = crate::views::btn_press_envelope(jjn_hkey, anim_on);
+            let join_hover_bg = if is_light {
+                rgba_u8(15, 23, 42, 34)
+            } else {
+                rgba_u8(255, 255, 255, 38)
+            };
+
+            pop = pop.child(
+                div()
+                    .w_full()
+                    .mt(px((1.0 - form_swap_eased) * 8.0))
+                    .opacity(form_swap_eased)
+                    .flex()
+                    .flex_col()
+                    .gap(px(13.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(loc(
+                                "Listen together in real time with synced playback and shared queue.",
+                                "Слушайте музыку вместе в реальном времени с общей очередью.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("jam_create_btn")
+                            .w_full()
+                            .h(px(40.0))
+                            .rounded(px(12.0))
+                            .bg(linear_gradient(
+                                135.0,
+                                linear_color_stop(
+                                    rgba_u8(
+                                        acc[0],
+                                        acc[1],
+                                        acc[2],
+                                        if is_light { 225 } else { 215 },
+                                    ),
+                                    0.0,
+                                ),
+                                linear_color_stop(
+                                    {
+                                        let b = rc_ui_core::theme::adaptive_tint_rgb(
+                                            if is_light { 24 } else { 240 },
+                                            acc,
+                                            0.72,
+                                            None,
+                                        );
+                                        rgba_u8(b[0], b[1], b[2], 235)
+                                    },
+                                    1.0,
+                                ),
+                            ))
+                            .border_1()
+                            .border_color(rgba_u8(
+                                255,
+                                255,
+                                255,
+                                if is_light { 42 } else { (52.0 + jcr_ht * 36.0).round() as u8 },
+                            ))
+                            .shadow(vec![gpui::BoxShadow {
+                                color: rgba_u8(
+                                    acc[0],
+                                    acc[1],
+                                    acc[2],
+                                    (72.0 + jcr_ht * 46.0).round() as u8,
                                 )
-                                .child(
-                                    div()
-                                        .id("jam_join_btn")
-                                        .h(px(34.0))
-                                        .px(px(14.0))
-                                        .rounded(px(10.0))
-                                        .bg(subtle_fill_hover)
-                                        .hover(|s| {
-                                            s.bg(if is_light {
-                                                rgba_u8(15, 23, 42, 30)
-                                            } else {
-                                                rgba_u8(255, 255, 255, 34)
-                                            })
+                                .into(),
+                                offset: point(px(0.0), px(6.0 - jcr_ht * 1.5)),
+                                blur_radius: px(16.0 + jcr_ht * 8.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
+                            .opacity((0.95 + jcr_ht * 0.05) * (1.0 - jcr_flash * 0.14))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(7.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_fg)
+                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                crate::views::set_hover_state(jcr_hkey, *hovered);
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::views::trigger_btn_press(jcr_hkey);
+                                if this.hub.jam_status == rc_core::JamConnectionStatus::Connected {
+                                    notify_jam_creating();
+                                }
+                                this.hub.jam_create_room(
+                                    cur_track.clone(),
+                                    cur_playing,
+                                    cur_pos_ms,
+                                    cur_queue.clone(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(
+                                icon_svg("icons/plus.svg")
+                                    .size(px(13.0))
+                                    .text_color(pal.accent_fg),
+                            )
+                            .child(loc("Create room", "Создать комнату")),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(divider_col))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_muted)
+                                    .child(loc("Join by code", "Войти по коду")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text_box_display(
+                                            "jam_code_input",
+                                            &app.hub.jam_code_input,
+                                            "NMB-4K9",
+                                            app.active_field == ActiveTextField::JamCode,
+                                            false,
+                                            pal,
+                                        )
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(rim_flash > 0.02, |s| {
+                                            s.border_1().border_color(crate::views::lerp_rgba(
+                                                rgba_u8(0, 0, 0, 0),
+                                                err_border_col,
+                                                rim_flash * 0.85,
+                                            ))
                                         })
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text_primary)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let code = this.hub.jam_code_input.clone();
-                                            this.hub.jam_join_room(&code);
-                                            this.active_field = ActiveTextField::None;
+                                            this.focus_text_field(ActiveTextField::JamCode);
                                             cx.stop_propagation();
                                             cx.notify();
-                                        }))
-                                        .child(loc("Join", "Войти")),
-                                ),
-                        ),
-                );
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("jam_join_btn")
+                                            .h(px(34.0))
+                                            .px(px(14.0))
+                                            .rounded(px(10.0))
+                                            .bg(crate::views::lerp_rgba(
+                                                subtle_fill_hover,
+                                                join_hover_bg,
+                                                jjn_ht,
+                                            ))
+                                            .opacity(1.0 - jjn_flash * 0.14)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                                crate::views::set_hover_state(jjn_hkey, *hovered);
+                                                cx.notify();
+                                            }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                crate::views::trigger_btn_press(jjn_hkey);
+                                                let code = this.hub.jam_code_input.clone();
+                                                notify_jam_joining(&code);
+                                                if !code.trim().is_empty() {
+                                                    this.hub.jam_join_room(&code);
+                                                    this.active_field = ActiveTextField::None;
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }))
+                                            .child(loc("Join", "Войти")),
+                                    ),
+                            )
+                            .children(inline_error.map(|err| {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(exit_text)
+                                    .child(err)
+                            })),
+                    ),
+            );
 
             if app.hub.jam_status != rc_core::JamConnectionStatus::Connected {
                 pop = pop.child(
@@ -7934,6 +9561,7 @@ pub fn render_overlays(
                 let tr_vibe = tr.clone();
                 let tr_snip = tr.clone();
                 let tr_hide = tr.clone();
+                let tr_allow = tr.clone();
                 let tr_hero = tr.clone();
                 let tr_link = tr.clone();
                 let tr_off_dl = tr.clone();
@@ -8194,11 +9822,48 @@ pub fn render_overlays(
                     );
                 }
 
-                // Group 4: Destructive actions (calm red, soft red hover wash)
+                // Group 4: Filter exceptions & destructive actions
+                let has_allow = !is_local && tr_allow.id != 0;
+                let is_allowed = has_allow && app.hub.blocklist.is_track_allowed(tr_allow.id);
                 let has_hide = !is_local && tr_hide.user.id != 0;
                 let has_offline_rm = !is_local && is_offline;
-                if has_hide || has_offline_rm {
+                if has_allow || has_hide || has_offline_rm {
                     card = card.child(ctx_divider());
+                    if has_allow {
+                        let tr_allow_click = tr_allow.clone();
+                        let allow_icon_col = if is_allowed {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        };
+                        let allow_lbl = if is_allowed {
+                            loc("Remove from exceptions", "Убрать из исключений")
+                        } else {
+                            loc("Don't hide by Anti-junk", "Не скрывать анти-мусором")
+                        };
+                        card = card.child(
+                            ctx_row(
+                                "ctx_toggle_allow_track",
+                                "icons/check.svg",
+                                allow_icon_col,
+                                allow_lbl,
+                                if is_allowed {
+                                    pal.accent
+                                } else {
+                                    pal.text_primary
+                                },
+                                hover_bg,
+                                CtxTrailing::None,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.hub.toggle_allowed_track(&tr_allow_click);
+                                this.close_context_menu();
+                                cx.notify();
+                            })),
+                        );
+                    }
                     if has_offline_rm {
                         card = card.child(
                             ctx_row(

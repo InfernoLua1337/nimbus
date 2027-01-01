@@ -81,6 +81,8 @@ pub struct SyncPlayRecord {
     pub artwork_url: Option<String>,
     #[serde(default)]
     pub genre: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
     pub started_at: i64,
     pub listened_ms: u64,
     pub source: PlaySource,

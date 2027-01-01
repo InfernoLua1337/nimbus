@@ -76,6 +76,31 @@ fn is_graphics_panic_location(loc: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn crash_log_path() -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let dir = if let Some(ed) = exe_dir
+        && ed.join("portable.flag").exists()
+    {
+        ed.join("data")
+    } else {
+        dirs::config_dir()?.join("Nimbus")
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("crash.log"))
+}
+
+fn rotate_log_if_needed(path: &std::path::Path, max_bytes: u64) {
+    if std::fs::metadata(path).is_ok_and(|info| info.len() > max_bytes) {
+        let backup = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(path, &backup).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn install_nimbus_crash_log_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -86,10 +111,8 @@ fn install_nimbus_crash_log_hook() {
         LAST_PANIC_LOC.with(|slot| {
             *slot.borrow_mut() = Some(loc.clone());
         });
-        if let Some(config_dir) = dirs::config_dir() {
-            let dir = config_dir.join("Nimbus");
-            let _ = std::fs::create_dir_all(&dir);
-            let log_path = dir.join("crash.log");
+        if let Some(log_path) = crash_log_path() {
+            rotate_log_if_needed(&log_path, 1024 * 1024);
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -211,18 +234,37 @@ fn main() {
             };
             startup_log(stage, &reason);
             if !is_graphics_failure {
+                let ru = rc_ui_core::i18n::detect_system_locale_code() == "ru";
+                let startup_log_path = std::env::temp_dir().join("Nimbus-Startup.log");
+                let crash_path = crash_log_path();
                 let extra_log = if is_panic {
-                    "\nЖурнал падения: %APPDATA%\\Nimbus\\crash.log"
+                    if let Some(cp) = crash_path {
+                        if ru {
+                            format!("\nЖурнал падения: {}", cp.display())
+                        } else {
+                            format!("\nCrash log: {}", cp.display())
+                        }
+                    } else {
+                        String::new()
+                    }
                 } else {
-                    ""
+                    String::new()
                 };
                 let title = if is_panic {
-                    "Внутренняя ошибка Nimbus (не связана с видеокартой):"
-                } else {
+                    if ru {
+                        "Внутренняя ошибка Nimbus (не связана с видеокартой):"
+                    } else {
+                        "Internal Nimbus error (unrelated to GPU):"
+                    }
+                } else if ru {
                     "Не удалось запустить Nimbus:"
+                } else {
+                    "Failed to start Nimbus:"
                 };
+                let log_label = if ru { "Журнал" } else { "Log" };
                 show_startup_error(&format!(
-                    "{title}\n\n{reason}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log{extra_log}"
+                    "{title}\n\n{reason}\n\n{log_label}: {}{extra_log}",
+                    startup_log_path.display()
                 ));
                 std::process::exit(1);
             }
@@ -241,14 +283,36 @@ fn main() {
                         .spawn()
                 }) {
                     Ok(_) => return,
-                    Err(error) => show_startup_error(&format!(
-                        "Не удалось запустить режим совместимости: {error}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log"
-                    )),
+                    Err(error) => {
+                        let ru = rc_ui_core::i18n::detect_system_locale_code() == "ru";
+                        let startup_log_path = std::env::temp_dir().join("Nimbus-Startup.log");
+                        show_startup_error(&if ru {
+                            format!(
+                                "Не удалось запустить режим совместимости: {error}\n\nЖурнал: {}",
+                                startup_log_path.display()
+                            )
+                        } else {
+                            format!(
+                                "Failed to start compatibility mode: {error}\n\nLog: {}",
+                                startup_log_path.display()
+                            )
+                        });
+                    }
                 }
             } else {
-                show_startup_error(&format!(
-                    "Не удалось открыть окно Nimbus через программный рендерер.\n\n{reason}\n\nЖурнал: %TEMP%\\Nimbus-Startup.log"
-                ));
+                let ru = rc_ui_core::i18n::detect_system_locale_code() == "ru";
+                let startup_log_path = std::env::temp_dir().join("Nimbus-Startup.log");
+                show_startup_error(&if ru {
+                    format!(
+                        "Не удалось открыть окно Nimbus через программный рендерер.\n\n{reason}\n\nЖурнал: {}",
+                        startup_log_path.display()
+                    )
+                } else {
+                    format!(
+                        "Failed to open the Nimbus window with the software renderer.\n\n{reason}\n\nLog: {}",
+                        startup_log_path.display()
+                    )
+                });
             }
             std::process::exit(1);
         }
@@ -258,9 +322,7 @@ fn main() {
 fn startup_log(stage: &str, message: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("Nimbus-Startup.log");
-    if std::fs::metadata(&path).is_ok_and(|info| info.len() > 256 * 1024) {
-        let _ = std::fs::remove_file(&path);
-    }
+    rotate_log_if_needed(&path, 256 * 1024);
     if let Ok(mut log) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
         let _ = writeln!(log, "[{stage}] {message}");
     }
@@ -401,7 +463,12 @@ fn queue_inbox_events(events: &[rc_core::ipc::IpcLinkEvent]) {
             rc_core::ipc::IpcLinkEvent::ThemeImport(code) => rc_core::ipc::queue_theme_code(code),
         };
         if res.is_err() {
-            show_startup_error("Не удалось передать ссылку в Nimbus.");
+            let ru = rc_ui_core::i18n::detect_system_locale_code() == "ru";
+            show_startup_error(if ru {
+                "Не удалось передать ссылку в Nimbus."
+            } else {
+                "Failed to pass the link to Nimbus."
+            });
         }
     }
 }
@@ -421,9 +488,12 @@ fn acquire_single_instance(events: &[rc_core::ipc::IpcLinkEvent]) -> Option<Sing
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
         if handle.is_null() {
-            show_startup_error(
-                "Не удалось создать блокировку экземпляра Nimbus. Повтори запуск.",
-            );
+            let ru = rc_ui_core::i18n::detect_system_locale_code() == "ru";
+            show_startup_error(if ru {
+                "Не удалось создать блокировку экземпляра Nimbus. Повтори запуск."
+            } else {
+                "Failed to create the Nimbus instance lock. Please try launching again."
+            });
             return None;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -635,9 +705,7 @@ fn setup_system_tray(
         let rgba = resize_badge_rgba(img, 64);
         Icon::from_rgba(rgba, 64, 64).ok()
     });
-    let Some(icon) = icon else {
-        return None;
-    };
+    let icon = icon?;
 
     let Ok(tray) = TrayIconBuilder::new()
         .with_tooltip("Nimbus")

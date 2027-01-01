@@ -896,6 +896,7 @@ mod win_impl {
 
     /// Exact signed distance to a triangle with vertices (ax,ay), (bx,by), (cx,cy).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn sd_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
         let e0x = bx - ax;
         let e0y = by - ay;
@@ -950,6 +951,7 @@ mod win_impl {
         dst[3] = (255.0 * sa + dst[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rounded_rect_gradient_h(
         buf: &mut [u8],
         stride: usize,
@@ -995,6 +997,7 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rounded_rect(
         buf: &mut [u8],
         stride: usize,
@@ -1027,6 +1030,7 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_rounded_rect(
         buf: &mut [u8],
         stride: usize,
@@ -1224,7 +1228,6 @@ mod win_impl {
 
     /// Bilinearly sampled rounded album cover with subtle specular inner border and contact shadow.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn draw_cover_art(
         buf: &mut [u8],
         stride: usize,
@@ -1385,6 +1388,7 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_skip_sdf(
         buf: &mut [u8],
         stride: usize,
@@ -1955,7 +1959,7 @@ mod win_impl {
                         bytes.as_ptr() as *const core::ffi::c_void,
                         bytes.len() as u32,
                         std::ptr::null(),
-                        &mut count,
+                        core::ptr::addr_of_mut!(count),
                     )
                 };
                 if !h.is_null() {
@@ -2946,11 +2950,11 @@ mod win_impl {
                 }
 
                 let mut hover_anim = (tgt_nh - cur_notif_hover).abs() > 0.004;
-                for i in 0..5usize {
+                for (i, slot) in cur_btn_hover.iter_mut().enumerate().take(5) {
                     let tgt = if hover_btn_idx == Some(i) { 1.0 } else { 0.0 };
-                    cur_btn_hover[i] = lerp(cur_btn_hover[i], tgt, k_hover);
-                    if (tgt - cur_btn_hover[i]).abs() < 0.005 {
-                        cur_btn_hover[i] = tgt;
+                    *slot = lerp(*slot, tgt, k_hover);
+                    if (tgt - *slot).abs() < 0.005 {
+                        *slot = tgt;
                     } else {
                         hover_anim = true;
                     }

@@ -11,7 +11,7 @@ use gpui::{
 use parking_lot::Mutex;
 use rc_audio::PlaybackSnapshot;
 use rc_core::Track;
-use rc_ui_core::i18n::loc;
+use rc_ui_core::i18n::{is_russian, loc};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -420,30 +420,30 @@ fn format_spaced(n: u64) -> String {
 
 fn month_name_full(idx: usize) -> &'static str {
     match idx {
-        0 => "январь",
-        1 => "февраль",
-        2 => "март",
-        3 => "апрель",
-        4 => "май",
-        5 => "июнь",
-        6 => "июль",
-        7 => "август",
-        8 => "сентябрь",
-        9 => "октябрь",
-        10 => "ноябрь",
-        _ => "декабрь",
+        0 => loc("January", "январь"),
+        1 => loc("February", "февраль"),
+        2 => loc("March", "март"),
+        3 => loc("April", "апрель"),
+        4 => loc("May", "май"),
+        5 => loc("June", "июнь"),
+        6 => loc("July", "июль"),
+        7 => loc("August", "август"),
+        8 => loc("September", "сентябрь"),
+        9 => loc("October", "октябрь"),
+        10 => loc("November", "ноябрь"),
+        _ => loc("December", "декабрь"),
     }
 }
 
 fn weekday_name_gen(idx: usize) -> &'static str {
     match idx {
-        0 => "понедельник",
-        1 => "вторник",
-        2 => "среда",
-        3 => "четверг",
-        4 => "пятница",
-        5 => "суббота",
-        _ => "воскресенье",
+        0 => loc("Monday", "понедельник"),
+        1 => loc("Tuesday", "вторник"),
+        2 => loc("Wednesday", "среда"),
+        3 => loc("Thursday", "четверг"),
+        4 => loc("Friday", "пятница"),
+        5 => loc("Saturday", "суббота"),
+        _ => loc("Sunday", "воскресенье"),
     }
 }
 
@@ -452,20 +452,24 @@ fn format_ru_date_short(ts: i64) -> String {
         return String::new();
     };
     let month = match dt.month() {
-        1 => "января",
-        2 => "февраля",
-        3 => "марта",
-        4 => "апреля",
-        5 => "мая",
-        6 => "июня",
-        7 => "июля",
-        8 => "августа",
-        9 => "сентября",
-        10 => "октября",
-        11 => "ноября",
-        _ => "декабря",
+        1 => loc("Jan", "января"),
+        2 => loc("Feb", "февраля"),
+        3 => loc("Mar", "марта"),
+        4 => loc("Apr", "апреля"),
+        5 => loc("May", "мая"),
+        6 => loc("Jun", "июня"),
+        7 => loc("Jul", "июля"),
+        8 => loc("Aug", "августа"),
+        9 => loc("Sep", "сентября"),
+        10 => loc("Oct", "октября"),
+        11 => loc("Nov", "ноября"),
+        _ => loc("Dec", "декабря"),
     };
-    format!("{} {month}", dt.day())
+    if is_russian() {
+        format!("{} {month}", dt.day())
+    } else {
+        format!("{month} {}", dt.day())
+    }
 }
 
 fn format_ru_date_time(ts: i64) -> String {
@@ -482,11 +486,26 @@ fn format_ru_date_time(ts: i64) -> String {
 
 fn hour_caption(hour: u32) -> &'static str {
     match hour {
-        0..=4 => "Когда весь город спит, у тебя самый пик",
-        5..=10 => "Утро начинается не с кофе, а с треков",
-        11..=16 => "Дневной драйв без единой паузы",
-        17..=20 => "Закат - лучшее время врубить погромче",
-        _ => "Вечер переходит в ночь прямо в наушниках",
+        0..=4 => loc(
+            "Peak listening while the whole city sleeps",
+            "Когда весь город спит, у тебя самый пик",
+        ),
+        5..=10 => loc(
+            "Morning starts with tracks, not coffee",
+            "Утро начинается не с кофе, а с треков",
+        ),
+        11..=16 => loc(
+            "Midday momentum without a single pause",
+            "Дневной драйв без единой паузы",
+        ),
+        17..=20 => loc(
+            "Sunset is the best time to turn it up",
+            "Закат - лучшее время врубить погромче",
+        ),
+        _ => loc(
+            "Evening melts into night right in your headphones",
+            "Вечер переходит в ночь прямо в наушниках",
+        ),
     }
 }
 
@@ -494,17 +513,33 @@ fn runtime_comparison(total_minutes: u64) -> String {
     if total_minutes >= 600 {
         let flights = (total_minutes as f64 / 580.0).round() as u64;
         if flights >= 2 {
-            format!("Как {flights} перелёта до Токио")
+            if is_russian() {
+                format!("Как {flights} перелёта до Токио")
+            } else {
+                format!("Like {flights} flights to Tokyo")
+            }
         } else {
-            "Как прямой рейс до Токио".to_string()
+            loc("Like a direct flight to Tokyo", "Как прямой рейс до Токио").to_string()
         }
     } else if total_minutes >= 120 {
         let movies = (total_minutes / 105).max(1);
-        format!("Как {movies} полных фильма подряд без пауз")
+        if is_russian() {
+            format!("Как {movies} полных фильма подряд без пауз")
+        } else {
+            format!("Like {movies} full movies back-to-back")
+        }
     } else if total_minutes >= 35 {
-        "Целый вечер только под свои треки".to_string()
+        loc(
+            "A full evening with just your tracks",
+            "Целый вечер только под свои треки",
+        )
+        .to_string()
     } else {
-        "Только разгон - впереди больше!".to_string()
+        loc(
+            "Just warming up — more ahead!",
+            "Только разгон - впереди больше!",
+        )
+        .to_string()
     }
 }
 
@@ -551,10 +586,10 @@ fn dominant_era_name(s: &CachedStatsSummary) -> &'static str {
         .map(|(i, _)| i)
         .unwrap_or(0);
     match best {
-        0 => "2020-е",
-        1 => "2010-е",
-        2 => "2000-е",
-        _ => "90-е+",
+        0 => loc("2020s", "2020-е"),
+        1 => loc("2010s", "2010-е"),
+        2 => loc("2000s", "2000-е"),
+        _ => loc("90s+", "90-е+"),
     }
 }
 
@@ -702,28 +737,28 @@ fn compute_status(s: &CachedStatsSummary) -> StatusProfile {
     if s.top_artist_share >= 0.30 && !s.top_artists_rich.is_empty() {
         let pct = (s.top_artist_share * 100.0).round() as u32;
         StatusProfile {
-            title: "Главный фанат",
-            badge: format!("{pct}% года"),
+            title: loc("Top fan", "Главный фанат"),
+            badge: format!("{pct}% {}", loc("of year", "года")),
         }
     } else if s.night_ratio >= 0.38 {
         let pct = (s.night_ratio * 100.0).round() as u32;
         StatusProfile {
-            title: "Ночной режим",
-            badge: format!("{pct}% ночью"),
+            title: loc("Night owl", "Ночной режим"),
+            badge: format!("{pct}% {}", loc("at night", "ночью")),
         }
     } else if s.variety_ratio >= 0.72 {
         StatusProfile {
-            title: "Искатель треков",
-            badge: format!("{} треков", s.unique_tracks),
+            title: loc("Track explorer", "Искатель треков"),
+            badge: format!("{} {}", s.unique_tracks, loc("tracks", "треков")),
         }
     } else if s.streak_days >= 5 {
         StatusProfile {
-            title: "Без пауз",
-            badge: format!("{} дн подряд", s.streak_days),
+            title: loc("Non-stop", "Без пауз"),
+            badge: format!("{} {}", s.streak_days, loc("day streak", "дн подряд")),
         }
     } else {
         StatusProfile {
-            title: "На своей волне",
+            title: loc("On your own wave", "На своей волне"),
             badge: dominant_era_name(s).to_string(),
         }
     }
@@ -736,41 +771,43 @@ fn build_slide_export_request(
     accent_rgb: [u8; 3],
     _is_light: bool,
 ) -> QuoteCardRequest {
+    let ru = is_russian();
+    let recap_y = if ru { format!("Итоги {year}") } else { format!("{year} Recap") };
     let (title, artist, lines) = match slide {
         0 => (
-            format!("Итоги {year}"),
+            recap_y.clone(),
             s.user_display_name.clone(),
             vec![
-                format!("{} мин музыки за год", format_spaced(s.total_minutes.max(1))),
-                format!("Жанр: {} · Музыкальный возраст: {} лет", s.top_genre, s.listening_age),
+                if ru { format!("{} мин музыки за год", format_spaced(s.total_minutes.max(1))) } else { format!("{} min of music this year", format_spaced(s.total_minutes.max(1))) },
+                if ru { format!("Жанр: {} · Музыкальный возраст: {} лет", s.top_genre, s.listening_age) } else { format!("Genre: {} · Listening age: {}", s.top_genre, s.listening_age) },
             ],
         ),
         1 => {
             if let Some((_, ref t, ref a, _, ts)) = s.first_track {
-                (t.clone(), a.clone(), vec!["Первый трек года".into(), format_ru_date_time(ts)])
+                (t.clone(), a.clone(), vec![loc("First track of the year", "Первый трек года").into(), format_ru_date_time(ts)])
             } else {
-                ("Первый трек".into(), format!("Итоги {year}"), vec!["С чего начался год".into()])
+                (loc("First track", "Первый трек").into(), recap_y.clone(), vec![loc("Where the year began", "С чего начался год").into()])
             }
         }
         2 => (
-            format!("{} мин", format_spaced(s.total_minutes.max(1))),
-            format!("Итоги {year}"),
+            format!("{} {}", format_spaced(s.total_minutes.max(1)), loc("min", "мин")),
+            recap_y.clone(),
             vec![
                 runtime_comparison(s.total_minutes),
-                format!("{} запусков · {} треков", format_spaced(s.total_plays), s.unique_tracks),
+                if ru { format!("{} запусков · {} треков", format_spaced(s.total_plays), s.unique_tracks) } else { format!("{} plays · {} tracks", format_spaced(s.total_plays), s.unique_tracks) },
             ],
         ),
         3 => (
-            format!("{} дн. подряд", s.streak_days.max(1)),
-            format!("Ритм привычки · {year}"),
+            format!("{} {}", s.streak_days.max(1), loc("days in a row", "дн. подряд")),
+            format!("{} · {year}", loc("Habit rhythm", "Ритм привычки")),
             vec![
-                format!("Активных дней за год: {}", s.active_days.max(1)),
-                format!("Самая длинная сессия: {} треков", s.longest_session_tracks),
+                if ru { format!("Активных дней за год: {}", s.active_days.max(1)) } else { format!("Active days this year: {}", s.active_days.max(1)) },
+                if ru { format!("Самая длинная сессия: {} треков", s.longest_session_tracks) } else { format!("Longest session: {} tracks", s.longest_session_tracks) },
             ],
         ),
         4 => (
             s.top_genre.clone(),
-            format!("Главный жанр · {year}"),
+            format!("{} · {year}", loc("Top genre", "Главный жанр")),
             s.top_genres
                 .iter()
                 .take(3)
@@ -778,49 +815,49 @@ fn build_slide_export_request(
                 .collect(),
         ),
         5 => (
-            format!("{} лет", s.listening_age),
+            if ru { format!("{} лет", s.listening_age) } else { format!("Age {}", s.listening_age) },
             s.listening_age_label.clone(),
             vec![
                 s.listening_age_note.clone(),
-                format!("Эпоха: {} · пик {}", dominant_era_name(s), s.peak_release_year),
+                format!("{}: {} · {} {}", loc("Era", "Эпоха"), dominant_era_name(s), loc("peak", "пик"), s.peak_release_year),
             ],
         ),
         6 => (
-            format!("Пиковый час · {:02}:00", s.peak_hour),
-            format!("Время суток · {year}"),
+            format!("{} · {:02}:00", loc("Peak hour", "Пиковый час"), s.peak_hour),
+            format!("{} · {year}", loc("Time of day", "Время суток")),
             vec![
                 hour_caption(s.peak_hour).to_string(),
-                format!("Пик: {} · Ночь {:.0}%", weekday_name_gen(s.peak_weekday), s.night_ratio * 100.0),
+                format!("{}: {} · {} {:.0}%", loc("Peak", "Пик"), weekday_name_gen(s.peak_weekday), loc("Night", "Ночь"), s.night_ratio * 100.0),
             ],
         ),
         7 => {
             if let Some((ts, plays, secs)) = s.peak_day {
                 (
                     format_ru_date_short(ts),
-                    format!("Самый громкий день · {year}"),
+                    format!("{} · {year}", loc("Loudest day", "Самый громкий день")),
                     vec![
-                        format!("{plays} запусков · {} мин музыки", (secs / 60).max(1)),
-                        format!("Сессия без пауз: {} треков", s.longest_session_tracks),
+                        if ru { format!("{plays} запусков · {} мин музыки", (secs / 60).max(1)) } else { format!("{plays} plays · {} min of music", (secs / 60).max(1)) },
+                        if ru { format!("Сессия без пауз: {} треков", s.longest_session_tracks) } else { format!("Non-stop session: {} tracks", s.longest_session_tracks) },
                     ],
                 )
             } else {
-                ("Самый громкий день".into(), format!("Итоги {year}"), vec![format!("Рекорд: {} треков подряд", s.longest_session_tracks)])
+                (loc("Loudest day", "Самый громкий день").into(), recap_y.clone(), vec![if ru { format!("Рекорд: {} треков подряд", s.longest_session_tracks) } else { format!("Record: {} tracks in a row", s.longest_session_tracks) }])
             }
         }
         8 => (
-            format!("{} повторов", format_spaced(s.total_replays)),
-            format!("Повторы и открытия · {year}"),
+            format!("{} {}", format_spaced(s.total_replays), loc("replays", "повторов")),
+            format!("{} · {year}", loc("Replays & discovery", "Повторы и открытия")),
             vec![
-                format!("{} новых треков · {:.0}% разнообразия", s.unique_tracks, s.variety_ratio * 100.0),
-                format!("Среднее прослушивание: {} с", s.avg_listen_secs),
+                if ru { format!("{} новых треков · {:.0}% разнообразия", s.unique_tracks, s.variety_ratio * 100.0) } else { format!("{} new tracks · {:.0}% variety", s.unique_tracks, s.variety_ratio * 100.0) },
+                if ru { format!("Среднее прослушивание: {} с", s.avg_listen_secs) } else { format!("Average listen: {} s", s.avg_listen_secs) },
             ],
         ),
         9 => (
             month_name_full(s.peak_month).to_string(),
-            format!("Главный месяц · {year}"),
+            format!("{} · {year}", loc("Top month", "Главный месяц")),
             vec![
-                format!("{} запусков за месяц", s.month_counts[s.peak_month]),
-                s.peak_month_top_track.as_ref().map(|t| format!("Главный трек: {}", t.title)).unwrap_or_default(),
+                if ru { format!("{} запусков за месяц", s.month_counts[s.peak_month]) } else { format!("{} plays that month", s.month_counts[s.peak_month]) },
+                s.peak_month_top_track.as_ref().map(|t| format!("{}: {}", loc("Top track", "Главный трек"), t.title)).unwrap_or_default(),
             ],
         ),
         10 | 11 => {
@@ -828,18 +865,18 @@ fn build_slide_export_request(
                 let loy = compute_artist_loyalty(s);
                 (
                     a.artist.clone(),
-                    format!("Артист года · {year}"),
+                    format!("{} · {year}", loc("Artist of the year", "Артист года")),
                     vec![
-                        format!("Топ {}% слушателей", loy.top_percent),
-                        format!("{}× · {} мин · {} треков", format_spaced(a.plays), loy.minutes, loy.tracks_heard),
+                        if ru { format!("Топ {}% слушателей", loy.top_percent) } else { format!("Top {}% of listeners", loy.top_percent) },
+                        format!("{}× · {} {} · {} {}", format_spaced(a.plays), loy.minutes, loc("min", "мин"), loy.tracks_heard, loc("tracks", "треков")),
                     ],
                 )
             } else {
-                ("Артист года".into(), format!("Итоги {year}"), vec!["Главный голос года".into()])
+                (loc("Artist of the year", "Артист года").into(), recap_y.clone(), vec![loc("Voice of the year", "Главный голос года").into()])
             }
         }
         12 => (
-            format!("Пятёрка артистов · {year}"),
+            format!("{} · {year}", loc("Top 5 artists", "Пятёрка артистов")),
             s.user_display_name.clone(),
             s.top_artists_rich
                 .iter()
@@ -853,14 +890,14 @@ fn build_slide_export_request(
                 (
                     t.title.clone(),
                     t.artist.clone(),
-                    vec![format!("Трек года · {year}"), format!("{}× · {} мин", t.plays, (t.secs / 60).max(1))],
+                    vec![format!("{} · {year}", loc("Track of the year", "Трек года")), format!("{}× · {} {}", t.plays, (t.secs / 60).max(1), loc("min", "мин"))],
                 )
             } else {
-                ("Трек года".into(), format!("Итоги {year}"), vec!["Саундтрек года".into()])
+                (loc("Track of the year", "Трек года").into(), recap_y.clone(), vec![loc("Soundtrack of the year", "Саундтрек года").into()])
             }
         }
         14 => (
-            format!("Топ-5 треков · {year}"),
+            format!("{} · {year}", loc("Top 5 tracks", "Топ-5 треков")),
             s.user_display_name.clone(),
             s.top_tracks_rich
                 .iter()
@@ -872,16 +909,16 @@ fn build_slide_export_request(
         _ => {
             let st = compute_status(s);
             let mut lns = vec![
-                format!("{} · {} лет", st.title, s.listening_age),
-                format!("Жанр: {} · Эпоха: {}", s.top_genre, dominant_era_name(s)),
+                if ru { format!("{} · {} лет", st.title, s.listening_age) } else { format!("{} · Age {}", st.title, s.listening_age) },
+                format!("{}: {} · {}: {}", loc("Genre", "Жанр"), s.top_genre, loc("Era", "Эпоха"), dominant_era_name(s)),
             ];
             if let Some(a) = s.top_artists_rich.first() {
-                lns.push(format!("Артист года: {}", a.artist));
+                lns.push(format!("{}: {}", loc("Artist of the year", "Артист года"), a.artist));
             }
             if let Some(t) = s.top_tracks_rich.first() {
-                lns.push(format!("Трек года: {}", t.title));
+                lns.push(format!("{}: {}", loc("Track of the year", "Трек года"), t.title));
             }
-            (format!("Карта года {year}"), s.user_display_name.clone(), lns)
+            (format!("{} {year}", loc("Year card", "Карта года")), s.user_display_name.clone(), lns)
         }
     };
     QuoteCardRequest {
@@ -968,6 +1005,7 @@ fn fill_circle(win: &mut gpui::Window, cx: f32, cy: f32, r: f32, col: Rgba) {
 }
 
 /// Sculpted glossy studio-gradient D3D11 HLSL backdrop (exact SDF rounded-corner clip!).
+#[allow(clippy::too_many_arguments)]
 fn render_recap_shader_backdrop(
     slide: usize,
     clock_s: f32,
@@ -1036,9 +1074,9 @@ fn render_24h_area_wave(
                     let grow = ease_out_cubic((reveal_t / 0.72).clamp(0.0, 1.0));
 
                     let mut pts = Vec::with_capacity(24);
-                    for i in 0..24usize {
+                    for (i, &hc) in hour_counts.iter().enumerate().take(24) {
                         let x = ox + (i as f32 / 23.0) * w;
-                        let frac = (hour_counts[i] as f32 / max_h).clamp(0.05, 1.0) * grow;
+                        let frac = (hc as f32 / max_h).clamp(0.05, 1.0) * grow;
                         pts.push(point(px(x), px(base_y - max_amp * frac)));
                     }
 
@@ -1304,7 +1342,8 @@ pub fn render_stats(
             st.clock_s = (st.clock_s + dt).rem_euclid(std::f32::consts::TAU * 200.0);
         }
 
-        let mut fade_cmd: Option<(Option<f32>, Option<(u64, bool)>)> = None;
+        type FadeCmd = (Option<f32>, Option<(u64, bool)>);
+        let mut fade_cmd: Option<FadeCmd> = None;
         match st.fade {
             FadePhase::Idle => {}
             FadePhase::FadeOut {
@@ -1468,7 +1507,7 @@ pub fn render_stats(
                             .gap(px(18.0))
                             .child(icon_svg("icons/nimbus.svg").w(px(40.0)).h(px(28.0)).text_color(rgb(th0.accent)))
                             .child(div().font_family(DISPLAY_FONT).text_size(px(58.0)).font_weight(FontWeight::BLACK).line_height(px(54.0)).text_color(rgb(th0.accent)).child(film_year.to_string()))
-                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child(format!("Итоги откроются 20 декабря · осталось {days_left} дн.")))
+                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child(if is_russian() { format!("Итоги откроются 20 декабря · осталось {days_left} дн.") } else { format!("Recap unlocks Dec 20 · {days_left} days left") }))
                             .child(
                                 div()
                                     .id("rc_open_preview")
@@ -1509,8 +1548,8 @@ pub fn render_stats(
                     .child(
                         div().relative().size_full().p(px(32.0)).flex().flex_col().items_center().justify_center().gap(px(14.0))
                             .child(icon_svg("icons/nimbus.svg").w(px(44.0)).h(px(30.0)).text_color(chalk))
-                            .child(div().font_family(DISPLAY_FONT).text_xl().font_weight(FontWeight::BOLD).text_center().text_color(chalk).child(format!("Пока тихо за {film_year}")))
-                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child("Послушай несколько треков - и история соберётся сама.")),
+                            .child(div().font_family(DISPLAY_FONT).text_xl().font_weight(FontWeight::BOLD).text_center().text_color(chalk).child(if is_russian() { format!("Пока тихо за {film_year}") } else { format!("Quiet so far in {film_year}") }))
+                            .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child(loc("Play a few tracks and your story will come together.", "Послушай несколько треков - и история соберётся сама."))),
                     ),
             )
             .into_any_element();
@@ -1536,27 +1575,27 @@ pub fn render_stats(
     };
 
     let card_h = (stage_h - 138.0).clamp(548.0, 758.0);
-    let card_w = (card_h * 0.62).clamp(362.0, (stage_w - 150.0).max(326.0).min(468.0));
+    let card_w = (card_h * 0.62).clamp(362.0, (stage_w - 150.0).clamp(326.0, 468.0));
     let enter_t = ease_out_quint((slide_t / 0.34).clamp(0.0, 1.0));
     let ui_is_playing = auto_advance && (!music_enabled || snap.state.is_active());
 
     let slide_label = match slide {
-        0 => "Итоги",
-        1 => "Первый трек",
-        2 => "Время",
-        3 => "Серия",
-        4 => "Жанр",
-        5 => "Эпоха",
-        6 => "Ритм суток",
-        7 => "Пик дня",
-        8 => "Баланс",
-        9 => "Главный месяц",
-        10 => "Интрига",
-        11 => "Артист года",
-        12 => "Топ-5 артистов",
-        13 => "Трек года",
-        14 => "Топ-5 треков",
-        _ => "Карта года",
+        0 => loc("Recap", "Итоги"),
+        1 => loc("First track", "Первый трек"),
+        2 => loc("Time", "Время"),
+        3 => loc("Streak", "Серия"),
+        4 => loc("Genre", "Жанр"),
+        5 => loc("Era", "Эпоха"),
+        6 => loc("Daily rhythm", "Ритм суток"),
+        7 => loc("Peak day", "Пик дня"),
+        8 => loc("Balance", "Баланс"),
+        9 => loc("Top month", "Главный месяц"),
+        10 => loc("Teaser", "Интрига"),
+        11 => loc("Artist of the year", "Артист года"),
+        12 => loc("Top 5 artists", "Топ-5 артистов"),
+        13 => loc("Track of the year", "Трек года"),
+        14 => loc("Top 5 tracks", "Топ-5 треков"),
+        _ => loc("Year card", "Карта года"),
     };
 
     let mut progress_strip = div().w_full().flex().gap(px(4.0));
@@ -1676,9 +1715,9 @@ pub fn render_stats(
         0 => {
             let name = summary.user_display_name.trim();
             let greet = if name.is_empty() {
-                "Узнай себя в звуке".to_string()
+                loc("Hear yourself in sound", "Узнай себя в звуке").to_string()
             } else {
-                format!("{name}, твой год готов")
+                if is_russian() { format!("{name}, твой год готов") } else { format!("{name}, your year is ready") }
             };
             let t0 = ease_out_quint((slide_t / 0.45).clamp(0.0, 1.0));
             let t1 = ease_out_quint(((slide_t - 0.16) / 0.45).clamp(0.0, 1.0));
@@ -1702,10 +1741,10 @@ pub fn render_stats(
                         )
                         .child(
                             div().opacity(t1).font_family(BODY_FONT).text_sm().text_center().text_color(soft_white)
-                                .child("15 глав - от первого трека до главного голоса"),
+                                .child(loc("15 chapters — from your first track to your top voice", "15 глав - от первого трека до главного голоса")),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_0", "Погнали", th.accent, 1, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_0", loc("Let’s go", "Погнали"), th.accent, 1, cx)))
                 .into_any_element()
         }
 
@@ -1717,7 +1756,7 @@ pub fn render_stats(
                 } else {
                     let first = summary.top_tracks_rich.first();
                     (
-                        first.map(|t| t.title.clone()).unwrap_or_else(|| "Первый трек".into()),
+                        first.map(|t| t.title.clone()).unwrap_or_else(|| loc("First track", "Первый трек").into()),
                         first.map(|t| t.artist.clone()).unwrap_or_default(),
                         first.and_then(|t| t.artwork_url.clone()).unwrap_or_default(),
                         chrono::Utc::now().timestamp() - 86_400 * 30,
@@ -1745,7 +1784,7 @@ pub fn render_stats(
                 .unwrap_or_default();
 
             let body = if !locked {
-                let short_mo = ["Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д"];
+                let short_mo = if is_russian() { ["Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д"] } else { ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"] };
                 let active_mo = chrono::Local
                     .timestamp_opt(shown_ts, 0)
                     .single()
@@ -1765,7 +1804,7 @@ pub fn render_stats(
                 }
                 div()
                     .flex_1().w_full().flex().flex_col().items_center().justify_center().gap(px(20.0))
-                    .child(div().font_family(BODY_FONT).text_sm().font_weight(FontWeight::MEDIUM).text_color(soft_white).child("Отматываем время назад…"))
+                    .child(div().font_family(BODY_FONT).text_sm().font_weight(FontWeight::MEDIUM).text_color(soft_white).child(loc("Rewinding time…", "Отматываем время назад…")))
                     .child(div().font_family(DISPLAY_FONT).text_size(px(30.0)).font_weight(FontWeight::BLACK).text_center().text_color(rgb(th.accent)).child(format_ru_date_time(shown_ts)))
                     .child(
                         div().w(px(card_w * 0.78)).flex().flex_col().gap(px(10.0))
@@ -1778,7 +1817,7 @@ pub fn render_stats(
                     .flex_1().w_full().flex().flex_col().items_center().justify_center().gap(px(14.0))
                     .child(
                         div().opacity(rev_t).flex().flex_col().items_center().gap(px(4.0))
-                            .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child("С этого трека всё началось"))
+                            .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(loc("Where it all started", "С этого трека всё началось")))
                             .child(div().font_family(DISPLAY_FONT).text_size(px(26.0)).font_weight(FontWeight::BLACK).text_color(rgb(th.accent)).child(format_ru_date_short(target_ts))),
                     )
                     .child(
@@ -1809,13 +1848,13 @@ pub fn render_stats(
                     // Clean typographic context — ZERO ugly horizontal bar boxes!
                     .child(
                         div().opacity(rev_t).pt(px(6.0)).font_family(BODY_FONT).text_xs().text_center().text_color(rgba_u8(255, 255, 255, 198))
-                            .child(format!("{start_time_str} · {days_ago} дн. назад · после него ещё {} запусков", format_spaced(summary.total_plays))),
+                            .child(if is_russian() { format!("{start_time_str} · {days_ago} дн. назад · после него ещё {} запусков", format_spaced(summary.total_plays)) } else { format!("{start_time_str} · {days_ago}d ago · {} plays after it", format_spaced(summary.total_plays)) }),
                     )
                     .into_any_element()
             };
             div().flex_1().w_full().px(px(10.0)).flex().flex_col().justify_between()
                 .child(body)
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_1", "Далее", th.accent, 2, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_1", loc("Next", "Далее"), th.accent, 2, cx)))
                 .into_any_element()
         }
 
@@ -1823,7 +1862,7 @@ pub fn render_stats(
         2 => {
             let show_hours = summary.total_minutes >= 900;
             let final_val = if show_hours { summary.total_hours.round() as u64 } else { summary.total_minutes.max(1) };
-            let unit = if show_hours { "часов" } else { "минут" };
+            let unit = if show_hours { loc("hours", "часов") } else { loc("minutes", "минут") };
             let roll_t = ease_out_cubic(((slide_t - 0.12) / 1.1).clamp(0.0, 1.0));
             let shown_num = ((final_val as f32) * roll_t).round() as u64;
             let top_pct = ((42.0 - (summary.total_minutes as f32 / 1500.0).clamp(0.0, 1.0) * 36.0).round() as u32).max(1);
@@ -1833,7 +1872,7 @@ pub fn render_stats(
                 .child(div().h(px(8.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(14.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child("В этом году ты слушал музыку"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child(loc("This year you listened to music for", "В этом году ты слушал музыку")))
                         .child(
                             div().flex().flex_col().items_center()
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(88.0)).font_weight(FontWeight::BLACK).line_height(px(80.0)).text_color(rgb(th.accent)).child(format_spaced(shown_num)))
@@ -1843,14 +1882,14 @@ pub fn render_stats(
                         .child(div().mt(px(8.0)).w(px(120.0)).h(px(1.5)).rounded(px(1.0)).bg(rgba_u8(255, 255, 255, 72)))
                         .child(
                             div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white)
-                                .child(format!("{} запусков · {} треков · {} артистов", format_spaced(summary.total_plays), format_spaced(summary.unique_tracks as u64), format_spaced(summary.unique_artists as u64))),
+                                .child(if is_russian() { format!("{} запусков · {} треков · {} артистов", format_spaced(summary.total_plays), format_spaced(summary.unique_tracks as u64), format_spaced(summary.unique_artists as u64)) } else { format!("{} plays · {} tracks · {} artists", format_spaced(summary.total_plays), format_spaced(summary.unique_tracks as u64), format_spaced(summary.unique_artists as u64)) }),
                         )
                         .child(
                             div().font_family(BODY_FONT).text_xs().text_center().text_color(rgba_u8(255, 255, 255, 178))
-                                .child(format!("Это больше, чем примерно у {}% слушателей", 100 - top_pct)),
+                                .child(if is_russian() { format!("Это больше, чем примерно у {}% слушателей", 100 - top_pct) } else { format!("More than roughly {}% of listeners", 100 - top_pct) }),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_2", "Далее", th.accent, 3, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_2", loc("Next", "Далее"), th.accent, 3, cx)))
                 .into_any_element()
         }
 
@@ -1858,13 +1897,19 @@ pub fn render_stats(
         3 => {
             let streak = summary.streak_days.max(1);
             let active = summary.active_days.max(1);
-            let streak_word = match streak % 100 {
-                11..=14 => "дней",
-                _ => match streak % 10 {
-                    1 => "день",
-                    2..=4 => "дня",
-                    _ => "дней",
-                },
+            let streak_word = if is_russian() {
+                match streak % 100 {
+                    11..=14 => "дней",
+                    _ => match streak % 10 {
+                        1 => "день",
+                        2..=4 => "дня",
+                        _ => "дней",
+                    },
+                }
+            } else if streak == 1 {
+                "day"
+            } else {
+                "days"
             };
             let roll_t = ease_out_cubic(((slide_t - 0.15) / 0.85).clamp(0.0, 1.0));
             let shown_s = ((streak as f32) * roll_t).round().max(1.0) as u32;
@@ -1885,19 +1930,19 @@ pub fn render_stats(
                 .child(div().h(px(8.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(16.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child("Без единого тихого дня"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child(loc("Without a single quiet day", "Без единого тихого дня")))
                         .child(
                             div().flex().flex_col().items_center()
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(118.0)).font_weight(FontWeight::BLACK).line_height(px(102.0)).text_color(rgb(th.accent)).child(shown_s.to_string()))
-                                .child(div().font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(chalk).child(format!("{streak_word} подряд"))),
+                                .child(div().font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(chalk).child(format!("{streak_word} {}", loc("in a row", "подряд")))),
                         )
                         .child(div().h(px(54.0)).flex().items_end().child(chain))
                         .child(
                             div().pt(px(6.0)).font_family(BODY_FONT).text_sm().text_center().text_color(chalk)
-                                .child(format!("Всего {active} дней с музыкой · {} лайков", format_spaced(summary.likes_count as u64))),
+                                .child(if is_russian() { format!("Всего {active} дней с музыкой · {} лайков", format_spaced(summary.likes_count as u64)) } else { format!("{active} active days · {} likes", format_spaced(summary.likes_count as u64)) }),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_3", "Далее", th.accent, 4, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_3", loc("Next", "Далее"), th.accent, 4, cx)))
                 .into_any_element()
         }
 
@@ -1930,7 +1975,7 @@ pub fn render_stats(
                 .child(div().h(px(8.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(18.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child("Звук, который вёл весь год"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(soft_white).child(loc("The sound that carried your year", "Звук, который вёл весь год")))
                         .child(
                             div().flex().flex_col().items_center().gap(px(6.0))
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(30.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(34.0)).text_color(rgb(th.accent)).child(g0.0))
@@ -1939,10 +1984,10 @@ pub fn render_stats(
                         .child(trio_el)
                         .children((!others.is_empty()).then(|| {
                             div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white)
-                                .child(format!("А ещё рядом: {}", others.join(" · ")))
+                                .child(format!("{}: {}", loc("Also nearby", "А ещё рядом"), others.join(" · ")))
                         })),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_4", "Далее", th.accent, 5, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_4", loc("Next", "Далее"), th.accent, 5, cx)))
                 .into_any_element()
         }
 
@@ -1956,10 +2001,10 @@ pub fn render_stats(
                 .map(|(i, _)| i)
                 .unwrap_or(0)
             {
-                0 => "2020-х",
-                1 => "2010-х",
-                2 => "2000-х",
-                _ => "90-х",
+                0 => loc("the 2020s", "2020-х"),
+                1 => loc("the 2010s", "2010-х"),
+                2 => loc("the 2000s", "2000-х"),
+                _ => loc("the 90s", "90-х"),
             };
             let tot_e = summary.era_total.max(1) as f32;
             let best_cnt = summary.era_buckets.iter().copied().max().unwrap_or(0);
@@ -1980,7 +2025,7 @@ pub fn render_stats(
                     div().flex().flex_col().items_center().gap(px(20.0))
                         .child(
                             div().font_family(BODY_FONT).text_base().font_weight(FontWeight::MEDIUM).text_center().line_height(px(22.0)).text_color(chalk)
-                                .child(format!("Шёл {film_year}-й,\nа ты пропадал в")),
+                                .child(if is_russian() { format!("Шёл {film_year}-й,\nа ты пропадал в") } else { format!("It was {film_year},\nand you lived in") }),
                         )
                         .child(
                             div().font_family(DISPLAY_FONT).text_size(px(58.0)).font_weight(FontWeight::BLACK).line_height(px(56.0)).text_center().text_color(rgb(th.accent))
@@ -1989,11 +2034,11 @@ pub fn render_stats(
                         .child(trio_el)
                         .child(
                             div().flex().flex_col().items_center().gap(px(4.0))
-                                .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk).child(format!("{era_pct}% треков · пик релизов - {}", summary.peak_release_year)))
-                                .child(div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white).child(format!("Музыкальный возраст: {} лет · {}", summary.listening_age, summary.listening_age_label))),
+                                .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk).child(if is_russian() { format!("{era_pct}% треков · пик релизов - {}", summary.peak_release_year) } else { format!("{era_pct}% of tracks · peak release year {}", summary.peak_release_year) }))
+                                .child(div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white).child(if is_russian() { format!("Музыкальный возраст: {} лет · {}", summary.listening_age, summary.listening_age_label) } else { format!("Listening age: {} · {}", summary.listening_age, summary.listening_age_label) })),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_5", "Далее", th.accent, 6, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_5", loc("Next", "Далее"), th.accent, 6, cx)))
                 .into_any_element()
         }
 
@@ -2002,7 +2047,7 @@ pub fn render_stats(
             let night_pct = (summary.night_ratio * 100.0).round() as u32;
             let day_pct = 100u32.saturating_sub(night_pct);
             let foot_t = ease_out_quint(((slide_t - 0.30) / 0.42).clamp(0.0, 1.0));
-            let wd_lbls = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"];
+            let wd_lbls = if is_russian() { ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"] } else { ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] };
             let max_wd = summary.weekday_counts.iter().copied().max().unwrap_or(1).max(1) as f32;
             let mut wd_bars = div().w_full().h(px(44.0)).flex().items_end().gap(px(6.0));
             for i in 0..7usize {
@@ -2022,15 +2067,15 @@ pub fn render_stats(
                     div().flex().flex_col().gap(px(14.0))
                         .child(
                             div().flex().flex_col().items_center().gap(px(4.0))
-                                .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child("Громче всего было в"))
+                                .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child(loc("Loudest hour was", "Громче всего было в")))
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(58.0)).font_weight(FontWeight::BLACK).line_height(px(56.0)).text_color(rgb(th.accent)).child(format!("{:02}:00", summary.peak_hour)))
-                                .child(div().font_family(BODY_FONT).text_xs().text_color(chalk).child(format!("{} · ночь {night_pct}% / день {day_pct}%", hour_caption(summary.peak_hour)))),
+                                .child(div().font_family(BODY_FONT).text_xs().text_color(chalk).child(if is_russian() { format!("{} · ночь {night_pct}% / день {day_pct}%", hour_caption(summary.peak_hour)) } else { format!("{} · night {night_pct}% / day {day_pct}%", hour_caption(summary.peak_hour)) })),
                         )
                         .child(render_24h_area_wave(summary.hour_counts, summary.peak_hour, slide_t, th.accent))
                         .child(div().w_full().flex().justify_between().font_family(BODY_FONT).text_size(px(10.0)).text_color(rgba_u8(255, 255, 255, 175)).child("00:00").child("06:00").child("12:00").child("18:00").child("23:00"))
                         .child(div().pt(px(6.0)).opacity(foot_t).child(wd_bars)),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_6", "Далее", th.accent, 7, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_6", loc("Next", "Далее"), th.accent, 7, cx)))
                 .into_any_element()
         }
 
@@ -2046,22 +2091,22 @@ pub fn render_stats(
                 .child(div().h(px(8.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(14.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child("Самый громкий день года"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child(loc("Loudest day of the year", "Самый громкий день года")))
                         .child(div().font_family(DISPLAY_FONT).text_size(px(38.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(40.0)).text_color(rgb(th.accent)).child(format_ru_date_short(pd_ts)))
                         .child(
                             div().px(px(16.0)).py(px(6.0)).rounded(px(999.0)).bg(rgba_u8(255, 255, 255, 36))
                                 .font_family(DISPLAY_FONT).text_xs().font_weight(FontWeight::BOLD).text_color(chalk)
-                                .child(format!("в {mult:.1}× громче обычного")),
+                                .child(if is_russian() { format!("в {mult:.1}× громче обычного") } else { format!("{mult:.1}× louder than usual") }),
                         )
-                        .child(div().pt(px(8.0)).font_family(BODY_FONT).text_base().text_center().text_color(chalk).child(format!("{pd_plays} запусков · {pd_mins} мин музыки")))
+                        .child(div().pt(px(8.0)).font_family(BODY_FONT).text_base().text_center().text_color(chalk).child(if is_russian() { format!("{pd_plays} запусков · {pd_mins} мин музыки") } else { format!("{pd_plays} plays · {pd_mins} min of music") }))
                         .child(div().w(px(110.0)).h(px(1.5)).bg(rgba_u8(255, 255, 255, 68)))
                         .child(
                             div().flex().flex_col().items_center().gap(px(2.0))
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(46.0)).font_weight(FontWeight::BLACK).text_color(chalk).child(format!("{}", summary.longest_session_tracks)))
-                                .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child("треков подряд без единой паузы")),
+                                .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(loc("tracks in a row without a pause", "треков подряд без единой паузы"))),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_7", "Далее", th.accent, 8, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_7", loc("Next", "Далее"), th.accent, 8, cx)))
                 .into_any_element()
         }
 
@@ -2073,34 +2118,34 @@ pub fn render_stats(
             let rep_pct = ((rep as f32 / tot) * 100.0).round() as u32;
             let new_pct = 100u32.saturating_sub(rep_pct);
             let verdict = if rep_pct >= 55 {
-                "Если трек зашёл - ты гоняешь его до дыр."
+                loc("When a track hits, you play it on repeat.", "Если трек зашёл - ты гоняешь его до дыр.")
             } else if new_pct >= 68 {
-                "Настоящий охотник за свежей музыкой."
+                loc("A true hunter for fresh sounds.", "Настоящий охотник за свежей музыкой.")
             } else {
-                "Идеальный баланс любимых хитов и открытий."
+                loc("A balanced mix of favorites and discovery.", "Идеальный баланс любимых хитов и открытий.")
             };
             div()
                 .flex_1().w_full().px(px(12.0)).flex().flex_col().justify_between()
                 .child(div().h(px(10.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(26.0))
-                        .child(div().font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(28.0)).text_color(chalk).child("Повторы или\nвсё новое?"))
+                        .child(div().font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(28.0)).text_color(chalk).child(loc("Repeats or\nall new?", "Повторы или\nвсё новое?")))
                         .child(
                             div().w_full().flex().items_center().justify_between().gap(px(10.0))
                                 .child(
                                     div().flex_1().flex().flex_col().items_center().gap(px(4.0))
                                         .child(div().font_family(DISPLAY_FONT).text_size(px(48.0)).font_weight(FontWeight::BLACK).line_height(px(48.0)).text_color(chalk).child(format!("{rep_pct}%")))
-                                        .child(div().font_family(BODY_FONT).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(chalk).child(format!("повторы · {rep}×"))),
+                                        .child(div().font_family(BODY_FONT).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(chalk).child(format!("{} · {rep}×", loc("replays", "повторы")))),
                                 )
                                 .child(
                                     div().flex_1().flex().flex_col().items_center().gap(px(4.0))
                                         .child(div().font_family(DISPLAY_FONT).text_size(px(48.0)).font_weight(FontWeight::BLACK).line_height(px(48.0)).text_color(rgb(WARM_GOLD)).child(format!("{new_pct}%")))
-                                        .child(div().font_family(BODY_FONT).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(chalk).child(format!("новые · {uniq} шт."))),
+                                        .child(div().font_family(BODY_FONT).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(chalk).child(if is_russian() { format!("новые · {uniq} шт.") } else { format!("new · {uniq}") })),
                                 ),
                         )
                         .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk).child(verdict)),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_8", "Далее", WARM_GOLD, 9, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_8", loc("Next", "Далее"), WARM_GOLD, 9, cx)))
                 .into_any_element()
         }
 
@@ -2120,7 +2165,7 @@ pub fn render_stats(
                 .and_then(|t| app.images.get_or_load(t.artwork_url.as_deref().unwrap_or("")));
             let pop_t = ease_out_cubic(((slide_t - 0.12) / 0.55).clamp(0.0, 1.0));
             let max_m = summary.month_counts.iter().copied().max().unwrap_or(1).max(1) as f32;
-            let short_mo = ["Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д"];
+            let short_mo = if is_russian() { ["Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д"] } else { ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"] };
             let mut m_strip = div().w_full().h(px(86.0)).flex().items_end().gap(px(5.0));
             for i in 0..12usize {
                 let is_p = i == summary.peak_month;
@@ -2138,23 +2183,23 @@ pub fn render_stats(
                     div().flex().flex_col().items_center().gap(px(18.0))
                         .child(
                             div().flex().flex_col().items_center().gap(px(4.0))
-                                .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child("Месяц на максималках"))
+                                .child(div().font_family(BODY_FONT).text_sm().text_color(soft_white).child(loc("Peak month", "Месяц на максималках")))
                                 .child(div().font_family(DISPLAY_FONT).text_size(px(40.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(42.0)).text_color(rgb(th.accent)).child(mo_name))
-                                .child(div().font_family(BODY_FONT).text_sm().text_color(chalk).child(format!("{mo_plays} запусков"))),
+                                .child(div().font_family(BODY_FONT).text_sm().text_color(chalk).child(format!("{mo_plays} {}", loc("plays", "запусков")))),
                         )
                         .children(safe_track.map(|t| {
                             div().flex().items_center().gap(px(12.0))
                                 .child(artwork_box(m_cov, 52.0, 12.0, pal))
                                 .child(
                                     div().flex().flex_col()
-                                        .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child("Хит месяца"))
+                                        .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(loc("Hit of the month", "Хит месяца")))
                                         .child(div().font_family(DISPLAY_FONT).text_sm().font_weight(FontWeight::BOLD).text_color(chalk).child(t.title))
                                         .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(t.artist)),
                                 )
                         }))
                         .child(m_strip),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_9", "Далее", th.accent, 10, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_9", loc("Next", "Далее"), th.accent, 10, cx)))
                 .into_any_element()
         }
 
@@ -2168,21 +2213,21 @@ pub fn render_stats(
                 .child(div().h(px(10.0)))
                 .child(
                     div().flex().flex_col().items_center().gap(px(20.0))
-                        .child(div().opacity(t0).font_family(BODY_FONT).text_sm().text_color(soft_white).child("Главный голос года"))
-                        .child(div().opacity(t0).font_family(DISPLAY_FONT).text_size(px(30.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(36.0)).text_color(rgb(th.accent)).child("Ты включал его\nчаще всех."))
+                        .child(div().opacity(t0).font_family(BODY_FONT).text_sm().text_color(soft_white).child(loc("Voice of the year", "Главный голос года")))
+                        .child(div().opacity(t0).font_family(DISPLAY_FONT).text_size(px(30.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(36.0)).text_color(rgb(th.accent)).child(loc("You played them\nmore than anyone.", "Ты включал его\nчаще всех.")))
                         .child(
                             div().opacity(t1).flex().items_center().gap(px(24.0))
                                 .child(div().flex().flex_col().items_center()
                                     .child(div().font_family(DISPLAY_FONT).text_size(px(38.0)).font_weight(FontWeight::BLACK).text_color(chalk).child(format!("{}%", loy.share_pct)))
-                                    .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child("всех запусков")))
+                                    .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(loc("of all plays", "всех запусков"))))
                                 .child(div().w(px(1.5)).h(px(40.0)).bg(rgba_u8(255, 255, 255, 64)))
                                 .child(div().flex().flex_col().items_center()
                                     .child(div().font_family(DISPLAY_FONT).text_size(px(38.0)).font_weight(FontWeight::BLACK).text_color(chalk).child(loy.tracks_heard.to_string()))
-                                    .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child("его треков"))),
+                                    .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(loc("their tracks", "его треков")))),
                         )
-                        .child(div().opacity(t1).font_family(BODY_FONT).text_sm().text_color(soft_white).child("Готов увидеть, кто это?")),
+                        .child(div().opacity(t1).font_family(BODY_FONT).text_sm().text_color(soft_white).child(loc("Ready to see who it is?", "Готов увидеть, кто это?"))),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_10", "Открыть", th.accent, 11, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_10", loc("Reveal", "Открыть"), th.accent, 11, cx)))
                 .into_any_element()
         }
 
@@ -2208,7 +2253,7 @@ pub fn render_stats(
                     div().flex().flex_col().items_center().gap(px(14.0))
                         .child(
                             div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent))
-                                .child(format!("Твой артист года · ты в топ-{shown_pct}%")),
+                                .child(if is_russian() { format!("Твой артист года · ты в топ-{shown_pct}%") } else { format!("Artist of the year · top {shown_pct}%") }),
                         )
                         .child(div().font_family(DISPLAY_FONT).text_size(px(30.0)).font_weight(FontWeight::BLACK).text_center().line_height(px(34.0)).text_color(chalk).child(art.artist))
                         .child(
@@ -2228,10 +2273,10 @@ pub fn render_stats(
                         )
                         .child(
                             div().opacity(loy_t).font_family(BODY_FONT).text_sm().text_color(soft_white)
-                                .child(format!("{}× запусков · {} мин · {} треков", format_spaced(art.plays), loy.minutes, loy.tracks_heard)),
+                                .child(if is_russian() { format!("{}× запусков · {} мин · {} треков", format_spaced(art.plays), loy.minutes, loy.tracks_heard) } else { format!("{}× plays · {} min · {} tracks", format_spaced(art.plays), loy.minutes, loy.tracks_heard) }),
                         ),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_11", "Далее", th.accent, 12, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_11", loc("Next", "Далее"), th.accent, 12, cx)))
                 .into_any_element()
         }
 
@@ -2285,7 +2330,7 @@ pub fn render_stats(
                                         .text_color(if i == 0 { rgb(th.accent) } else { chalk })
                                         .whitespace_nowrap().overflow_hidden().truncate().child(a.artist.clone()),
                                 )
-                                .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(format!("{}× · {} мин", format_spaced(a.plays), (a.secs / 60).max(1)))),
+                                .child(div().font_family(BODY_FONT).text_xs().text_color(soft_white).child(format!("{}× · {} {}", format_spaced(a.plays), (a.secs / 60).max(1), loc("min", "мин")))),
                         ),
                 );
             }
@@ -2293,10 +2338,10 @@ pub fn render_stats(
                 .flex_1().w_full().px(px(14.0)).flex().flex_col().justify_between()
                 .child(
                     div().flex_1().flex().flex_col().justify_center().gap(px(20.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child("Главные голоса твоего года"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child(loc("Top voices of your year", "Главные голоса твоего года")))
                         .child(list),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_12", "Далее", th.accent, 13, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_12", loc("Next", "Далее"), th.accent, 13, cx)))
                 .into_any_element()
         }
 
@@ -2350,14 +2395,14 @@ pub fn render_stats(
                         )
                         .child(
                             div().font_family(BODY_FONT).text_sm().text_center().text_color(chalk)
-                                .child(format!("Это твой трек года - ты включил его {} раз", top.plays)),
+                                .child(if is_russian() { format!("Это твой трек года - ты включил его {} раз", top.plays) } else { format!("Your track of the year — played {} times", top.plays) }),
                         )
                         .children((!runners.is_empty()).then(|| {
                             div().font_family(BODY_FONT).text_xs().text_center().text_color(soft_white)
-                                .child(format!("Следом: {}", runners.join(" · ")))
+                                .child(format!("{}: {}", loc("Next up", "Следом"), runners.join(" · ")))
                         })),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_13", "Далее", th.accent, 14, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_13", loc("Next", "Далее"), th.accent, 14, cx)))
                 .into_any_element()
         }
 
@@ -2426,10 +2471,10 @@ pub fn render_stats(
                 .flex_1().w_full().px(px(14.0)).flex().flex_col().justify_between()
                 .child(
                     div().flex_1().flex().flex_col().justify_center().gap(px(20.0))
-                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child("Пятёрка главных треков"))
+                        .child(div().font_family(BODY_FONT).text_sm().text_center().text_color(rgb(th.accent)).child(loc("Your top 5 tracks", "Пятёрка главных треков")))
                         .child(list),
                 )
-                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_14", "К карте года", th.accent, 15, cx)))
+                .child(div().w_full().flex().justify_center().child(next_cta_pill("rc_go_14", loc("To year card", "К карте года"), th.accent, 15, cx)))
                 .into_any_element()
         }
 
@@ -2443,7 +2488,7 @@ pub fn render_stats(
             let t_img = top_track.as_ref().and_then(|t| app.images.get_or_load(t.artwork_url.as_deref().unwrap_or("")));
 
             let mut col_artists = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0))
-                .child(div().font_family(DISPLAY_FONT).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(rgb(th.accent)).child("Топ артисты"));
+                .child(div().font_family(DISPLAY_FONT).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(rgb(th.accent)).child(loc("Top artists", "Топ артисты")));
             for (i, a) in summary.top_artists_rich.iter().take(5).enumerate() {
                 col_artists = col_artists.child(
                     div().w_full().flex().items_center().gap(px(6.0))
@@ -2453,7 +2498,7 @@ pub fn render_stats(
             }
 
             let mut col_tracks = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0))
-                .child(div().font_family(DISPLAY_FONT).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(rgb(th.accent)).child("Топ треки"));
+                .child(div().font_family(DISPLAY_FONT).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(rgb(th.accent)).child(loc("Top tracks", "Топ треки")));
             for (i, t) in summary.top_tracks_rich.iter().take(5).enumerate() {
                 col_tracks = col_tracks.child(
                     div().w_full().flex().items_center().gap(px(6.0))
@@ -2481,7 +2526,7 @@ pub fn render_stats(
                                             }])
                                             .child(artwork_box(a_img, 108.0, 54.0, pal)),
                                         )
-                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child("Артист №1")),
+                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child(loc("Artist #1", "Артист №1"))),
                                 )
                                 .child(
                                     div().flex().flex_col().items_center().gap(px(6.0))
@@ -2495,7 +2540,7 @@ pub fn render_stats(
                                             }])
                                             .child(artwork_box(t_img, 108.0, 14.0, pal)),
                                         )
-                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child("Трек №1")),
+                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child(loc("Track #1", "Трек №1"))),
                                 ),
                         )
                         .child(
@@ -2511,17 +2556,17 @@ pub fn render_stats(
                             div().w_full().flex().justify_between().items_center()
                                 .child(
                                     div().flex().flex_col()
-                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child("Минут"))
+                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child(loc("Minutes", "Минут")))
                                         .child(div().font_family(DISPLAY_FONT).text_base().font_weight(FontWeight::BLACK).text_color(rgb(th.accent)).child(format_spaced(summary.total_minutes.max(1)))),
                                 )
                                 .child(
                                     div().flex().flex_col().items_center()
-                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child("Жанр"))
+                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child(loc("Genre", "Жанр")))
                                         .child(div().font_family(DISPLAY_FONT).text_xs().font_weight(FontWeight::BOLD).text_color(chalk).child(summary.top_genre.clone())),
                                 )
                                 .child(
                                     div().flex().flex_col().items_end()
-                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child("Эпоха / возраст"))
+                                        .child(div().font_family(BODY_FONT).text_size(px(10.0)).text_color(soft_white).child(loc("Era / age", "Эпоха / возраст")))
                                         .child(div().font_family(DISPLAY_FONT).text_xs().font_weight(FontWeight::BOLD).text_color(chalk).child(format!("{} · {}", dominant_era_name(&summary), summary.listening_age))),
                                 ),
                         ),
@@ -2551,7 +2596,7 @@ pub fn render_stats(
                                 cx.notify();
                             }))
                             .child(icon_svg("icons/download.svg").size(px(15.0)).text_color(ink_on(th.accent)))
-                            .child(div().font_family(DISPLAY_FONT).text_xs().font_weight(FontWeight::BOLD).text_color(ink_on(th.accent)).child("Сохранить PNG")),
+                            .child(div().font_family(DISPLAY_FONT).text_xs().font_weight(FontWeight::BOLD).text_color(ink_on(th.accent)).child(loc("Save PNG", "Сохранить PNG"))),
                     ),
                 )
                 .into_any_element()

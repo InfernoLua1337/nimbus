@@ -236,6 +236,11 @@ pub fn open_in_default_browser(url: &str) -> bool {
     {
         use std::ffi::c_void;
 
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(pvreserved: *mut c_void, dwcoinit: u32) -> i32;
+            fn CoUninitialize();
+        }
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -247,6 +252,10 @@ pub fn open_in_default_browser(url: &str) -> bool {
                 nshowcmd: i32,
             ) -> isize;
         }
+
+        // COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4)
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) };
+        let need_uninit = hr == 0 || hr == 1; // S_OK or S_FALSE
 
         let op: Vec<u16> = "open\0".encode_utf16().collect();
         let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
@@ -260,6 +269,9 @@ pub fn open_in_default_browser(url: &str) -> bool {
                 5, // SW_SHOW
             )
         };
+        if need_uninit {
+            unsafe { CoUninitialize() };
+        }
         rc > 32
     }
     #[cfg(target_os = "linux")]

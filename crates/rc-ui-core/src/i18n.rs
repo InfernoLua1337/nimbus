@@ -81,7 +81,9 @@ fn state_lock() -> &'static RwLock<I18nState> {
     I18N.get_or_init(|| {
         let en = parse_simple_toml(EN_TOML);
         let code = detect_system_locale_code().to_string();
-        IS_RUSSIAN_FAST.store(code == "ru", Ordering::Relaxed);
+        let is_ru = code == "ru";
+        IS_RUSSIAN_FAST.store(is_ru, Ordering::Relaxed);
+        rc_net::set_russian(is_ru);
         let active = if code == "ru" {
             parse_simple_toml(RU_TOML)
         } else {
@@ -138,7 +140,9 @@ pub fn init_language(setting: LanguageSetting, custom_lang_dir: Option<&Path>) {
             }
         }
     }
-    IS_RUSSIAN_FAST.store(st.resolved_code == "ru", Ordering::Relaxed);
+    let is_ru = st.resolved_code == "ru";
+    IS_RUSSIAN_FAST.store(is_ru, Ordering::Relaxed);
+    rc_net::set_russian(is_ru);
 }
 
 pub fn list_custom_languages(lang_dir: &Path) -> Vec<String> {

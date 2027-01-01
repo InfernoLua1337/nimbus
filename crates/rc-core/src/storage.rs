@@ -35,26 +35,41 @@ pub struct HiddenChannel {
     pub username: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedTrack {
+    pub track_id: u64,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentBlocklist {
     pub hidden_channels: Vec<HiddenChannel>,
     pub blocked_tags: Vec<String>,
+    #[serde(default)]
+    pub whole_word_only: bool,
+    #[serde(default)]
+    pub allowed_tracks: Vec<AllowedTrack>,
 }
 
+const BLOCKLIST_WHOLE_WORD_KEY: &str = "blocklist_whole_word_v1";
+const BLOCKLIST_ALLOWED_TRACKS_KEY: &str = "blocklist_allowed_tracks_v1";
+
 pub fn normalize_block_tag(tag: &str) -> String {
-    tag.trim()
-        .split_whitespace()
+    tag.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
-fn contains_tag_token(haystack_low: &str, needle_low: &str) -> bool {
+fn contains_tag_token(haystack_low: &str, needle_low: &str, whole_word_only: bool) -> bool {
     if needle_low.is_empty() || haystack_low.is_empty() {
         return false;
     }
-    if needle_low.chars().count() <= 3 && !needle_low.contains(' ') {
-        // Avoid false positives for short tags like "8d" inside unrelated words/IDs.
+    let check_boundaries =
+        whole_word_only || (needle_low.chars().count() <= 3 && !needle_low.contains(' '));
+    if check_boundaries {
+        // Avoid false positives for short tags like "8d" inside unrelated words/IDs,
+        // and for all tags/phrases when whole-word mode is enabled.
         let mut start = 0usize;
         while let Some(rel) = haystack_low[start..].find(needle_low) {
             let pos = start + rel;
@@ -70,7 +85,11 @@ fn contains_tag_token(haystack_low: &str, needle_low: &str) -> bool {
             if before_ok && after_ok {
                 return true;
             }
-            start = end;
+            if let Some(ch) = haystack_low[pos..].chars().next() {
+                start = pos + ch.len_utf8();
+            } else {
+                break;
+            }
         }
         return false;
     }
@@ -82,8 +101,12 @@ impl ContentBlocklist {
         self.hidden_channels.is_empty() && self.blocked_tags.is_empty()
     }
 
+    pub fn is_track_allowed(&self, track_id: u64) -> bool {
+        track_id != 0 && self.allowed_tracks.iter().any(|t| t.track_id == track_id)
+    }
+
     pub fn is_track_blocked(&self, track: &Track) -> bool {
-        if self.is_empty() {
+        if self.is_empty() || self.is_track_allowed(track.id) {
             return false;
         }
         if track.user.id != 0
@@ -107,12 +130,13 @@ impl ContentBlocklist {
                 .map(str::to_lowercase)
                 .unwrap_or_default();
             let user_low = track.user.username.to_lowercase();
+            let ww = self.whole_word_only;
             for raw in &self.blocked_tags {
                 let needle = normalize_block_tag(raw);
-                if contains_tag_token(&title_low, &needle)
-                    || contains_tag_token(&tags_low, &needle)
-                    || contains_tag_token(&genre_low, &needle)
-                    || contains_tag_token(&user_low, &needle)
+                if contains_tag_token(&title_low, &needle, ww)
+                    || contains_tag_token(&tags_low, &needle, ww)
+                    || contains_tag_token(&genre_low, &needle, ww)
+                    || contains_tag_token(&user_low, &needle, ww)
                 {
                     return true;
                 }
@@ -144,12 +168,21 @@ impl std::fmt::Display for StorageError {
                 detail,
             } => {
                 if let Some(bak) = backup_key {
-                    write!(
-                        f,
-                        "Повреждённые данные '{key}' (исходные байты сохранены в '{bak}'): {detail}"
-                    )
-                } else {
+                    if rc_net::is_russian() {
+                        write!(
+                            f,
+                            "Повреждённые данные '{key}' (исходные байты сохранены в '{bak}'): {detail}"
+                        )
+                    } else {
+                        write!(
+                            f,
+                            "Corrupted data '{key}' (original bytes saved to '{bak}'): {detail}"
+                        )
+                    }
+                } else if rc_net::is_russian() {
                     write!(f, "Повреждённые данные '{key}': {detail}")
+                } else {
+                    write!(f, "Corrupted data '{key}': {detail}")
                 }
             }
             Self::Io(e) => write!(f, "I/O error: {e}"),
@@ -158,6 +191,32 @@ impl std::fmt::Display for StorageError {
 }
 
 impl std::error::Error for StorageError {}
+
+/// Per-category disk usage snapshot for Settings cache breakdown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheBreakdown {
+    pub artwork_bytes: u64,
+    pub waveform_bytes: u64,
+    pub audio_bytes: u64,
+    pub wallpapers_bytes: u64,
+    pub offline_bytes: u64,
+    pub db_bytes: u64,
+}
+
+impl CacheBreakdown {
+    pub fn media_total(&self) -> u64 {
+        self.artwork_bytes
+            .saturating_add(self.waveform_bytes)
+            .saturating_add(self.audio_bytes)
+    }
+
+    pub fn grand_total(&self) -> u64 {
+        self.media_total()
+            .saturating_add(self.wallpapers_bytes)
+            .saturating_add(self.offline_bytes)
+            .saturating_add(self.db_bytes)
+    }
+}
 
 /// Actual result of a bulk file operation (e.g., cache cleanup) never hiding locked/skipped files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -246,6 +305,18 @@ impl MoodScores {
     }
 }
 
+/// Baseline SoundCloud engagement snapshot cached in SQLite to measure real growth deltas
+/// between Freshmen wave runs instead of relying only on single-point heuristics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackGrowthSnapshot {
+    pub track_id: u64,
+    pub user_id: u64,
+    pub plays: u64,
+    pub followers: u64,
+    pub likes: u64,
+    pub captured_at: i64,
+}
+
 /// Locally cached INT8-quantized CLAP track embedding (~512 bytes) + mood scores (TinyML style).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedTrackEmbedding {
@@ -304,7 +375,17 @@ impl AppPaths {
                 for legacy_root in legacy_roots {
                     if legacy_root.exists() {
                         std::fs::rename(&legacy_root, &new_root).with_context(|| {
-                            format!("Не удалось перенести папку данных {}. Повтори запуск после закрытия старой версии.", legacy_root.display())
+                            if rc_net::is_russian() {
+                                format!(
+                                    "Не удалось перенести папку данных {}. Повтори запуск после закрытия старой версии.",
+                                    legacy_root.display()
+                                )
+                            } else {
+                                format!(
+                                    "Failed to migrate data folder {}. Retry after closing the older version.",
+                                    legacy_root.display()
+                                )
+                            }
                         })?;
                         break;
                     }
@@ -326,10 +407,17 @@ impl AppPaths {
             && (root.join("rustsound.db-wal").try_exists()?
                 || root.join("rustcloud.db-wal").try_exists()?)
         {
-            anyhow::bail!(
-                "В {} остался журнал старой базы. Создай копию папки перед восстановлением.",
-                root.display()
-            );
+            if rc_net::is_russian() {
+                anyhow::bail!(
+                    "В {} остался журнал старой базы. Создай копию папки перед восстановлением.",
+                    root.display()
+                );
+            } else {
+                anyhow::bail!(
+                    "Legacy database journal remains in {}. Back up the folder before recovery.",
+                    root.display()
+                );
+            }
         }
 
         let paths = Self {
@@ -364,7 +452,10 @@ fn migrate_legacy_database(source: &Path, target: &Path) -> Result<()> {
         let old = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         old.execute(
             "VACUUM INTO ?1",
-            [snapshot.to_str().context("Некорректный путь к копии БД")?],
+            [snapshot.to_str().context(rc_net::loc(
+                "Invalid database backup path",
+                "Некорректный путь к копии БД",
+            ))?],
         )?;
         drop(old);
         std::fs::OpenOptions::new()
@@ -377,10 +468,17 @@ fn migrate_legacy_database(source: &Path, target: &Path) -> Result<()> {
     let _ = std::fs::remove_file(&snapshot);
     let _ = std::fs::remove_dir(&stage);
     result.with_context(|| {
-        format!(
-            "Не удалось перенести базу. Исходная копия: {}",
-            source.display()
-        )
+        if rc_net::is_russian() {
+            format!(
+                "Не удалось перенести базу. Исходная копия: {}",
+                source.display()
+            )
+        } else {
+            format!(
+                "Failed to migrate database. Original copy: {}",
+                source.display()
+            )
+        }
     })
 }
 
@@ -487,6 +585,15 @@ impl Storage {
                 qvec BLOB NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS track_growth_snapshots (
+                track_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                plays INTEGER NOT NULL,
+                followers INTEGER NOT NULL,
+                likes INTEGER NOT NULL,
+                captured_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -542,6 +649,34 @@ impl Storage {
             );
         }
 
+        // Prune old schema migration backups, keeping only the single newest `nimbus.db.v*.bak`.
+        if let Some(parent) = paths.db_path.parent()
+            && let Ok(rd) = std::fs::read_dir(parent)
+        {
+            let mut backups: Vec<(PathBuf, std::time::SystemTime)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("nimbus.db.v") && name.ends_with(".bak") {
+                        let mtime = e
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        Some((e.path(), mtime))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if backups.len() > 1 {
+                backups.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+                for (old_bak, _) in backups.into_iter().skip(1) {
+                    let _ = std::fs::remove_file(old_bak);
+                }
+            }
+        }
+
         // Idempotent migration: tag listening source ('nimbus' vs 'soundcloud') for future server sync.
         let _ = conn.execute(
             "ALTER TABLE play_history ADD COLUMN source TEXT NOT NULL DEFAULT 'nimbus'",
@@ -554,6 +689,7 @@ impl Storage {
         // Idempotent migration: offline-first outbox marker for uploading play_history to Nimbus Server DB.
         let _ = conn.execute("ALTER TABLE play_history ADD COLUMN synced_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE play_history ADD COLUMN genre TEXT", []);
+        let _ = conn.execute("ALTER TABLE play_history ADD COLUMN origin TEXT", []);
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_play_history_unsynced ON play_history(id) WHERE synced_at IS NULL",
             [],
@@ -568,6 +704,20 @@ impl Storage {
 
     pub fn paths(&self) -> &AppPaths {
         &self.paths
+    }
+
+    /// Checkpoints and truncates the SQLite WAL file on clean shutdown to keep disk usage compact.
+    pub fn checkpoint_wal_truncate(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    pub fn install_type(&self) -> &'static str {
+        if self.paths.is_portable {
+            "portable"
+        } else {
+            "setup"
+        }
     }
 
     pub fn set_kv_bytes(&self, key: &str, val: &[u8]) -> Result<()> {
@@ -1046,10 +1196,57 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    pub fn get_blocklist_whole_word(&self) -> bool {
+        self.get_json::<bool>(BLOCKLIST_WHOLE_WORD_KEY)
+            .unwrap_or(false)
+    }
+
+    pub fn set_blocklist_whole_word(&self, enabled: bool) -> Result<()> {
+        self.set_json(BLOCKLIST_WHOLE_WORD_KEY, &enabled)
+    }
+
+    pub fn list_allowed_tracks(&self) -> Vec<AllowedTrack> {
+        self.get_json::<Vec<AllowedTrack>>(BLOCKLIST_ALLOWED_TRACKS_KEY)
+            .unwrap_or_default()
+    }
+
+    pub fn allow_track_in_filter(&self, track_id: u64, label: &str) -> Result<()> {
+        if track_id == 0 {
+            return Ok(());
+        }
+        let mut list = self.list_allowed_tracks();
+        list.retain(|t| t.track_id != track_id);
+        let clean_label = if label.trim().is_empty() {
+            format!("id {track_id}")
+        } else {
+            label.trim().to_string()
+        };
+        list.insert(
+            0,
+            AllowedTrack {
+                track_id,
+                label: clean_label,
+            },
+        );
+        self.set_json(BLOCKLIST_ALLOWED_TRACKS_KEY, &list)
+    }
+
+    pub fn remove_allowed_track(&self, track_id: u64) -> Result<()> {
+        let mut list = self.list_allowed_tracks();
+        let before = list.len();
+        list.retain(|t| t.track_id != track_id);
+        if list.len() != before {
+            self.set_json(BLOCKLIST_ALLOWED_TRACKS_KEY, &list)?;
+        }
+        Ok(())
+    }
+
     pub fn load_blocklist(&self) -> ContentBlocklist {
         ContentBlocklist {
             hidden_channels: self.list_hidden_channels(),
             blocked_tags: self.list_blocked_tags(),
+            whole_word_only: self.get_blocklist_whole_word(),
+            allowed_tracks: self.list_allowed_tracks(),
         }
     }
 
@@ -1144,6 +1341,20 @@ impl Storage {
                updated_at = excluded.updated_at",
             params![track_id as i64, model, mood_json, raw, now],
         )?;
+        // Cap locally cached embeddings to prevent unbounded SQLite growth.
+        const MAX_TRACK_EMBEDDINGS: i64 = 4000;
+        const PRUNE_TRIGGER_EMBEDDINGS: i64 = 4200;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM track_embeddings", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > PRUNE_TRIGGER_EMBEDDINGS {
+            let _ = conn.execute(
+                "DELETE FROM track_embeddings WHERE track_id NOT IN (
+                    SELECT track_id FROM track_embeddings ORDER BY updated_at DESC LIMIT ?1
+                )",
+                params![MAX_TRACK_EMBEDDINGS],
+            );
+        }
         Ok(())
     }
 
@@ -1244,6 +1455,133 @@ impl Storage {
             ));
         }
         out
+    }
+
+    /// Reads previously stored baseline growth snapshots for the given track IDs.
+    /// Chunks queries safely below SQLite's variable limit.
+    pub fn get_track_growth_snapshots_batch(
+        &self,
+        ids: &[u64],
+    ) -> std::collections::HashMap<u64, TrackGrowthSnapshot> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let filtered: Vec<u64> = ids.iter().copied().filter(|&id| id != 0).collect();
+        if filtered.is_empty() {
+            return out;
+        }
+        let conn = self.conn.lock();
+        for chunk in filtered.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT track_id, user_id, plays, followers, likes, captured_at
+                 FROM track_growth_snapshots WHERE track_id IN ({placeholders})"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let params_iter = rusqlite::params_from_iter(chunk.iter().map(|&id| id as i64));
+            let Ok(rows) = stmt.query_map(params_iter, |row| {
+                let track_id: i64 = row.get(0)?;
+                let user_id: i64 = row.get(1)?;
+                let plays: i64 = row.get(2)?;
+                let followers: i64 = row.get(3)?;
+                let likes: i64 = row.get(4)?;
+                let captured_at: i64 = row.get(5)?;
+                Ok(TrackGrowthSnapshot {
+                    track_id: track_id.max(0) as u64,
+                    user_id: user_id.max(0) as u64,
+                    plays: plays.max(0) as u64,
+                    followers: followers.max(0) as u64,
+                    likes: likes.max(0) as u64,
+                    captured_at,
+                })
+            }) else {
+                continue;
+            };
+            for snap in rows.flatten() {
+                out.insert(snap.track_id, snap);
+            }
+        }
+        out
+    }
+
+    /// Inserts baseline snapshots for newly seen tracks, fills missing `0` stats without moving
+    /// `captured_at`, and rolls forward baselines older than 14 days so observed growth stays recent.
+    pub fn record_track_growth_snapshots_batch(
+        &self,
+        samples: &[TrackGrowthSnapshot],
+        now_ts: i64,
+    ) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        const ROLL_FORWARD_SECS: i64 = 14 * 86_400;
+        const MAX_SNAPSHOTS: i64 = 5_000;
+        const PRUNE_TRIGGER: i64 = 5_300;
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO track_growth_snapshots (track_id, user_id, plays, followers, likes, captured_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                   user_id = CASE
+                       WHEN excluded.captured_at - track_growth_snapshots.captured_at >= ?7 THEN excluded.user_id
+                       WHEN track_growth_snapshots.user_id = 0 THEN excluded.user_id
+                       ELSE track_growth_snapshots.user_id
+                   END,
+                   plays = CASE
+                       WHEN excluded.captured_at - track_growth_snapshots.captured_at >= ?7 THEN excluded.plays
+                       WHEN track_growth_snapshots.plays = 0 AND excluded.plays > 0 THEN excluded.plays
+                       ELSE track_growth_snapshots.plays
+                   END,
+                   followers = CASE
+                       WHEN excluded.captured_at - track_growth_snapshots.captured_at >= ?7 THEN excluded.followers
+                       WHEN track_growth_snapshots.followers = 0 AND excluded.followers > 0 THEN excluded.followers
+                       ELSE track_growth_snapshots.followers
+                   END,
+                   likes = CASE
+                       WHEN excluded.captured_at - track_growth_snapshots.captured_at >= ?7 THEN excluded.likes
+                       WHEN track_growth_snapshots.likes = 0 AND excluded.likes > 0 THEN excluded.likes
+                       ELSE track_growth_snapshots.likes
+                   END,
+                   captured_at = CASE
+                       WHEN excluded.captured_at - track_growth_snapshots.captured_at >= ?7 THEN excluded.captured_at
+                       ELSE track_growth_snapshots.captured_at
+                   END",
+            )?;
+            for s in samples {
+                if s.track_id == 0 {
+                    continue;
+                }
+                let ts = if s.captured_at > 0 { s.captured_at } else { now_ts };
+                insert_stmt.execute(params![
+                    s.track_id as i64,
+                    s.user_id as i64,
+                    s.plays as i64,
+                    s.followers as i64,
+                    s.likes as i64,
+                    ts,
+                    ROLL_FORWARD_SECS,
+                ])?;
+            }
+        }
+        let count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM track_growth_snapshots", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > PRUNE_TRIGGER {
+            let _ = tx.execute(
+                "DELETE FROM track_growth_snapshots WHERE track_id NOT IN (
+                    SELECT track_id FROM track_growth_snapshots ORDER BY captured_at DESC LIMIT ?1
+                )",
+                params![MAX_SNAPSHOTS],
+            );
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records contextual mood feedback (`(track_id, mood) -> delta`), clamped to `-10..=+10`.
@@ -1353,56 +1691,135 @@ impl Storage {
         })
     }
 
-    pub fn cache_size_bytes(&self) -> u64 {
-        fn dir_size(path: &Path) -> u64 {
-            if !std::fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.is_dir() && !is_link_or_reparse(&meta))
-            {
-                return 0;
-            }
-            std::fs::read_dir(path)
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| {
-                            let p = e.path();
-                            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                                return 0;
-                            };
-                            if is_link_or_reparse(&meta) {
-                                0
-                            } else if meta.is_dir() {
-                                dir_size(&p)
-                            } else if meta.is_file() {
-                                meta.len()
-                            } else {
-                                0
-                            }
-                        })
-                        .sum()
-                })
-                .unwrap_or(0)
+    fn dir_size_safe(path: &Path) -> u64 {
+        if !std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && !is_link_or_reparse(&meta))
+        {
+            return 0;
         }
-        dir_size(&self.paths.artwork_cache)
-            + dir_size(&self.paths.waveform_cache)
-            + dir_size(&self.paths.audio_cache)
+        std::fs::read_dir(path)
+            .ok()
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| {
+                        let p = e.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                            return 0;
+                        };
+                        if is_link_or_reparse(&meta) {
+                            0
+                        } else if meta.is_dir() {
+                            Self::dir_size_safe(&p)
+                        } else if meta.is_file() {
+                            meta.len()
+                        } else {
+                            0
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    fn wallpapers_dir(&self) -> PathBuf {
+        self.paths.themes_dir.join("wallpapers")
+    }
+
+    pub fn cache_size_bytes(&self) -> u64 {
+        Self::dir_size_safe(&self.paths.artwork_cache)
+            + Self::dir_size_safe(&self.paths.waveform_cache)
+            + Self::dir_size_safe(&self.paths.audio_cache)
+            + Self::dir_size_safe(&self.wallpapers_dir())
+    }
+
+    pub fn cache_breakdown(&self) -> CacheBreakdown {
+        let mut db_bytes = 0u64;
+        for path in [
+            self.paths.db_path.clone(),
+            self.paths.db_path.with_extension("db-wal"),
+            self.paths.db_path.with_extension("db-shm"),
+        ] {
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.is_file()
+            {
+                db_bytes = db_bytes.saturating_add(meta.len());
+            }
+        }
+        CacheBreakdown {
+            artwork_bytes: Self::dir_size_safe(&self.paths.artwork_cache),
+            waveform_bytes: Self::dir_size_safe(&self.paths.waveform_cache),
+            audio_bytes: Self::dir_size_safe(&self.paths.audio_cache),
+            wallpapers_bytes: Self::dir_size_safe(&self.wallpapers_dir()),
+            offline_bytes: Self::dir_size_safe(&self.paths.downloads_dir),
+            db_bytes,
+        }
     }
 
     pub fn clear_media_cache(&self) -> Result<()> {
         let report = self.clear_media_cache_report();
         if !report.is_complete() {
-            anyhow::bail!(
-                "Очищено {} файлов, пропущено {} ({})",
-                report.deleted_files,
-                report.skipped_files,
-                report
-                    .errors
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("файл занят")
-            );
+            let reason = report
+                .errors
+                .first()
+                .map(String::as_str)
+                .unwrap_or(rc_net::loc("file in use", "файл занят"));
+            if rc_net::is_russian() {
+                anyhow::bail!(
+                    "Очищено {} файлов, пропущено {} ({reason})",
+                    report.deleted_files,
+                    report.skipped_files,
+                );
+            } else {
+                anyhow::bail!(
+                    "Cleared {} files, skipped {} ({reason})",
+                    report.deleted_files,
+                    report.skipped_files,
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Removes cached wallpaper files not listed in `keep_file_names` (e.g. active/saved themes).
+    pub fn clear_unused_wallpapers_report(&self, keep_file_names: &HashSet<String>) -> FileOperationReport {
+        let mut report = FileOperationReport::default();
+        let dir = self.wallpapers_dir();
+        if !std::fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && !is_link_or_reparse(&meta))
+        {
+            return report;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return report;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if keep_file_names.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    report.deleted_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(len);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    report.skipped_files += 1;
+                    if report.errors.len() < 8 {
+                        report.errors.push(format!("{name}: {}", err.kind()));
+                    }
+                }
+            }
+        }
+        report
     }
 
     /// Cleans media cache directories and reports exact deleted files, freed bytes, and any skipped/locked files.
@@ -1473,16 +1890,28 @@ impl Storage {
         report
     }
 
-    /// Enforces an LRU disk cache quota across artwork, waveform, and audio cache directories.
+    /// Enforces an LRU disk cache quota across artwork, waveform, audio, and wallpaper cache directories.
+    /// Any wallpaper filename present in `keep_wallpapers` is protected from eviction.
     pub fn enforce_cache_quota(&self, max_bytes: u64) -> u64 {
+        self.enforce_cache_quota_with_keep(max_bytes, &HashSet::new())
+    }
+
+    pub fn enforce_cache_quota_with_keep(
+        &self,
+        max_bytes: u64,
+        keep_wallpapers: &HashSet<String>,
+    ) -> u64 {
         let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
         let mut total = 0u64;
+        let wp_dir = self.wallpapers_dir();
         for dir in [
             self.paths.artwork_cache.clone(),
             self.paths.artwork_cache.join("thumbs"),
             self.paths.waveform_cache.clone(),
             self.paths.audio_cache.clone(),
+            wp_dir.clone(),
         ] {
+            let is_wp = dir == wp_dir;
             if std::fs::symlink_metadata(&dir)
                 .is_ok_and(|meta| meta.is_dir() && !is_link_or_reparse(&meta))
                 && let Ok(rd) = std::fs::read_dir(dir)
@@ -1492,9 +1921,15 @@ impl Storage {
                     if entry.file_type().is_ok_and(|kind| kind.is_file())
                         && let Ok(meta) = entry.metadata()
                     {
+                        if is_wp
+                            && let Some(name) = entry.file_name().to_str()
+                            && keep_wallpapers.contains(name)
+                        {
+                            continue;
+                        }
                         let len = meta.len();
-                        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                         total = total.saturating_add(len);
+                        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                         files.push((path, len, mtime));
                     }
                 }
@@ -1550,22 +1985,72 @@ impl Storage {
     }
 
     pub fn record_play(&self, track: &Track, listened_ms: u64) -> Result<()> {
-        if listened_ms < 1_000 {
+        let now = chrono::Utc::now().timestamp();
+        self.record_play_checkpoint(track, now, listened_ms, None)
+    }
+
+    /// Inserts or updates a listening session row keyed by `(track_id, started_at)` so periodic
+    /// checkpoints update `listened_ms` in real time and mark the row dirty (`synced_at = NULL`)
+    /// without duplicating plays on either the client or the server.
+    pub fn record_play_checkpoint(
+        &self,
+        track: &Track,
+        started_at: i64,
+        listened_ms: u64,
+        origin: Option<&str>,
+    ) -> Result<()> {
+        if listened_ms < 1_000 || track.id == 0 {
             return Ok(());
         }
-        let now = chrono::Utc::now().timestamp();
+        let ts = if started_at > 0 {
+            started_at
+        } else {
+            chrono::Utc::now().timestamp()
+        };
+        let clean_origin = origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>());
+        let clean_genre = track
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let conn = self.conn.lock();
+        let existing_id: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, listened_ms FROM play_history
+                 WHERE track_id = ?1 AND started_at = ?2 AND source = 'nimbus'
+                 LIMIT 1",
+                params![track.id as i64, ts],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((row_id, prev_ms)) = existing_id {
+            if (listened_ms as i64) > prev_ms {
+                conn.execute(
+                    "UPDATE play_history
+                     SET listened_ms = ?2,
+                         origin = COALESCE(?3, origin),
+                         synced_at = NULL
+                     WHERE id = ?1",
+                    params![row_id, listened_ms as i64, clean_origin.as_deref()],
+                )?;
+            }
+            return Ok(());
+        }
         conn.execute(
-            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, genre)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms, genre, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 track.id as i64,
                 track.title,
                 track.user.display_name(),
                 track.best_artwork_url(),
-                now,
+                ts,
                 listened_ms as i64,
-                track.genre.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                clean_genre,
+                clean_origin.as_deref(),
             ],
         )?;
         Ok(())
@@ -1626,7 +2111,7 @@ impl Storage {
         let cap = limit.clamp(1, 500) as i64;
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT id, track_id, title, artist, artwork_url, started_at, listened_ms, source, genre
+            "SELECT id, track_id, title, artist, artwork_url, started_at, listened_ms, source, genre, origin
              FROM play_history
              WHERE synced_at IS NULL
              ORDER BY id ASC
@@ -1650,6 +2135,7 @@ impl Storage {
                     artist: r.get(3)?,
                     artwork_url: r.get(4)?,
                     genre: r.get(8).ok().flatten(),
+                    origin: r.get(9).ok().flatten(),
                     started_at: r.get(5)?,
                     listened_ms: r.get::<_, i64>(6)? as u64,
                     source,
@@ -1686,7 +2172,7 @@ impl Storage {
     pub fn list_sync_play_records(&self) -> Vec<crate::stats::SyncPlayRecord> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms, source, genre
+            "SELECT track_id, title, artist, artwork_url, started_at, listened_ms, source, genre, origin
              FROM play_history ORDER BY started_at DESC",
         ) {
             Ok(s) => s,
@@ -1705,6 +2191,7 @@ impl Storage {
                 artist: r.get(2)?,
                 artwork_url: r.get(3)?,
                 genre: r.get(7).ok().flatten(),
+                origin: r.get(8).ok().flatten(),
                 started_at: r.get(4)?,
                 listened_ms: r.get::<_, i64>(5)? as u64,
                 source,
@@ -1776,7 +2263,9 @@ impl Storage {
         let raw = self.get_lyrics_cache(track_id)?;
         let mut parsed: crate::lyrics::TrackLyrics = serde_json::from_str(&raw).ok()?;
         let off_ms = self.get_lyrics_offset_ms(track_id);
-        parsed.offset_secs = off_ms as f64 / 1000.0;
+        if off_ms != 0 {
+            parsed.offset_secs = off_ms as f64 / 1000.0;
+        }
         Some(parsed)
     }
 
@@ -2364,9 +2853,11 @@ mod tests {
         assert_eq!(bl.hidden_channels.len(), 1);
         assert_eq!(bl.blocked_tags, vec!["8d".to_string(), "sped up".to_string()]);
 
-        let mut tr = Track::default();
-        tr.id = 1;
-        tr.title = "Track (18d edition)".into();
+        let mut tr = Track {
+            id: 1,
+            title: "Track (18d edition)".into(),
+            ..Default::default()
+        };
         tr.user.id = 99;
         assert!(!bl.is_track_blocked(&tr), "short tag '8d' must not match '18d'");
 
@@ -2386,6 +2877,72 @@ mod tests {
         let bl2 = storage.load_blocklist();
         assert!(bl2.hidden_channels.is_empty());
         assert_eq!(bl2.blocked_tags, vec!["sped up".to_string()]);
+        assert!(!bl2.whole_word_only);
+        assert!(bl2.allowed_tracks.is_empty());
+
+        // Whole-word mode prevents substring matches on longer custom tags (>= 4 chars).
+        storage.set_blocked_tag("love", true).unwrap();
+        let mut tr_word = Track {
+            id: 2,
+            title: "Beloved Song".into(),
+            ..Default::default()
+        };
+        tr_word.user.id = 100;
+        assert!(
+            storage.load_blocklist().is_track_blocked(&tr_word),
+            "substring mode should block 'Beloved' by 'love'"
+        );
+
+        storage.set_blocklist_whole_word(true).unwrap();
+        let bl3 = storage.load_blocklist();
+        assert!(bl3.whole_word_only);
+        assert!(
+            !bl3.is_track_blocked(&tr_word),
+            "whole-word mode must not block 'Beloved' by 'love'"
+        );
+
+        let mut tr_exact = Track {
+            id: 3,
+            title: "My Love (demo)".into(),
+            ..Default::default()
+        };
+        tr_exact.user.id = 101;
+        assert!(bl3.is_track_blocked(&tr_exact));
+
+        // Multi-word phrase respects boundaries in whole-word mode too.
+        let mut tr_phrase_partial = Track {
+            id: 4,
+            title: "Rasped Up Beats".into(),
+            ..Default::default()
+        };
+        tr_phrase_partial.user.id = 102;
+        assert!(!bl3.is_track_blocked(&tr_phrase_partial));
+        let mut tr_phrase_exact = Track {
+            id: 5,
+            title: "Night (Sped Up)".into(),
+            ..Default::default()
+        };
+        tr_phrase_exact.user.id = 103;
+        assert!(bl3.is_track_blocked(&tr_phrase_exact));
+
+        // Per-track whitelist overrides both blocked tags and hidden channels.
+        storage.hide_channel(101, "Spammer").unwrap();
+        storage.allow_track_in_filter(3, "Artist - My Love (demo)").unwrap();
+        let bl4 = storage.load_blocklist();
+        assert_eq!(bl4.allowed_tracks.len(), 1);
+        assert_eq!(bl4.allowed_tracks[0].track_id, 3);
+        assert!(!bl4.is_track_blocked(&tr_exact));
+
+        storage.remove_allowed_track(3).unwrap();
+        let bl5 = storage.load_blocklist();
+        assert!(bl5.allowed_tracks.is_empty());
+        assert!(bl5.is_track_blocked(&tr_exact));
+
+        // Legacy JSON payload without new fields deserializes cleanly.
+        let legacy: ContentBlocklist =
+            serde_json::from_str(r#"{"hidden_channels":[],"blocked_tags":["remix"]}"#).unwrap();
+        assert!(!legacy.whole_word_only);
+        assert!(legacy.allowed_tracks.is_empty());
 
         drop(storage);
         let _ = std::fs::remove_dir_all(paths.root);
@@ -2396,9 +2953,11 @@ mod tests {
         let paths = test_paths("play-outbox");
         let storage = Storage::open_at(paths.clone()).unwrap();
 
-        let mut tr = Track::default();
-        tr.id = 777;
-        tr.title = "Sync Me".into();
+        let mut tr = Track {
+            id: 777,
+            title: "Sync Me".into(),
+            ..Default::default()
+        };
         tr.user.username = "Artist".into();
         storage.record_play(&tr, 45_000).unwrap();
 
@@ -2413,6 +2972,76 @@ mod tests {
         assert!(storage.list_unsynced_play_records(50).is_empty());
         // History stays available locally for offline stats/UI even after syncing.
         assert_eq!(storage.list_play_history().len(), 1);
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn track_growth_snapshots_keep_baseline_fill_zeros_and_roll_forward() {
+        let paths = test_paths("growth-snapshots");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+        let t0 = 1_800_000_000i64;
+
+        // Initial insert (track 1 has missing followers = 0).
+        storage
+            .record_track_growth_snapshots_batch(
+                &[TrackGrowthSnapshot {
+                    track_id: 1,
+                    user_id: 10,
+                    plays: 1_000,
+                    followers: 0,
+                    likes: 50,
+                    captured_at: t0,
+                }],
+                t0,
+            )
+            .unwrap();
+
+        // 2 days later: fill missing followers = 800, do NOT overwrite plays/likes or captured_at!
+        storage
+            .record_track_growth_snapshots_batch(
+                &[TrackGrowthSnapshot {
+                    track_id: 1,
+                    user_id: 10,
+                    plays: 2_500,
+                    followers: 800,
+                    likes: 120,
+                    captured_at: t0 + 2 * 86_400,
+                }],
+                t0 + 2 * 86_400,
+            )
+            .unwrap();
+
+        let mid = storage.get_track_growth_snapshots_batch(&[1]);
+        let s_mid = mid.get(&1).expect("snapshot stored");
+        assert_eq!(s_mid.plays, 1_000, "baseline plays must be preserved < 14d");
+        assert_eq!(s_mid.likes, 50, "baseline likes must be preserved < 14d");
+        assert_eq!(s_mid.followers, 800, "missing 0 followers should backfill");
+        assert_eq!(s_mid.captured_at, t0, "captured_at must stay anchored < 14d");
+
+        // 15 days later: roll baseline forward to latest numbers.
+        let t_roll = t0 + 15 * 86_400;
+        storage
+            .record_track_growth_snapshots_batch(
+                &[TrackGrowthSnapshot {
+                    track_id: 1,
+                    user_id: 10,
+                    plays: 9_000,
+                    followers: 1_300,
+                    likes: 520,
+                    captured_at: t_roll,
+                }],
+                t_roll,
+            )
+            .unwrap();
+
+        let rolled = storage.get_track_growth_snapshots_batch(&[1]);
+        let s_roll = rolled.get(&1).expect("snapshot rolled");
+        assert_eq!(s_roll.plays, 9_000);
+        assert_eq!(s_roll.followers, 1_300);
+        assert_eq!(s_roll.likes, 520);
+        assert_eq!(s_roll.captured_at, t_roll);
 
         drop(storage);
         let _ = std::fs::remove_dir_all(paths.root);

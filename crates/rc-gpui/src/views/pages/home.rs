@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rc_audio::PlaybackSnapshot;
 use rc_core::{Track, WaveCharacter, WaveLanguage, WaveMood};
 use rc_ui_core::i18n::loc;
-use rc_ui_core::theme::CoverColorClass;
+use rc_ui_core::theme::{CoverColorClass, CoverPalette};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -258,16 +258,66 @@ fn cover_lava_palette(accent: [u8; 3]) -> LavaPalette {
 ///   `CoverColorClass` (chromatic cover hue, pearl-silver for white/light mono, smoky-silver for
 ///   dark B&W) — NEVER falling back to `WaveMood::Aggressive` orange!
 /// - Falls back to `WaveMood` + `WaveCharacter` ONLY when no track/cover is loaded (`None`).
+///
+/// Builds a multi-hue lava-lamp palette from a 3-color `CoverPalette` when the cover carries
+/// distinct hues (e.g. gold + crimson + emerald), or smoothly falls back to `cover_lava_palette`.
+fn cover_lava_palette_multi(accent: [u8; 3], cover_palette: Option<CoverPalette>) -> LavaPalette {
+    let Some(cp) = cover_palette.filter(|p| !p.is_neutral()) else {
+        return cover_lava_palette(accent);
+    };
+    let (h1, s1, _) = rgb_to_hsl([cp.primary[0] as f32, cp.primary[1] as f32, cp.primary[2] as f32]);
+    let (h2, s2, _) = rgb_to_hsl([cp.secondary[0] as f32, cp.secondary[1] as f32, cp.secondary[2] as f32]);
+    let (h3, s3, _) = rgb_to_hsl([cp.tertiary[0] as f32, cp.tertiary[1] as f32, cp.tertiary[2] as f32]);
+    let hue_dist = |a: f32, b: f32| {
+        let d = (a - b).abs();
+        d.min(1.0 - d)
+    };
+    // Only engage multi-color lava mapping when secondary/tertiary are genuinely distinct hues.
+    if hue_dist(h1, h2) < 0.08 && hue_dist(h1, h3) < 0.08 {
+        return cover_lava_palette(accent);
+    }
+    let liq_top_s = (0.08 + s2 * 0.48).clamp(0.14, 0.48);
+    let liq_bot_s = (0.10 + s2 * 0.54).clamp(0.16, 0.54);
+    let wax_cool_s = (0.14 + s3 * 0.66).clamp(0.20, 0.64);
+    let wax_hot_s = (0.16 + s1 * 0.68).clamp(0.22, 0.66);
+    let bulb_s = (0.12 + (s1 + s3) * 0.30).clamp(0.18, 0.60);
+    let bulb_h = {
+        let mut dh = h3 - h1;
+        if dh > 0.5 {
+            dh -= 1.0;
+        } else if dh < -0.5 {
+            dh += 1.0;
+        }
+        (h1 + dh * 0.32).rem_euclid(1.0)
+    };
+    LavaPalette {
+        liquid_top: hsl_to_rgb255(h2, liq_top_s, 0.085),
+        liquid_bot: hsl_to_rgb255(h2, liq_bot_s, 0.145),
+        wax_cool: hsl_to_rgb255(h3, wax_cool_s, 0.30),
+        wax_hot: hsl_to_rgb255(h1, wax_hot_s, 0.41),
+        bulb_glow: hsl_to_rgb255(bulb_h, bulb_s, 0.50),
+    }
+}
+
 pub(crate) fn wave_lava_palette(
     mood: WaveMood,
     character: WaveCharacter,
     cover_class: Option<CoverColorClass>,
 ) -> LavaPalette {
+    wave_lava_palette_with_palette(mood, character, cover_class, None)
+}
+
+pub(crate) fn wave_lava_palette_with_palette(
+    mood: WaveMood,
+    character: WaveCharacter,
+    cover_class: Option<CoverColorClass>,
+    cover_palette: Option<CoverPalette>,
+) -> LavaPalette {
     if let Some(cls) = cover_class {
         return match cls {
             CoverColorClass::MonochromeLight => monochrome_light_lava_palette(),
             CoverColorClass::MonochromeDark => monochrome_dark_lava_palette(),
-            CoverColorClass::Chromatic(rgb) => cover_lava_palette(rgb),
+            CoverColorClass::Chromatic(rgb) => cover_lava_palette_multi(rgb, cover_palette),
         };
     }
 
@@ -330,6 +380,11 @@ pub(crate) fn wave_lava_palette(
             pal.liquid_top = lerp_rgb3(pal.liquid_top, [14.0, 30.0, 62.0], 0.16);
             pal.wax_hot = lerp_rgb3(pal.wax_hot, [72.0, 192.0, 220.0], 0.12);
         }
+        WaveCharacter::Freshmen => {
+            pal.liquid_top = lerp_rgb3(pal.liquid_top, [14.0, 42.0, 38.0], 0.16);
+            pal.wax_hot = lerp_rgb3(pal.wax_hot, [112.0, 232.0, 152.0], 0.14);
+            pal.bulb_glow = lerp_rgb3(pal.bulb_glow, [186.0, 255.0, 168.0], 0.12);
+        }
     }
 
     pal
@@ -363,10 +418,11 @@ pub(crate) fn step_lava_palette(
     mood: WaveMood,
     character: WaveCharacter,
     cover_class: Option<CoverColorClass>,
+    cover_palette: Option<CoverPalette>,
     animate_palette: bool,
     snap_instant: bool,
 ) -> LavaPalette {
-    let target = wave_lava_palette(mood, character, cover_class);
+    let target = wave_lava_palette_with_palette(mood, character, cover_class, cover_palette);
     let mut st = lava_palette_store().lock();
     if !st.initialized || snap_instant {
         st.cur = target;
@@ -386,7 +442,7 @@ pub fn render_home(
     pal: &GpuiPalette,
     cx: &mut Context<NimbusGpuiApp>,
 ) -> AnyElement {
-    let wf = app.wave_filter.clone();
+    let wf = app.wave_filter;
     // High-contrast light-on-dark hero typography & adaptive-tinted controls in BOTH Dark and Light themes.
     let hero_title_fg = rgba_u8(255, 255, 255, 255);
     let hero_sub_fg = rgba_u8(242, 242, 242, 224);
@@ -488,8 +544,8 @@ pub fn render_home(
     } else {
         format!(
             "{} · {} · {}",
-            wf.character.label_ru(),
-            wf.mood.label_ru(),
+            loc(wf.character.label_en(), wf.character.label_ru()),
+            loc(wf.mood.label_en(), wf.mood.label_ru()),
             lang_lbl
         )
     };
@@ -1207,8 +1263,7 @@ pub fn render_home(
         let mut grid = div().w_full().py(px(4.0)).flex().flex_col().gap(px(12.0));
         for (start, end) in row_slices {
             let mut row = div().w_full().flex().gap(px(14.0));
-            for u_idx in start..end {
-                let trk = &upcoming[u_idx];
+            for (u_idx, trk) in upcoming.iter().enumerate().take(end).skip(start) {
                 let target_idx = snap.queue_index + 1 + u_idx;
                 let target_tid = trk.id;
                 let tr_ctx = trk.clone();
@@ -1741,7 +1796,7 @@ pub fn render_home(
                     }
                     let owner = pl.user.display_name().to_string();
                     let cnt = pl.track_count.max(pl.tracks.len() as u64);
-                    let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
+                    let sub = if cnt > 0 { format!("{owner} · {cnt} {}", loc("tr.", "тр.")) } else { owner };
                     tiles.push(borderless_playlist_tile_arc(
                         app,
                         "mix_tile",
@@ -1867,7 +1922,7 @@ pub fn render_home(
                 }
                 let owner = pl.user.display_name().to_string();
                 let cnt = pl.track_count.max(pl.tracks.len() as u64);
-                let sub = if cnt > 0 { format!("{owner} · {cnt} тр.") } else { owner };
+                let sub = if cnt > 0 { format!("{owner} · {cnt} {}", loc("tr.", "тр.")) } else { owner };
                 tiles.push(borderless_playlist_tile_arc(
                     app,
                     "home_pl",
@@ -2032,6 +2087,20 @@ mod tests {
             ] {
                 for ch in rgb {
                     assert!((0.0..=1.0).contains(&ch), "channel out of [0,1] for {mood:?}: {ch}");
+                }
+            }
+        }
+        for ch in WaveCharacter::ALL {
+            let p = wave_lava_palette(WaveMood::Any, ch, None);
+            for rgb in [
+                p.liquid_top_norm(),
+                p.liquid_bot_norm(),
+                p.wax_hot_norm(),
+                p.wax_cool_norm(),
+                p.bulb_glow_norm(),
+            ] {
+                for v in rgb {
+                    assert!((0.0..=1.0).contains(&v), "channel out of [0,1] for {ch:?}: {v}");
                 }
             }
         }

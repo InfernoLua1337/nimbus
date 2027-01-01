@@ -223,7 +223,11 @@ pub fn render_track_detail(
                                         .child(
                                             action_pill(
                                                 "td_like",
-                                                if liked { "♥ Лайкнуто" } else { "♡ Лайк" },
+                                                if liked {
+                                                    loc("♥ Liked", "♥ Лайкнуто")
+                                                } else {
+                                                    loc("♡ Like", "♡ Лайк")
+                                                },
                                                 if liked { pal.accent_soft } else { pal.glass },
                                                 if liked { pal.heart_red } else { pal.text_primary },
                                                 pal,
@@ -236,7 +240,11 @@ pub fn render_track_detail(
                                         .child(
                                             action_pill(
                                                 "td_rep",
-                                                if reposted { "↻ Репостнуто" } else { "↻ Репост" },
+                                                if reposted {
+                                                    loc("↻ Reposted", "↻ Репостнуто")
+                                                } else {
+                                                    loc("↻ Repost", "↻ Репост")
+                                                },
                                                 if reposted { pal.accent_soft } else { pal.glass },
                                                 pal.text_primary,
                                                 pal,
@@ -247,17 +255,17 @@ pub fn render_track_detail(
                                             })),
                                         )
                                         .child(
-                                            action_pill("td_pl", "+ Плейлист", pal.glass, pal.text_primary, pal)
+                                            action_pill("td_pl", loc("+ Playlist", "+ Плейлист"), pal.glass, pal.text_primary, pal)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.hub.add_to_playlist_track = Some(tr_pl.clone());
                                                     cx.notify();
                                                 })),
                                         )
                                         .child(
-                                            action_pill("td_dl", "⬇ Оффлайн", pal.glass, pal.text_primary, pal)
+                                            action_pill("td_dl", loc("⬇ Offline", "⬇ Оффлайн"), pal.glass, pal.text_primary, pal)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.audio.download_offline(tr_dl.clone(), None, |_| {});
-                                                    this.hub.push_toast("Скачивание в оффлайн запущено");
+                                                    this.hub.push_toast(loc("Offline download started", "Скачивание в оффлайн запущено"));
                                                     cx.notify();
                                                 })),
                                         ),
@@ -273,7 +281,7 @@ pub fn render_track_detail(
                 .text_base()
                 .font_weight(FontWeight::BOLD)
                 .text_color(pal.text_primary)
-                .child(format!("Комментарии ({})", comments.len())),
+                .child(format!("{} ({})", loc("Comments", "Комментарии"), comments.len())),
         )
         .child(
             div()
@@ -451,7 +459,7 @@ pub fn render_artist(
             .px(px(28.0))
             .text_sm()
             .text_color(pal.text_secondary)
-            .child("Загрузка профиля…")
+            .child(loc("Loading profile…", "Загрузка профиля…"))
             .into_any_element();
     }
     let Some(artist) = app.hub.current_artist.clone() else {
@@ -460,7 +468,7 @@ pub fn render_artist(
             .px(px(28.0))
             .text_sm()
             .text_color(pal.text_secondary)
-            .child("Профиль не выбран")
+            .child(loc("No profile selected", "Профиль не выбран"))
             .into_any_element();
     };
     let is_me = matches!(
@@ -543,7 +551,7 @@ pub fn render_artist(
                 .content_start()
                 .gap(px(16.0));
             for (i, pl) in pls.into_iter().enumerate() {
-                let sub = format!("{} тр.", pl.track_count);
+                let sub = format!("{} {}", pl.track_count, loc("tracks", "тр."));
                 grid = grid.child(borderless_playlist_tile(
                     app,
                     "prof_pl",
@@ -612,7 +620,10 @@ pub fn render_artist(
                 div()
                     .text_sm()
                     .text_color(pal.text_secondary)
-                    .child("Подписки появятся после загрузки раздела «Друзья»")
+                    .child(loc(
+                        "Following will appear after loading the Friends section",
+                        "Подписки появятся после загрузки раздела «Друзья»",
+                    ))
                     .into_any_element()
             } else {
         let mut row = div()
@@ -1201,7 +1212,7 @@ pub fn render_artist(
         if !top_pls.is_empty() {
             let mut pl_row = div().w_full().flex().flex_wrap().gap(px(14.0));
             for (pi, pl) in top_pls.iter().enumerate() {
-                let sub = format!("{} тр.", pl.track_count);
+                let sub = format!("{} {}", pl.track_count, loc("tracks", "тр."));
                 pl_row = pl_row.child(borderless_playlist_tile(
                     app,
                     "prof_ov_pl",
@@ -2099,6 +2110,932 @@ pub fn render_playlist_detail(
                 .child(loc("Time", "Время")),
         );
 
+    // Also ensure recommendations kick off if the playlist was already open (e.g. after back navigation).
+    if !is_album
+        && is_mine
+        && app.hub.playlist_recs_for_id != Some(pl_id)
+        && !app.hub.playlist_recs_loading
+    {
+        app.hub.request_playlist_recommendations(false);
+    }
+
+    let _ = ambient_wash;
+
+    if !is_album && is_mine {
+        // Unified scrollable layout: hero + editorial track list + vibe-matched recommendations
+        // seamlessly flowing in one scroll container (no empty void on short playlists, no nested scrollbars).
+        let scroll_id = "pld_scroll";
+        let scroll_h = app.smooth_scroll.handle(scroll_id);
+        let scroll_y = (-app.smooth_scroll.current_y(scroll_id)).max(0.0);
+        let est_view_h = app.viewport_size[1].max(720.0);
+        let cur_id = snap.current_track.as_ref().map(|t| t.id);
+        let is_active = snap.state.is_active();
+        let active_accent = readable_accent(pal);
+        let transp = rgba_u8(0, 0, 0, 0);
+        let active_row_bg = rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 24 } else { 32 });
+        let active_row_rim = rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 86 } else { 98 });
+        let ed_hov_bg = if pal.is_light {
+            rgba_u8(255, 255, 255, 92)
+        } else {
+            rgba_u8(255, 255, 255, 28)
+        };
+        let ed_active_hov_bg = rgba_u8(acc[0], acc[1], acc[2], if pal.is_light { 42 } else { 54 });
+        let row_h: f32 = 60.0;
+        let track_count = tracks_arc.len();
+        let hero_est_h = if is_compact { 224.0 } else { 286.0 };
+        let use_windowing = track_count > 60;
+        let (first_idx, last_idx, top_pad, bot_pad) = if use_windowing {
+            const OVERSCAN: usize = 8;
+            let list_scroll_y = (scroll_y - hero_est_h).max(0.0);
+            let first = ((list_scroll_y / row_h).floor() as usize)
+                .saturating_sub(OVERSCAN)
+                .min(track_count);
+            let last = (((list_scroll_y + est_view_h) / row_h).ceil() as usize + OVERSCAN)
+                .min(track_count);
+            (
+                first,
+                last,
+                first as f32 * row_h,
+                track_count.saturating_sub(last) as f32 * row_h,
+            )
+        } else {
+            (0, track_count, 0.0, 0.0)
+        };
+
+        let mut track_rows_col = div().w_full().flex_shrink_0().flex().flex_col();
+        if track_count == 0 {
+            track_rows_col = track_rows_col.child(
+                div()
+                    .w_full()
+                    .py(px(34.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(pal.text_secondary)
+                    .child(if q_norm.is_empty() {
+                        loc(
+                            "This playlist is empty — add tracks from recommendations below",
+                            "Плейлист пока пуст — добавь треки из рекомендаций ниже",
+                        )
+                    } else {
+                        loc("No matching tracks", "Ничего не найдено")
+                    }),
+            );
+        } else {
+            if top_pad > 0.0 {
+                track_rows_col = track_rows_col.child(div().w_full().h(px(top_pad)));
+            }
+            let art_hkey_base = crate::views::hover_key("pld_tr", 777_777);
+            for idx in first_idx..last_idx {
+                let tr = &tracks_arc[idx];
+                let this_playing = cur_id == Some(tr.id);
+                let unavailable = snap.is_track_unavailable(tr.id);
+                let liked = app.hub.liked_ids.contains(&tr.id);
+                let art = app
+                    .images
+                    .get_or_load(tr.small_artwork_url().as_deref().unwrap_or(""));
+                let q_play = Arc::clone(&tracks_arc);
+                let q_next = Arc::clone(&tracks_arc);
+                let tr_like = tr.clone();
+                let tr_pl = tr.clone();
+                let tr_ctx = tr.clone();
+                let artist_id = tr.user.id;
+                let row_hkey = crate::views::hover_key("pld_tr", idx);
+                let ht = crate::views::hover_progress(row_hkey, 130.0, anim_on);
+                let row_bg = if this_playing {
+                    crate::views::lerp_rgba(active_row_bg, ed_active_hov_bg, ht)
+                } else {
+                    crate::views::lerp_rgba(transp, ed_hov_bg, ht)
+                };
+                let action_op = if !this_playing { ht } else { 1.0 };
+                let like_op = if liked { 1.0 } else { action_op };
+                let like_tag = format!("pld_tr_lk_{idx}");
+                let q_tag = format!("pld_tr_q_{idx}");
+                let pl_tag = format!("pld_tr_pl_{idx}");
+
+                let index_cell: AnyElement = if this_playing && is_active {
+                    icon_svg("icons/wave.svg")
+                        .size(px(15.0))
+                        .text_color(active_accent)
+                        .into_any_element()
+                } else if this_playing || ht > 0.55 {
+                    icon_svg("icons/play.svg")
+                        .size(px(12.5))
+                        .text_color(if this_playing {
+                            active_accent
+                        } else {
+                            pal.text_primary
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_muted)
+                        .child(format!("{}", idx + 1))
+                        .into_any_element()
+                };
+
+                let artist_hkey =
+                    art_hkey_base.wrapping_add((idx as u64).wrapping_mul(0x9e3779b97f4a7c15));
+                let title_for_ctx = pl.title.clone();
+                let mut row = div()
+                    .id(("pld_tr", idx * 7))
+                    .h(px(row_h - 4.0))
+                    .mb(px(4.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(crate::views::lerp_rgba(
+                        transp,
+                        if this_playing {
+                            active_row_rim
+                        } else {
+                            pal.glass_rim
+                        },
+                        if this_playing { 0.85 } else { ht * 0.72 },
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.80))
+                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                        crate::views::set_hover_state(row_hkey, *hovered);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this_playing {
+                            this.player_toggle_play_pause();
+                        } else {
+                            if !this.hub.jam_is_guest() && !title_for_ctx.is_empty() {
+                                this.audio
+                                    .set_discord_context_title(Some(title_for_ctx.clone()));
+                            }
+                            this.player_play_queue((*q_play).clone(), idx);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.open_track_context_menu(tr_ctx.clone(), ev.position);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(index_cell),
+                            )
+                            .child(artwork_box(art, 40.0, 9.0, pal))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .font_weight(if this_playing {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if this_playing {
+                                                        active_accent
+                                                    } else {
+                                                        pal.text_primary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .child(tr.title.clone()),
+                                            )
+                                            .children(if unavailable {
+                                                Some(crate::views::unavailable_badge(pal))
+                                            } else {
+                                                None
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(artist_name_link(
+                                                ("pld_tr", idx * 7 + 6),
+                                                artist_hkey,
+                                                tr.user.display_name().to_string(),
+                                                artist_id,
+                                                12.0,
+                                                FontWeight::NORMAL,
+                                                pal.text_secondary,
+                                                pal.text_primary,
+                                                pal,
+                                                anim_on,
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div().opacity(like_op).child(
+                                    crate::views::icon_btn_smooth(
+                                        ("pld_tr", idx * 7 + 1),
+                                        &like_tag,
+                                        if liked {
+                                            "icons/heart_filled.svg"
+                                        } else {
+                                            "icons/heart.svg"
+                                        },
+                                        28.0,
+                                        15.0,
+                                        if liked { pal.heart_red } else { pal.text_muted },
+                                        if liked { pal.heart_red } else { pal.text_primary },
+                                        transp,
+                                        pal.surface_hover,
+                                        0.08,
+                                        anim_on,
+                                        cx,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trigger_like(&tr_like);
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                            .child(
+                                div().opacity(action_op).child(
+                                    crate::views::icon_btn_smooth(
+                                        ("pld_tr", idx * 7 + 2),
+                                        &q_tag,
+                                        "icons/queue.svg",
+                                        28.0,
+                                        14.0,
+                                        pal.text_muted,
+                                        pal.text_primary,
+                                        transp,
+                                        pal.surface_hover,
+                                        0.06,
+                                        anim_on,
+                                        cx,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.player_enqueue_next(q_next[idx].clone());
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                            .child(
+                                div().opacity(action_op).child(
+                                    crate::views::icon_btn_smooth(
+                                        ("pld_tr", idx * 7 + 3),
+                                        &pl_tag,
+                                        "icons/plus.svg",
+                                        28.0,
+                                        14.0,
+                                        pal.text_muted,
+                                        pal.text_primary,
+                                        transp,
+                                        pal.surface_hover,
+                                        0.06,
+                                        anim_on,
+                                        cx,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.hub.add_to_playlist_track = Some(tr_pl.clone());
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(44.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(if this_playing {
+                                        active_accent
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .child(format_time_ms(tr.duration_ms())),
+                            ),
+                    );
+                if unavailable {
+                    row = row.opacity(0.48);
+                }
+                track_rows_col = track_rows_col.child(row);
+            }
+            if bot_pad > 0.0 {
+                track_rows_col = track_rows_col.child(div().w_full().h(px(bot_pad)));
+            }
+        }
+
+        // ---- Vibe / Mood / Taste Recommendations Section ----
+        let recs_loading = app.hub.playlist_recs_loading;
+        let recs_err = app.hub.playlist_recs_error.clone();
+        let recs: Vec<Track> = if app.hub.playlist_recs_for_id == Some(pl_id) {
+            app.hub.playlist_recs.clone()
+        } else {
+            Vec::new()
+        };
+        let recs_arc = Arc::new(recs.clone());
+
+        let ref_hkey = crate::views::hover_key_str("pld_recs_refresh");
+        let ref_ht = crate::views::hover_progress(ref_hkey, 130.0, anim_on);
+        let refresh_btn = div()
+            .id("pld_recs_refresh")
+            .h(px(34.0))
+            .px(px(14.0))
+            .rounded(px(999.0))
+            .bg(crate::views::lerp_rgba(
+                if pal.is_legacy {
+                    pal.surface
+                } else {
+                    pal.glass
+                },
+                if pal.is_legacy {
+                    pal.surface_hover
+                } else {
+                    pal.glass_elevated
+                },
+                ref_ht,
+            ))
+            .border_1()
+            .border_color(crate::views::lerp_rgba(pal.border, pal.glass_rim, ref_ht))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .cursor_pointer()
+            .active(|s| s.opacity(0.75))
+            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                crate::views::set_hover_state(ref_hkey, *hovered);
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.hub.playlist_recs_loading {
+                    this.hub.request_playlist_recommendations(true);
+                    cx.notify();
+                }
+            }))
+            .child(
+                icon_svg("icons/refresh.svg")
+                    .size(px(13.0))
+                    .text_color(if recs_loading {
+                        pal.text_muted
+                    } else {
+                        pal.text_primary
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if recs_loading {
+                        pal.text_muted
+                    } else {
+                        pal.text_primary
+                    })
+                    .child(if recs_loading {
+                        loc("Finding…", "Подбираем…")
+                    } else {
+                        loc("Refresh", "Обновить")
+                    }),
+            );
+
+        let mut recs_section = div()
+            .w_full()
+            .flex_shrink_0()
+            .mt(px(34.0))
+            .pt(px(24.0))
+            .border_t_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        icon_svg("icons/sparkle.svg")
+                                            .size(px(17.0))
+                                            .text_color(active_accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(19.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(loc("Recommended", "Рекомендации")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(pal.text_secondary)
+                                    .child(loc(
+                                        "Similar tracks based on taste, vibe, and mood",
+                                        "Похожие треки по вкусу, вайбу и настроению",
+                                    )),
+                            ),
+                    )
+                    .child(refresh_btn),
+            );
+
+        if recs_loading && recs.is_empty() {
+            let skel_bg = if pal.is_light {
+                rgba_u8(0, 0, 0, 14)
+            } else {
+                rgba_u8(255, 255, 255, 14)
+            };
+            let mut skels = div().w_full().flex().flex_col().gap(px(4.0));
+            for i in 0..5usize {
+                let w_title = 150.0 + ((i * 53) % 120) as f32;
+                let w_art = 90.0 + ((i * 37) % 60) as f32;
+                skels = skels.child(
+                    div()
+                        .w_full()
+                        .h(px(56.0))
+                        .px(px(14.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(div().w(px(40.0)).h(px(40.0)).rounded(px(9.0)).bg(skel_bg))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .w(px(w_title))
+                                                .h(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(skel_bg),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(w_art))
+                                                .h(px(10.0))
+                                                .rounded(px(5.0))
+                                                .bg(skel_bg),
+                                        ),
+                                ),
+                        )
+                        .child(div().w(px(92.0)).h(px(30.0)).rounded(px(999.0)).bg(skel_bg)),
+                );
+            }
+            recs_section = recs_section.child(skels);
+        } else if recs.is_empty() {
+            recs_section = recs_section.child(
+                div()
+                    .w_full()
+                    .py(px(28.0))
+                    .px(px(18.0))
+                    .rounded(px(16.0))
+                    .bg(if pal.is_legacy {
+                        pal.surface
+                    } else {
+                        pal.glass
+                    })
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(pal.text_secondary)
+                            .child(if recs_err.is_some() {
+                                loc(
+                                    "Could not load recommendations right now",
+                                    "Не удалось подобрать похожие треки",
+                                )
+                            } else {
+                                loc(
+                                    "No suggestions yet — try refreshing or add a track",
+                                    "Пока нет предложений — попробуй обновить или добавь трек",
+                                )
+                            }),
+                    )
+                    .child(
+                        crate::views::action_pill_smooth(
+                            "pld_recs_retry",
+                            "pld_recs_retry",
+                            loc("Try again", "Попробовать снова"),
+                            pal.surface_hover,
+                            pal.glass_elevated,
+                            pal.text_primary,
+                            pal.text_primary,
+                            pal,
+                            anim_on,
+                            cx,
+                        )
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub.request_playlist_recommendations(true);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        } else {
+            let mut recs_col = div().w_full().flex().flex_col();
+            let rec_art_hkey_base = crate::views::hover_key("pld_rec", 888_888);
+            for (i, rtr) in recs.iter().enumerate() {
+                let this_playing = cur_id == Some(rtr.id);
+                let is_adding = app.hub.playlist_recs_adding.contains(&(pl_id, rtr.id));
+                let r_art = app
+                    .images
+                    .get_or_load(rtr.small_artwork_url().as_deref().unwrap_or(""));
+                let r_hkey = crate::views::hover_key("pld_rec", i);
+                let r_ht = crate::views::hover_progress(r_hkey, 130.0, anim_on);
+                let row_bg = if this_playing {
+                    crate::views::lerp_rgba(active_row_bg, ed_active_hov_bg, r_ht)
+                } else {
+                    crate::views::lerp_rgba(transp, ed_hov_bg, r_ht)
+                };
+                let add_hkey = crate::views::hover_key("pld_rec_add", i);
+                let add_ht = crate::views::hover_progress(add_hkey, 130.0, anim_on);
+                let add_bg = crate::views::lerp_rgba(
+                    if pal.is_legacy {
+                        pal.surface
+                    } else {
+                        pal.glass
+                    },
+                    pal.accent_soft,
+                    add_ht,
+                );
+                let add_border = crate::views::lerp_rgba(
+                    pal.border,
+                    rgba_u8(acc[0], acc[1], acc[2], 140),
+                    add_ht,
+                );
+                let add_fg =
+                    crate::views::lerp_rgba(pal.text_primary, active_accent, add_ht);
+
+                let q_play = Arc::clone(&recs_arc);
+                let tr_add = rtr.clone();
+                let tr_ctx = rtr.clone();
+                let dismiss_tid = rtr.id;
+                let artist_id = rtr.user.id;
+                let artist_hkey =
+                    rec_art_hkey_base.wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+                let dis_tag = format!("pld_rec_dis_{i}");
+
+                let mut row = div()
+                    .id(("pld_rec_row", i))
+                    .h(px(58.0))
+                    .mb(px(4.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(crate::views::lerp_rgba(
+                        transp,
+                        if this_playing {
+                            active_row_rim
+                        } else {
+                            pal.glass_rim
+                        },
+                        if this_playing { 0.85 } else { r_ht * 0.72 },
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                        crate::views::set_hover_state(r_hkey, *hovered);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this_playing {
+                            this.player_toggle_play_pause();
+                        } else {
+                            if !this.hub.jam_is_guest() {
+                                this.audio.set_discord_context_title(Some(
+                                    loc("Recommendations", "Рекомендации").to_string(),
+                                ));
+                            }
+                            this.player_play_queue((*q_play).clone(), i);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.open_track_context_menu(tr_ctx.clone(), ev.position);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .child(artwork_box(r_art, 40.0, 9.0, pal))
+                                    .children((this_playing || r_ht > 0.45).then(|| {
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded(px(9.0))
+                                            .bg(rgba_u8(0, 0, 0, 128))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                icon_svg(if this_playing && is_active {
+                                                    "icons/wave.svg"
+                                                } else {
+                                                    "icons/play.svg"
+                                                })
+                                                .size(px(14.0))
+                                                .text_color(rgba_u8(255, 255, 255, 240)),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_sm()
+                                            .font_weight(if this_playing {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if this_playing {
+                                                active_accent
+                                            } else {
+                                                pal.text_primary
+                                            })
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .child(rtr.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(artist_name_link(
+                                                ("pld_rec_art", i),
+                                                artist_hkey,
+                                                rtr.user.display_name().to_string(),
+                                                artist_id,
+                                                12.0,
+                                                FontWeight::NORMAL,
+                                                pal.text_secondary,
+                                                pal.text_primary,
+                                                pal,
+                                                anim_on,
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div().opacity(r_ht).child(
+                                    crate::views::icon_btn_smooth(
+                                        ("pld_rec_dis_btn", i),
+                                        &dis_tag,
+                                        "icons/close.svg",
+                                        26.0,
+                                        12.0,
+                                        pal.text_muted,
+                                        pal.text_primary,
+                                        transp,
+                                        pal.surface_hover,
+                                        0.06,
+                                        anim_on,
+                                        cx,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.hub
+                                            .dismiss_playlist_recommendation(pl_id, dismiss_tid);
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child(format_time_ms(rtr.duration_ms())),
+                            )
+                            .child(
+                                div()
+                                    .id(("pld_rec_add_btn", i))
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(999.0))
+                                    .bg(add_bg)
+                                    .border_1()
+                                    .border_color(add_border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.75))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                                        crate::views::set_hover_state(add_hkey, *hovered);
+                                        cx.notify();
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !is_adding {
+                                            this.hub.add_recommended_track_to_playlist(
+                                                pl_id,
+                                                tr_add.clone(),
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .children((!is_adding).then(|| {
+                                        icon_svg("icons/plus.svg")
+                                            .size(px(12.0))
+                                            .text_color(add_fg)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_adding {
+                                                pal.text_muted
+                                            } else {
+                                                add_fg
+                                            })
+                                            .child(if is_adding {
+                                                loc("Adding…", "Добавляем…")
+                                            } else {
+                                                loc("Add", "Добавить")
+                                            }),
+                                    ),
+                            ),
+                    );
+                if recs_loading || is_adding {
+                    row = row.opacity(0.58);
+                }
+                recs_col = recs_col.child(row);
+            }
+            recs_section = recs_section.child(recs_col);
+        }
+
+        let scroll_inner = div()
+            .w_full()
+            .min_w_0()
+            .min_h_full()
+            .flex_shrink_0()
+            .overflow_x_hidden()
+            .px(px(pad_x))
+            .pt(px(82.0))
+            .pb(px(128.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                let dy = f32::from(ev.delta.pixel_delta(px(52.0)).y);
+                this.smooth_scroll
+                    .push_scroll_y(scroll_id, dy, ev.delta.precise(), None);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1240.0))
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(hero)
+                    .child(list_header)
+                    .child(track_rows_col)
+                    .child(recs_section),
+            );
+
+        return div()
+            .id(scroll_id)
+            .track_scroll(&scroll_h)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .child(scroll_inner)
+            .into_any_element();
+    }
+
     let list_el = render_virtualized_track_list_styled(
         app,
         "pld_vlist",
@@ -2113,7 +3050,6 @@ pub fn render_playlist_detail(
         cx,
     );
 
-    let _ = ambient_wash;
     div()
         .relative()
         .size_full()
@@ -2165,11 +3101,17 @@ fn reposts_ui() -> &'static parking_lot::Mutex<RepostsUiState> {
 fn format_total_duration(total_ms: u64) -> String {
     let mins = total_ms / 60_000;
     if mins >= 60 {
-        format!("{} ч {} мин", mins / 60, mins % 60)
+        format!(
+            "{} {} {} {}",
+            mins / 60,
+            loc("h", "ч"),
+            mins % 60,
+            loc("min", "мин")
+        )
     } else if mins > 0 {
-        format!("{mins} мин")
+        format!("{mins} {}", loc("min", "мин"))
     } else {
-        format!("{} сек", total_ms / 1_000)
+        format!("{} {}", total_ms / 1_000, loc("sec", "сек"))
     }
 }
 

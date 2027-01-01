@@ -222,9 +222,9 @@ pub fn render_feed(
         let tr_ctx = tr.clone();
         let artist_id = tr.user.id;
         let actor_lbl = if is_repost {
-            format!("{actor_name} сделал репост")
+            format!("{actor_name} {}", loc("reposted", "сделал репост"))
         } else {
-            format!("{actor_name} выложил трек")
+            format!("{actor_name} {}", loc("posted a track", "выложил трек"))
         };
 
         let wave_el = interactive_waveform(

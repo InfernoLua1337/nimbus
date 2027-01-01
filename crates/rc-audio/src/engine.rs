@@ -147,6 +147,26 @@ impl PlaybackStage {
             Self::Error => "Ошибка воспроизведения",
         }
     }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::WaitingNetwork => "Waiting for network / SoundCloud stream",
+            Self::DecodingAudio => "Decoding audio",
+            Self::WaitingAudioDevice => "Waiting for Windows audio device",
+            Self::Playing => "Playing",
+            Self::Paused => "Paused",
+            Self::Error => "Playback error",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        if rc_net::is_russian() {
+            self.label_ru()
+        } else {
+            self.label_en()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -223,7 +243,12 @@ struct PersistedSession {
 #[allow(clippy::large_enum_variant)]
 enum PlaybackWrite {
     Session(PersistedSession),
-    Play(Track, u64),
+    PlayCheckpoint {
+        started_at: i64,
+        track: Track,
+        listened_ms: u64,
+        origin: Option<String>,
+    },
     Flush(mpsc::Sender<()>),
 }
 
@@ -451,6 +476,9 @@ struct SharedBuffers {
 /// Переписанный потокобезопасный аудиодвижок Nimbus:
 /// lock-free real-time путь, кубический ресемплинг Catmull-Rom, чанковый буфер, предзагрузка (gapless),
 /// горячее переключение устройств вывода и сохранение сессии (без кроссфейда).
+type RecapPrebufferMap = std::collections::HashMap<u64, (Arc<TrackAudioBuffer>, Arc<AtomicBool>)>;
+type LoudnessCache = (std::collections::HashMap<u64, Option<f32>>, std::collections::VecDeque<u64>);
+
 pub struct AudioEngine {
     rt: Handle,
     api: Arc<SoundCloudApi>,
@@ -462,7 +490,7 @@ pub struct AudioEngine {
     prebuffer: Mutex<Option<Prebuffer>>,
     prebuffer_in_flight: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     prebuffer_failed: Mutex<Option<u64>>,
-    recap_prebuffers: Mutex<std::collections::HashMap<u64, (Arc<TrackAudioBuffer>, Arc<AtomicBool>)>>,
+    recap_prebuffers: Mutex<RecapPrebufferMap>,
     recap_in_flight: Mutex<std::collections::HashSet<u64>>,
     recap_failed: Mutex<std::collections::HashSet<u64>>,
     recap_generation: AtomicU64,
@@ -476,7 +504,7 @@ pub struct AudioEngine {
     ui_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     _audio_thread_alive: Arc<AtomicBool>,
     storage_writes: mpsc::Sender<PlaybackWrite>,
-    loudness_cache: RwLock<std::collections::HashMap<u64, Option<f32>>>,
+    loudness_cache: RwLock<LoudnessCache>,
     device_watch_rx: tokio::sync::watch::Receiver<AudioDeviceStatus>,
     jam_guest_locked: AtomicBool,
     pending_jam_wave_sync: Mutex<Option<(Track, Vec<Track>)>>,
@@ -520,6 +548,9 @@ struct EngineMeta {
     healthy_playback_ms: f64,
     last_session_save: Instant,
     tracked_track: Option<Track>,
+    tracked_started_at: i64,
+    tracked_origin: Option<String>,
+    tracked_flushed_ms: f64,
     volume_changed_at: Option<Instant>,
     tracked_listened_ms: f64,
     tracked_recorded: bool,
@@ -664,9 +695,17 @@ impl AudioEngine {
                     PlaybackWrite::Session(session) => {
                         storage.set_json("playback_session_v1", &session)
                     }
-                    PlaybackWrite::Play(track, listened_ms) => {
-                        storage.record_play(&track, listened_ms)
-                    }
+                    PlaybackWrite::PlayCheckpoint {
+                        started_at,
+                        track,
+                        listened_ms,
+                        origin,
+                    } => storage.record_play_checkpoint(
+                        &track,
+                        started_at,
+                        listened_ms,
+                        origin.as_deref(),
+                    ),
                     PlaybackWrite::Flush(done) => {
                         let _ = done.send(());
                         continue;
@@ -712,6 +751,9 @@ impl AudioEngine {
                 healthy_playback_ms: 0.0,
                 last_session_save: Instant::now(),
                 tracked_track: None,
+                tracked_started_at: 0,
+                tracked_origin: None,
+                tracked_flushed_ms: 0.0,
                 volume_changed_at: None,
                 tracked_listened_ms: 0.0,
                 tracked_recorded: false,
@@ -735,7 +777,7 @@ impl AudioEngine {
             events_lock: Mutex::new(()),
             ui_waker: Mutex::new(None),
             _audio_thread_alive: alive.clone(),
-            loudness_cache: RwLock::new(std::collections::HashMap::new()),
+            loudness_cache: RwLock::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
             device_watch_rx,
             jam_guest_locked: AtomicBool::new(false),
             pending_jam_wave_sync: Mutex::new(None),
@@ -795,6 +837,31 @@ impl AudioEngine {
         self.shared.lock().desired_device = clean.clone();
         self.atomics.device_dirty.store(true, Ordering::Release);
         let _ = self.api.storage().set_json("audio_output_device", &clean);
+    }
+
+    fn loudness_cache_put(
+        cache: &mut (std::collections::HashMap<u64, Option<f32>>, std::collections::VecDeque<u64>),
+        track_id: u64,
+        lufs: Option<f32>,
+    ) {
+        const MAX_LOUDNESS_CACHE: usize = 1024;
+        if let std::collections::hash_map::Entry::Occupied(mut e) = cache.0.entry(track_id) {
+            e.insert(lufs);
+            if let Some(pos) = cache.1.iter().position(|&id| id == track_id) {
+                cache.1.remove(pos);
+            }
+            cache.1.push_back(track_id);
+            return;
+        }
+        while cache.0.len() >= MAX_LOUDNESS_CACHE {
+            if let Some(oldest) = cache.1.pop_front() {
+                cache.0.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        cache.0.insert(track_id, lufs);
+        cache.1.push_back(track_id);
     }
 
     pub fn set_auto_radio(&self, enabled: bool) {
@@ -903,13 +970,13 @@ impl AudioEngine {
             .lock()
             .buffer
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Сначала включите трек"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", rc_net::loc("Play a track first", "Сначала включите трек")))?;
         let sr = buf.sample_rate;
         let total = buf.total_frames().max(1);
         let s_frame = ((start_secs.max(0.0) * sr as f64).round() as usize).min(total);
         let e_frame = ((end_secs.max(start_secs + 0.5) * sr as f64).round() as usize).min(total);
         if e_frame <= s_frame {
-            anyhow::bail!("Интервал рингтона пуст");
+            anyhow::bail!("{}", rc_net::loc("Ringtone range is empty", "Интервал рингтона пуст"));
         }
         let pcm = buf.read_stereo_range(s_frame, e_frame)?;
         let wav =
@@ -986,7 +1053,7 @@ impl AudioEngine {
         loop {
             if cancel.load(Ordering::Acquire) {
                 buf.cancelled.store(true, Ordering::Release);
-                anyhow::bail!("Экспорт отменён");
+                anyhow::bail!("{}", rc_net::loc("Export canceled", "Экспорт отменён"));
             }
             if let Some(err) = buf.failure() {
                 buf.cancelled.store(true, Ordering::Release);
@@ -1012,7 +1079,13 @@ impl AudioEngine {
         };
         buf.cancelled.store(true, Ordering::Release);
         if pcm.len() < sr as usize {
-            anyhow::bail!("Не удалось получить аудиофрагмент трека");
+            anyhow::bail!(
+                "{}",
+                rc_net::loc(
+                    "Could not fetch audio snippet for track",
+                    "Не удалось получить аудиофрагмент трека",
+                )
+            );
         }
         Ok((sr, pcm))
     }
@@ -1108,7 +1181,7 @@ impl AudioEngine {
 
     pub fn lyrics_audio_buffer(&self, track_id: u64) -> anyhow::Result<Option<Arc<TrackAudioBuffer>>> {
         if self.current_track().is_none_or(|track| track.id != track_id) {
-            anyhow::bail!("Отменено");
+            anyhow::bail!("{}", rc_net::loc("Canceled", "Отменено"));
         }
         let shared = self.shared.lock();
         let Some(buffer) = shared.buffer.as_ref().filter(|_| shared.buffer_track_id == Some(track_id)) else {
@@ -1265,12 +1338,20 @@ impl AudioEngine {
         if let Some(track) = m.tracked_track.take() {
             let pending = self.atomics.rendered_micros.swap(0, Ordering::AcqRel) / 1000;
             let listened_ms = m.tracked_listened_ms as u64 + pending;
+            let started_at = m.tracked_started_at;
+            let origin = m.tracked_origin.take();
             if listened_ms >= 1_000 {
-                let _ = self
-                    .storage_writes
-                    .send(PlaybackWrite::Play(track, listened_ms));
+                let _ = self.storage_writes.send(PlaybackWrite::PlayCheckpoint {
+                    started_at,
+                    track,
+                    listened_ms,
+                    origin,
+                });
             }
         }
+        m.tracked_started_at = 0;
+        m.tracked_origin = None;
+        m.tracked_flushed_ms = 0.0;
         m.tracked_listened_ms = 0.0;
         m.tracked_recorded = false;
     }
@@ -1554,8 +1635,31 @@ impl AudioEngine {
                 if m.tracked_track.is_none() && is_actively_playing && m.state == PlayState::Playing
                 {
                     m.tracked_track = Some(tr.clone());
+                    m.tracked_started_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    m.tracked_origin = m.queue_state.current_source().map(str::to_string);
+                    m.tracked_flushed_ms = 0.0;
                 }
                 m.tracked_listened_ms += rendered_ms;
+                // Periodically checkpoint active playback every 30s so admin panel and local stats
+                // advance smoothly even during long tracks or continuous mixes.
+                if m.tracked_started_at > 0
+                    && m.tracked_listened_ms - m.tracked_flushed_ms >= 30_000.0
+                    && let Some(active_tr) = m.tracked_track.clone()
+                {
+                    let started_at = m.tracked_started_at;
+                    let listened_ms = m.tracked_listened_ms as u64;
+                    let origin = m.tracked_origin.clone();
+                    m.tracked_flushed_ms = m.tracked_listened_ms;
+                    let _ = self.storage_writes.send(PlaybackWrite::PlayCheckpoint {
+                        started_at,
+                        track: active_tr,
+                        listened_ms,
+                        origin,
+                    });
+                }
                 if !m.tracked_recorded && m.tracked_listened_ms >= 30_000.0 {
                     m.tracked_recorded = true;
                     if let Some(ref lb_tok) = m.listenbrainz_token {
@@ -1680,10 +1784,7 @@ impl AudioEngine {
                     m.last_saved_lufs_track_id = cur_tid;
                     {
                         let mut cache = self.loudness_cache.write();
-                        if cache.len() >= 1024 && !cache.contains_key(&cur_tid) {
-                            cache.clear();
-                        }
-                        cache.insert(cur_tid, Some(lufs));
+                        Self::loudness_cache_put(&mut cache, cur_tid, Some(lufs));
                     }
                     let st = self.api.storage();
                     let net_for_intel = self.api.net();
@@ -2353,13 +2454,19 @@ impl AudioEngine {
                     Ok(tracks) if !tracks.is_empty() => tracks,
                     _ => {
                         m.error = Some(
-                            "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека."
-                                .into(),
+                            rc_net::loc(
+                                "No new tracks for Wave right now. Try changing the mood or starting from another track.",
+                                "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека.",
+                            )
+                            .into(),
                         );
                         if initial {
                             m.personal_wave = false;
                         } else {
                             m.state = PlayState::Paused;
+                            engine.atomics.is_playing.store(false, Ordering::Release);
+                            engine.atomics.buffering.store(false, Ordering::Release);
+                            engine.wake_ui();
                         }
                         return;
                     }
@@ -2380,7 +2487,14 @@ impl AudioEngine {
                     .storage()
                     .set_json("wave_recent_seen", &updated_seen);
                 let user_paused = !initial && m.state == PlayState::Paused;
-                let wave_label = Some("Моя волна".to_string());
+                let wave_label = Some(
+                    if seed.is_some() {
+                        rc_net::loc("Wave · from track", "Моя волна · от трека")
+                    } else {
+                        rc_net::loc("My Wave", "Моя волна")
+                    }
+                    .to_string(),
+                );
                 if initial {
                     m.queue_state
                         .replace_all_linear_with_source(tracks, 0, wave_label);
@@ -2398,8 +2512,10 @@ impl AudioEngine {
                 }
                 m.state = PlayState::Loading;
                 m.error = None;
-                m.consecutive_failures = 0;
-                m.failed_streak_entries.clear();
+                if initial {
+                    m.consecutive_failures = 0;
+                    m.failed_streak_entries.clear();
+                }
                 m.pending_restore_pos_secs = None;
                 let Some(t) = m.queue_state.current_track().cloned() else {
                     return;
@@ -2484,7 +2600,7 @@ impl AudioEngine {
                     m.queue_state.trim_front(trim);
                 }
                 m.queue_state
-                    .extend_end_with_source(tracks, Some("Моя волна".to_string()));
+                    .extend_end_with_source(tracks, Some(rc_net::loc("My Wave", "Моя волна").to_string()));
                 if do_advance && m.state != PlayState::Paused {
                     let empty = std::collections::HashSet::new();
                     if let Some(next_tr) =
@@ -2526,8 +2642,11 @@ impl AudioEngine {
                 engine.wake_ui();
             } else if do_advance && m.state != PlayState::Paused {
                 m.error = Some(
-                    "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека."
-                        .into(),
+                    rc_net::loc(
+                        "No new tracks for Wave right now. Try changing the mood or starting from another track.",
+                        "Для волны сейчас нет новых треков. Попробуй изменить настроение или начать с другого трека.",
+                    )
+                    .into(),
                 );
                 m.state = PlayState::Paused;
                 drop(m);
@@ -2837,7 +2956,7 @@ impl AudioEngine {
             return false;
         }
         m.queue_state
-            .insert_batch_after_current_with_source(fresh, Some("Похожие".to_string()));
+            .insert_batch_after_current_with_source(fresh, Some(rc_net::loc("Similar", "Похожие").to_string()));
         drop(m);
         self.persist_session_now();
         true
@@ -3004,7 +3123,7 @@ impl AudioEngine {
         self.atomics.rendered_micros.store(0, Ordering::Release);
         // Never block the caller/UI thread reading SQLite loudness on track switch:
         // check in-memory cache first, and populate asynchronously from SQLite on miss.
-        let cached_opt = self.loudness_cache.read().get(&track.id).copied();
+        let cached_opt = self.loudness_cache.read().0.get(&track.id).copied();
         if let Some(lufs) = cached_opt {
             self.atomics.set_track_lufs(lufs);
         } else {
@@ -3019,10 +3138,7 @@ impl AudioEngine {
                 if let Some(eng) = eng_lufs.upgrade() {
                     {
                         let mut cache = eng.loudness_cache.write();
-                        if cache.len() >= 1024 {
-                            cache.clear();
-                        }
-                        cache.insert(tid_lufs, lufs);
+                        Self::loudness_cache_put(&mut cache, tid_lufs, lufs);
                     }
                     if eng.load_generation.load(Ordering::Acquire) == expected_gen
                         && eng.current_track().is_some_and(|t| t.id == tid_lufs)
@@ -3170,7 +3286,15 @@ impl AudioEngine {
                 start.await
             } else {
                 tokio::time::timeout(Duration::from_secs(60), start).await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Таймаут запуска трека. Проверь сеть и аудиовыход.")))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            rc_net::loc(
+                                "Track start timed out. Check network and audio output.",
+                                "Таймаут запуска трека. Проверь сеть и аудиовыход.",
+                            )
+                        ))
+                    })
             };
             match result {
                 Ok(buf) => {
@@ -3528,7 +3652,7 @@ impl AudioEngine {
                         } else {
                             let next_idx = m.queue_state.len();
                             m.queue_state
-                                .extend_end_with_source(fresh, Some("Автомикс".to_string()));
+                                .extend_end_with_source(fresh, Some(rc_net::loc("Automix", "Автомикс").to_string()));
                             if user_paused {
                                 m.queue_state.trim_front(150);
                                 None
@@ -3637,23 +3761,40 @@ impl AudioEngine {
             };
             let Some(track) = picked else {
                 if skip_unavailable {
+                    if m.personal_wave
+                        && !m.radio_loading
+                        && m.consecutive_failures < 3
+                        && let Some(seed_id) = m.queue_state.current_track().map(|t| t.id)
+                    {
+                        drop(m);
+                        self.refill_wave(Some(seed_id), false);
+                        return;
+                    }
                     self.atomics.is_playing.store(false, Ordering::Release);
                     self.atomics.buffering.store(false, Ordering::Release);
                     m.state = PlayState::Error;
-                    m.error = Some("Все доступные треки в очереди недоступны.".to_string());
+                    m.error = Some(if m.queue_state.len() <= 1 {
+                        rc_net::loc("Failed to play track.", "Не удалось воспроизвести трек.").to_string()
+                    } else {
+                        rc_net::loc(
+                            "All available tracks in the queue are unavailable.",
+                            "Все доступные треки в очереди недоступны.",
+                        )
+                        .to_string()
+                    });
                     return;
                 }
-                if m.auto_radio && !m.radio_loading {
-                    if let Some(seed_track) = m.queue_state.current_track().cloned() {
-                        if !seed_track.is_local() {
-                            m.radio_loading = true;
-                            let request = m.wave_request;
-                            let expected_gen = self.load_generation.load(Ordering::Acquire);
-                            drop(m);
-                            self.spawn_auto_radio_next(seed_track, request, expected_gen);
-                            return;
-                        }
-                    }
+                if m.auto_radio
+                    && !m.radio_loading
+                    && let Some(seed_track) = m.queue_state.current_track().cloned()
+                    && !seed_track.is_local()
+                {
+                    m.radio_loading = true;
+                    let request = m.wave_request;
+                    let expected_gen = self.load_generation.load(Ordering::Acquire);
+                    drop(m);
+                    self.spawn_auto_radio_next(seed_track, request, expected_gen);
+                    return;
                 }
                 m.state = PlayState::Finished;
                 return;
@@ -3869,6 +4010,34 @@ impl AudioEngine {
 
     pub fn cancel_batch_download(&self) {
         self.download_prog.lock().request_cancel();
+    }
+
+    /// Reads up to 120 s of the currently decoded PCM buffer for `track_id` and estimates
+    /// a signed `TrackLyrics.offset_secs` shift (`+` earlier, `-` later) plus confidence `0.0..=1.0`.
+    pub fn estimate_lyrics_offset(
+        &self,
+        track_id: u64,
+        synced: &[rc_core::LyricLine],
+        max_shift_secs: f64,
+    ) -> Option<(f64, f32)> {
+        if track_id == 0 || synced.len() < 4 {
+            return None;
+        }
+        let buf = {
+            let s = self.shared.lock();
+            if s.buffer_track_id != Some(track_id) {
+                return None;
+            }
+            s.buffer.clone()?
+        };
+        let sr = buf.sample_rate;
+        let max_frames = (sr as usize).saturating_mul(120);
+        let avail = buf.highest_frame().min(max_frames);
+        if avail < (sr as usize).saturating_mul(10) {
+            return None;
+        }
+        let pcm = buf.read_stereo_range_readonly(0, avail).ok()?;
+        rc_core::estimate_lyrics_offset_from_pcm(sr, &pcm, synced, max_shift_secs)
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -4116,7 +4285,7 @@ fn compute_track_audio_profile(
         }
         let mut sq = 0.0f32;
         let mut valid = true;
-        for i in 0..WIN {
+        for (i, slot) in scratch.iter_mut().enumerate().take(WIN) {
             let Some((l, r)) = buffer.read_frame(start + i) else {
                 valid = false;
                 break;
@@ -4127,7 +4296,7 @@ fn compute_track_audio_profile(
             }
             sq += mono * mono;
             let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (WIN as f32)).cos());
-            scratch[i] = Complex::new(mono * hann, 0.0);
+            *slot = Complex::new(mono * hann, 0.0);
         }
         if !valid {
             start += step;
@@ -4200,15 +4369,25 @@ fn is_transient_stream_error(err: &str) -> bool {
         || low.contains("dns")
         || low.contains("прокси")
         || low.contains("proxy")
+        || low.contains("proxy error")
         || low.contains("connection reset")
+        || low.contains("tls/tcp reset")
+        || low.contains("(10054)")
         || low.contains("connection refused")
+        || low.contains("tcp refused")
+        || low.contains("tcp error")
         || low.contains("connection aborted")
         || low.contains("network is unreachable")
+        || low.contains("network error")
         || low.contains("network (")
         || low.contains("нет соединения")
         || low.contains("broken pipe")
         || low.contains("unexpected eof")
         || low.contains("early eof")
+        || low.contains("tls eof")
+        || low.contains("tls timeout")
+        || low.contains("tls handshake")
+        || low.contains("route budget timeout")
         || low.contains("rebuffer")
         || low.contains("rate limit")
         || low.contains("http 429")
@@ -4332,7 +4511,11 @@ fn spawn_cpal_output_thread(
                         desired_device: desired,
                         is_fallback,
                         health: AudioDeviceHealth::StreamError(
-                            "Не удалось получить конфигурацию аудиовыхода".into(),
+                            rc_net::loc(
+                                "Could not get audio output configuration",
+                                "Не удалось получить конфигурацию аудиовыхода",
+                            )
+                            .into(),
                         ),
                         disconnected_event_seq: disconnect_seq,
                     });
@@ -4348,8 +4531,11 @@ fn spawn_cpal_output_thread(
                         desired_device: desired,
                         is_fallback,
                         health: AudioDeviceHealth::StreamError(
-                            "Аудиоустройство сообщило некорректные параметры (0 каналов / 0 Гц)"
-                                .into(),
+                            rc_net::loc(
+                                "Audio device reported invalid parameters (0 channels / 0 Hz)",
+                                "Аудиоустройство сообщило некорректные параметры (0 каналов / 0 Гц)",
+                            )
+                            .into(),
                         ),
                         disconnected_event_seq: disconnect_seq,
                     });
@@ -4941,7 +5127,11 @@ fn spawn_cpal_output_thread(
                         desired_device: desired,
                         is_fallback,
                         health: AudioDeviceHealth::StreamError(
-                            "Не удалось создать аудиопоток WASAPI".into(),
+                            rc_net::loc(
+                                "Failed to create WASAPI audio stream",
+                                "Не удалось создать аудиопоток WASAPI",
+                            )
+                            .into(),
                         ),
                         disconnected_event_seq: disconnect_seq,
                     });
@@ -4958,7 +5148,11 @@ fn spawn_cpal_output_thread(
                         desired_device: desired,
                         is_fallback,
                         health: AudioDeviceHealth::StreamError(
-                            "Не удалось запустить воспроизведение на устройстве".into(),
+                            rc_net::loc(
+                                "Failed to start playback on audio device",
+                                "Не удалось запустить воспроизведение на устройстве",
+                            )
+                            .into(),
                         ),
                         disconnected_event_seq: disconnect_seq,
                     });
@@ -4985,10 +5179,7 @@ fn spawn_cpal_output_thread(
                 while alive.load(Ordering::Relaxed) {
                     let retired = {
                         let mut buffers = shared.lock();
-                        let retired_pages = std::mem::replace(
-                            &mut buffers.retired_pages,
-                            [None, None, None, None],
-                        );
+                        let retired_pages = std::mem::take(&mut buffers.retired_pages);
                         (
                             buffers.retired_buffer.take(),
                             buffers.retired_mix.take(),
@@ -5012,7 +5203,11 @@ fn spawn_cpal_output_thread(
                             desired_device: desired.clone(),
                             is_fallback,
                             health: AudioDeviceHealth::StreamError(
-                                "Аудиоустройство отключилось".into(),
+                                rc_net::loc(
+                                    "Audio device disconnected",
+                                    "Аудиоустройство отключилось",
+                                )
+                                .into(),
                             ),
                             disconnected_event_seq: disconnect_seq,
                         });
